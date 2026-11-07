@@ -25,7 +25,11 @@ final class KAGRuntimeVMTests: XCTestCase {
 
         XCTAssertEqual(errors, [])
         XCTAssertNotNil(vm.translator, "[loadjs storage=translate/main.js] must enable TyranoTranslate")
-        XCTAssertEqual(vm.currentScenario, "demo/scene1.ks")
+        // The [p] wait runs inside the body of [p_], defined in ALL/pre/macro_bace.ks: like Tyrano's
+        // nextOrderWithIndex(map_obj.index, map_obj.storage), the current scenario is the macro file
+        // and the macro frame remembers the calling scene.
+        XCTAssertEqual(vm.currentScenario, "ALL/pre/macro_bace.ks")
+        XCTAssertEqual(vm.macroStack.last?.storage, "demo/scene1.ks")
         XCTAssertEqual(vm.waitState, .click)
         XCTAssertEqual(text(vm), "Hello, Viajero.")
         XCTAssertEqual(vm.backlog.entries.map { $0.text }, ["Hello, Viajero."])
@@ -76,7 +80,8 @@ final class KAGRuntimeVMTests: XCTestCase {
         vm.clickButton(id: next.id)
         XCTAssertEqual(vm.engine.evaluateString("f.player.name"), "Ana")
         XCTAssertTrue(vm.stage.layerModes.isEmpty)
-        XCTAssertEqual(vm.currentScenario, "demo/scene2.ks")
+        XCTAssertEqual(vm.currentScenario, "ALL/pre/macro_bace.ks", "waiting at [p] inside [p_]")
+        XCTAssertEqual(vm.macroStack.last?.storage, "demo/scene2.ks")
         XCTAssertEqual(text(vm), "This is a secondary scene for Ana that must auto-translate to neutral Spanish.")
         XCTAssertEqual(vm.backlog.count, 2)
 
