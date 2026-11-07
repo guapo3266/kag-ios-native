@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Identifies the installed build in the menu, the start screen and the performance overlay.
 enum BuildInfo {
-    static let label = "rendimiento-2"
+    static let label = "rendimiento-3"
 }
 
 /// Main-thread timing for the diagnostics overlay: per-category buckets (image decoding, text

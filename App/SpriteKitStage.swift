@@ -986,32 +986,69 @@ final class KAGStageScene: SKScene {
 
     // MARK: Blend layers ([layermode])
 
+    /// Canvas-sized blend source: `background-color` under a `background-image` repeated from
+    /// the top-left (CSS defaults). `nil` when the layer cannot change any pixel, e.g. the blank
+    /// 1x1 `00.png` games pass to switch an effect off, so no Core Image pass runs at all.
+    /// Tiling is a lazy Core Image filter: drawing a 1x1 tile 1,440,000 times on the CPU used to
+    /// block the main thread for about six seconds per `[layermode]`.
     private func blendImage(for state: LayerModeState) -> CIImage? {
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = false
-        let renderer = UIGraphicsImageRenderer(size: logical, format: format)
-        let tile = state.image.flatMap { textures.fullCanvasImage(for: $0) }
-        let image = renderer.image { ctx in
-            if let color = state.color {
-                color.uiColor.setFill()
-                ctx.fill(CGRect(origin: .zero, size: logical))
-            }
-            if let tile = tile, tile.size.width > 0, tile.size.height > 0 {
-                // CSS background-image without background-size repeats from the top-left.
-                var y: CGFloat = 0
-                while y < logical.height {
-                    var x: CGFloat = 0
-                    while x < logical.width {
-                        tile.draw(in: CGRect(x: x, y: y, width: tile.size.width, height: tile.size.height))
-                        x += tile.size.width
-                    }
-                    y += tile.size.height
-                }
-            }
+        let canvas = CGRect(origin: .zero, size: logical)
+        var result: CIImage?
+        if let color = state.color {
+            result = CIImage(color: CIColor(color: color.uiColor)).cropped(to: canvas)
         }
-        guard let cg = image.cgImage else { return nil }
-        return CIImage(cgImage: cg)
+        if let ref = state.image, let tile = blendTile(for: ref) {
+            result = result.map { tile.composited(over: $0) } ?? tile
+        }
+        return result?.cropped(to: canvas)
+    }
+
+    private func blendTile(for ref: ImageRef) -> CIImage? {
+        if let g = ref.geometry, g.isFullyTransparent {
+            return nil
+        }
+        guard let cg = textures.fullCanvasImage(for: ref)?.cgImage, cg.width > 0, cg.height > 0 else { return nil }
+        if KAGStageScene.isFullyTransparent(cg) {
+            return nil
+        }
+        let canvas = CGRect(origin: .zero, size: logical)
+        // Core Image's origin is bottom-left: anchor the first tile at the canvas' top-left.
+        let anchored = CIImage(cgImage: cg).transformed(by: CGAffineTransform(translationX: 0, y: logical.height - CGFloat(cg.height)))
+        if CGFloat(cg.width) >= logical.width && CGFloat(cg.height) >= logical.height {
+            return anchored.cropped(to: canvas)
+        }
+        let tiled = anchored.applyingFilter("CIAffineTile", parameters: [kCIInputTransformKey: NSValue(cgAffineTransform: .identity)])
+        return tiled.cropped(to: canvas)
+    }
+
+    /// `true` for small images whose pixels are all fully transparent (blank placeholders).
+    static func isFullyTransparent(_ image: CGImage) -> Bool {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0, width * height <= 4096 else { return false }
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            return false
+        default:
+            break
+        }
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                          bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else { return false }
+        var index = 3
+        while index < pixels.count {
+            if pixels[index] != 0 {
+                return false
+            }
+            index += 4
+        }
+        return true
     }
 
     private func reconcileBlends(duration: Double) {
