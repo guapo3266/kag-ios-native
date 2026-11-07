@@ -76,9 +76,14 @@ final class NativeTouchController: NSObject, UIGestureRecognizerDelegate {
             HapticsManager.shared.buttonPress()
             scene.setButtonHighlighted(id)
             scene.setButtonClickImage(id)
-            onButton?(id)
+            // Give SpriteKit a frame to present the pressed state before the click runs the
+            // button's scripts, which can keep the main thread busy for a while.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 34_000_000)
+                self?.onButton?(id)
+            }
             Task { @MainActor [weak scene] in
-                try? await Task.sleep(nanoseconds: 120_000_000)
+                try? await Task.sleep(nanoseconds: 150_000_000)
                 scene?.setButtonHighlighted(nil)
             }
         case .clickable(let id):

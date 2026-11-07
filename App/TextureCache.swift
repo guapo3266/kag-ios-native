@@ -51,8 +51,37 @@ final class TextureCache: NSObject {
     }
 
     func preload(_ keys: [String]) {
+        prefetch(keys)
         let textures = keys.compactMap { entry(for: $0)?.texture }
         SKTexture.preload(textures) {}
+    }
+
+    /// Decodes every key that is not cached yet in parallel, so a character with dozens of
+    /// layers or a screen full of buttons costs one batch on all cores instead of one PNG
+    /// decode after another on the main thread.
+    func prefetch(_ keys: [String]) {
+        var seen = Set<String>()
+        let missing = keys.filter { entries[$0] == nil && seen.insert($0).inserted }
+        guard missing.count > 1 else { return }
+        let assets = self.assets
+        var decoded = [UIImage?](repeating: nil, count: missing.count)
+        decoded.withUnsafeMutableBufferPointer { buffer in
+            guard let slots = buffer.baseAddress else { return }
+            DispatchQueue.concurrentPerform(iterations: missing.count) { index in
+                slots[index] = TextureCache.decode(assets.data(for: missing[index]))
+            }
+        }
+        for (index, key) in missing.enumerated() {
+            guard entries[key] == nil, let image = decoded[index] else { continue }
+            insert(key, image: image)
+        }
+    }
+
+    /// Fully decoded bitmap (safe on any thread): `UIImage(data:)` alone defers decoding to
+    /// the first draw, which would land back on the main thread.
+    private static func decode(_ data: Data?) -> UIImage? {
+        guard let data = data, let image = UIImage(data: data) else { return nil }
+        return image.preparingForDisplay() ?? image
     }
 
     /// Full-canvas image (crop drawn at its original offset) used for tiled blend layers.
@@ -78,7 +107,13 @@ final class TextureCache: NSObject {
             entries[key] = existing
             return existing
         }
-        guard let data = assets.data(for: key), let image = UIImage(data: data) else { return nil }
+        guard let image = TextureCache.decode(assets.data(for: key)) else { return nil }
+        return insert(key, image: image)
+    }
+
+    @discardableResult
+    private func insert(_ key: String, image: UIImage) -> Entry {
+        clock += 1
         let texture = SKTexture(image: image)
         texture.filteringMode = .linear
         let pixels = Int(image.size.width * image.scale) * Int(image.size.height * image.scale)

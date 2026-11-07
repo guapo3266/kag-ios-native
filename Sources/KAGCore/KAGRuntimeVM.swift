@@ -87,6 +87,10 @@ public final class KAGRuntimeVM {
     var tags: [KAGTag] = []
     var labels: [String: Int] = [:]
     var scenarioCache: [String: KAGScenario] = [:]
+    /// `resolveScenarioName` results (storage names repeat on every macro call and `[endmacro]`).
+    var resolvedScenarioNames: [String: String] = [:]
+    /// `sf` may have changed since `onSystemVariablesChanged` last received it.
+    var systemVariablesDirty = false
     let parser = KAGParser()
 
     var started = false
@@ -173,8 +177,7 @@ public final class KAGRuntimeVM {
         engine.onError = { [weak self] message in self?.log(.error, "[js] " + message) }
         engine.onAlert = { [weak self] message in self?.uiDriver?(.alert(message), { _ in }) }
         engine.onSystemVariablesChanged = { [weak self] in
-            guard let self = self else { return }
-            self.onSystemVariablesChanged?(self.engine.systemVariablesJSON())
+            self?.noteSystemVariablesChanged()
         }
         engine.onStartTag = { [weak self] name, pm in
             guard let self = self else { return }
@@ -197,6 +200,24 @@ public final class KAGRuntimeVM {
         engine.timerScheduler = { [weak self] delay, block in
             self?.schedule(delay, block)
         }
+    }
+
+    // MARK: System variables
+
+    /// Every script may touch `sf`, but serialising it after each `[eval]` made menus with
+    /// hundreds of scripts stall: the JSON is produced once, when the run loop goes idle.
+    func noteSystemVariablesChanged() {
+        systemVariablesDirty = true
+        if !running {
+            flushSystemVariables()
+        }
+    }
+
+    func flushSystemVariables() {
+        guard systemVariablesDirty else { return }
+        systemVariablesDirty = false
+        guard let handler = onSystemVariablesChanged else { return }
+        handler(engine.systemVariablesJSON())
     }
 
     // MARK: Logging
@@ -245,6 +266,7 @@ public final class KAGRuntimeVM {
         running = true
         defer {
             running = false
+            flushSystemVariables()
             onStateChange?()
         }
         repeat {
@@ -470,6 +492,15 @@ public final class KAGRuntimeVM {
     // MARK: Scenario loading
 
     func resolveScenarioName(_ raw: String) -> String {
+        if let cached = resolvedScenarioNames[raw] {
+            return cached
+        }
+        let resolved = computeScenarioName(raw)
+        resolvedScenarioNames[raw] = resolved
+        return resolved
+    }
+
+    private func computeScenarioName(_ raw: String) -> String {
         var name = KAGText.trim(raw)
         while name.hasPrefix("./") { name.removeFirst(2) }
         let lower = name.lowercased()

@@ -57,6 +57,38 @@ extension KAGColor {
     }
 }
 
+/// Where each character of a laid-out message sits, so the typewriter can reveal a bitmap
+/// that was drawn once with a crop mask instead of re-rendering the text for every character.
+struct TextRevealMap {
+    /// One full-width band per line fragment (text-box coordinates, top-left origin). Bands
+    /// are contiguous so shadows and edges below a line stay inside its band.
+    let bands: [CGRect]
+    /// Line fragment of the `i`-th character (grapheme cluster, the VM's unit).
+    let characterLine: [Int]
+    /// Right edge of the `i`-th character on its line.
+    let characterMaxX: [CGFloat]
+
+    var characterCount: Int { characterLine.count }
+
+    /// Rectangles that show the first `count` characters (at most two: every finished line
+    /// as one block, then the current line up to the last revealed character).
+    func rects(revealing count: Int) -> [CGRect] {
+        guard count > 0, !characterLine.isEmpty, !bands.isEmpty else { return [] }
+        let last = min(count, characterLine.count) - 1
+        let line = min(characterLine[last], bands.count - 1)
+        var result: [CGRect] = []
+        if line > 0 {
+            let top = bands[0].minY
+            let bottom = bands[line - 1].maxY
+            result.append(CGRect(x: bands[0].minX, y: top, width: bands[0].width, height: bottom - top))
+        }
+        let band = bands[line]
+        let right = min(band.maxX, max(band.minX, characterMaxX[last]))
+        result.append(CGRect(x: band.minX, y: band.minY, width: right - band.minX, height: band.height))
+        return result
+    }
+}
+
 /// Result of laying out message text into a bitmap.
 struct RenderedText {
     let image: UIImage?
@@ -64,6 +96,8 @@ struct RenderedText {
     let caret: CGPoint
     /// Hit rectangles of `[link]` runs (text-box coordinates).
     let linkRects: [String: [CGRect]]
+    /// Character geometry for mask-based typing (`nil` for vertical text).
+    var reveal: TextRevealMap? = nil
 }
 
 /// Renders KAG message runs with TextKit: per-run fonts, colours, shadows and edges, a stable
@@ -134,7 +168,7 @@ enum MessageTextRenderer {
 
     static func render(runs: [TextRun], revealed: Int?, size: CGSize, lineSpacing: CGFloat, pitch: CGFloat,
                        vertical: Bool, alignment: NSTextAlignment = .left, scale: CGFloat,
-                       linkColors: [String: KAGColor] = [:]) -> RenderedText {
+                       linkColors: [String: KAGColor] = [:], withReveal: Bool = true) -> RenderedText {
         guard size.width > 0, size.height > 0, !runs.isEmpty else {
             return RenderedText(image: nil, caret: .zero, linkRects: [:])
         }
@@ -206,7 +240,51 @@ enum MessageTextRenderer {
             }
             location += length
         }
-        return RenderedText(image: image, caret: caret, linkRects: links)
+        let reveal = withReveal ? revealMap(text: text, layout: layout, container: container, glyphRange: glyphRange, size: size) : nil
+        return RenderedText(image: image, caret: caret, linkRects: links, reveal: reveal)
+    }
+
+    /// Per-character line and right edge of a finished layout (one pass over the text).
+    private static func revealMap(text: String, layout: NSLayoutManager, container: NSTextContainer,
+                                  glyphRange: NSRange, size: CGSize) -> TextRevealMap {
+        var fragments: [(rect: CGRect, glyphs: NSRange)] = []
+        layout.enumerateLineFragments(forGlyphRange: glyphRange) { rect, _, _, glyphs, _ in
+            fragments.append((rect: rect, glyphs: glyphs))
+        }
+        // Generous horizontal padding keeps shadows and edges at the line ends visible.
+        let pad: CGFloat = 12
+        var bands: [CGRect] = []
+        for (i, fragment) in fragments.enumerated() {
+            let top = i == 0 ? min(0, fragment.rect.minY) - pad : fragment.rect.minY
+            let bottom = i == fragments.count - 1 ? max(size.height, fragment.rect.maxY) + pad : fragments[i + 1].rect.minY
+            bands.append(CGRect(x: -pad, y: top, width: size.width + pad * 2, height: max(0, bottom - top)))
+        }
+        var characterLine: [Int] = []
+        var characterMaxX: [CGFloat] = []
+        characterLine.reserveCapacity(text.count)
+        characterMaxX.reserveCapacity(text.count)
+        var utf16Location = 0
+        var line = 0
+        for character in text {
+            let length = character.utf16.count
+            let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: utf16Location, length: length), actualCharacterRange: nil)
+            utf16Location += length
+            guard glyphs.length > 0, !fragments.isEmpty else {
+                characterLine.append(characterLine.last ?? 0)
+                characterMaxX.append(characterMaxX.last ?? 0)
+                continue
+            }
+            while line + 1 < fragments.count && glyphs.location >= fragments[line + 1].glyphs.location {
+                line += 1
+            }
+            characterLine.append(line)
+            if character.isNewline {
+                characterMaxX.append(bands[line].maxX)
+            } else {
+                characterMaxX.append(layout.boundingRect(forGlyphRange: glyphs, in: container).maxX)
+            }
+        }
+        return TextRevealMap(bands: bands, characterLine: characterLine, characterMaxX: characterMaxX)
     }
 
     /// Vertical writing: columns from right to left, characters top to bottom.
@@ -282,6 +360,6 @@ enum MessageTextRenderer {
         bounds.size.width = ceil(width ?? bounds.width) + 4
         bounds.size.height = ceil(bounds.height) + 4
         return render(runs: [run], revealed: nil, size: bounds.size, lineSpacing: 0, pitch: 0, vertical: false,
-                      alignment: alignment, scale: scale).image
+                      alignment: alignment, scale: scale, withReveal: false).image
     }
 }

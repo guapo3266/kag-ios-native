@@ -52,6 +52,29 @@ final class ScenarioTranslatorTests: XCTestCase {
         XCTAssertEqual(translated.tags.first { $0.name == "name" }?.line, 1)
     }
 
+    func testTranslateSplicesUnitsOfDifferentLengthsInOrder() throws {
+        let json = """
+        {
+          "chara": [],
+          "text": [
+            { "key": "あ[p_]", "es-419": "Uno[r]dos[p_]" },
+            { "key": "い[p_]", "es-419": "Tres[p_]" }
+          ],
+          "graphic": [], "hint": [], "eval": [], "branch": [], "script": []
+        }
+        """
+        let memory = try TranslationMemory(data: Data(json.utf8), priority: ["es-419", "en-US"])
+        let translator = ScenarioTranslator(memory: memory, macros: ["p_"])
+        let original = KAGParser().parse("*a\nあ[p_]\n*b\nい[p_]\n[s]", name: "t.ks")
+        let translated = translator.translate(original)
+        XCTAssertEqual(translated.tags.filter { $0.name == "text" }.map { $0.val }, ["Uno", "dos", "Tres"])
+        XCTAssertEqual(translated.tags.count, original.tags.count + 2, "the first unit grew by [r] and a text tag")
+        let b = try XCTUnwrap(translated.labels["b"])
+        XCTAssertEqual(translated.tags[b].name, "label")
+        XCTAssertEqual(translated.tags[b].pm["index"], String(b))
+        XCTAssertEqual(translated.tags.last?.name, "s")
+    }
+
     func testFallsBackToEnglishWhenSpanishMissing() throws {
         let translator = try makeTranslator()
         XCTAssertEqual(translator.memory.lookup("text", "テストメッセージです。[p_]"), "This is a secondary scene for [name].[p_]")

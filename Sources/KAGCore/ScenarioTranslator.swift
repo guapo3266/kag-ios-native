@@ -182,20 +182,33 @@ public final class ScenarioTranslator {
     /// `parseScenarioHook`: replaces translated text units and re-indexes labels.
     public func translate(_ scenario: KAGScenario) -> KAGScenario {
         var result = scenario
-        let units = parseScene(scenario.tags)
-        var offset = 0
+        let source = scenario.tags
+        let units = parseScene(source)
+        // Units are ordered and disjoint: the translated scenario is assembled in one pass
+        // (splicing each unit into the array shifted the whole tail, quadratic on big files).
+        var rebuilt: [KAGTag] = []
+        var cursor = 0
+        var changed = false
         for unit in units.text {
+            guard unit.start >= cursor, unit.start + unit.length <= source.count else { continue }
             guard let text = memory.lookup("text", unit.source) else { continue }
             let replacement = parser.parse(text, name: scenario.name).tags
             let line = unit.tags.first?.line ?? 0
-            let cloned = replacement.map { tag -> KAGTag in
+            if !changed {
+                changed = true
+                rebuilt.reserveCapacity(source.count + 64)
+            }
+            rebuilt.append(contentsOf: source[cursor..<unit.start])
+            for tag in replacement {
                 var copy = tag
                 copy.line = line + tag.line
-                return copy
+                rebuilt.append(copy)
             }
-            let lower = unit.start + offset
-            result.tags.replaceSubrange(lower..<(lower + unit.length), with: cloned)
-            offset += cloned.count - unit.length
+            cursor = unit.start + unit.length
+        }
+        if changed {
+            rebuilt.append(contentsOf: source[cursor...])
+            result.tags = rebuilt
         }
         result.reindexLabels()
         return result

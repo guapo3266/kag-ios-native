@@ -218,6 +218,16 @@ final class KAGRuntimeVMTests: XCTestCase {
         XCTAssertEqual(vm.engine.systemVariablesJSON(), "{}")
     }
 
+    func testSystemVariablesAreSerialisedOncePerRun() {
+        let vm = makeVM(["scenario/first.ks": "[eval exp=\"sf.a = 1\"][eval exp=\"sf.b = 2\"][eval exp=\"sf.c = 3\"][s]"])
+        var payloads: [String] = []
+        vm.onSystemVariablesChanged = { payloads.append($0) }
+        vm.start()
+        XCTAssertEqual(payloads.count, 1, "sf is serialised when the run loop goes idle, not after every [eval]")
+        XCTAssertEqual(payloads.last, vm.engine.systemVariablesJSON())
+        XCTAssertTrue(payloads.last?.contains("\"c\":3") ?? false)
+    }
+
     func testBacklogNologPushlogAndJoin() {
         let vm = makeVM(["scenario/first.ks": "[pushlog text=\"a\"][nolog]hidden[endnolog]shown[emb exp=\"'!'\"][p]next[s]"])
         vm.start()

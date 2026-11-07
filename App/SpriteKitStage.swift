@@ -83,6 +83,8 @@ final class BlendCompositeFilter: CIFilter {
 /// One message window (`message0...`): frame / colour background, text bitmap, glyph.
 final class MessageLayerNode: SKNode {
     let background = SKSpriteNode(color: .black, size: CGSize(width: 1, height: 1))
+    /// Hosts the text bitmap; while typing its mask reveals the characters shown so far.
+    let textCrop = SKCropNode()
     let textSprite = SKSpriteNode(color: .clear, size: CGSize(width: 1, height: 1))
     let glyph: SKShapeNode
     let ptextRoot = SKNode()
@@ -91,6 +93,10 @@ final class MessageLayerNode: SKNode {
     var caret = CGPoint.zero
     var linkRects: [String: [CGRect]] = [:]
     var fontSize: CGFloat = 27
+    /// Character geometry of the current bitmap (`nil` for vertical text).
+    var reveal: TextRevealMap?
+    private let revealMask = SKNode()
+    private var revealSprites: [SKSpriteNode] = []
 
     override init() {
         let path = CGMutablePath()
@@ -108,13 +114,47 @@ final class MessageLayerNode: SKNode {
         glyph.isHidden = true
         glyph.run(.repeatForever(.sequence([.fadeAlpha(to: 0.25, duration: 0.5), .fadeAlpha(to: 1, duration: 0.5)])))
         addChild(background)
-        addChild(textSprite)
+        textCrop.addChild(textSprite)
+        addChild(textCrop)
         addChild(glyph)
         addChild(ptextRoot)
     }
 
     required init?(coder aDecoder: NSCoder) {
         return nil
+    }
+
+    /// Shows only `rects` of the text bitmap (text-box coordinates, top-left origin);
+    /// `nil` removes the mask and shows the whole bitmap.
+    func setReveal(_ rects: [CGRect]?) {
+        guard let rects = rects else {
+            if textCrop.maskNode != nil {
+                textCrop.maskNode = nil
+            }
+            return
+        }
+        while revealSprites.count < rects.count {
+            let sprite = SKSpriteNode(color: .white, size: CGSize(width: 1, height: 1))
+            sprite.anchorPoint = CGPoint(x: 0, y: 1)
+            revealMask.addChild(sprite)
+            revealSprites.append(sprite)
+        }
+        let origin = textSprite.position
+        for (i, sprite) in revealSprites.enumerated() {
+            guard i < rects.count, rects[i].width > 0, rects[i].height > 0 else {
+                sprite.isHidden = true
+                sprite.alpha = 0
+                continue
+            }
+            let rect = rects[i]
+            sprite.isHidden = false
+            sprite.alpha = 1
+            sprite.position = CGPoint(x: origin.x + rect.minX, y: origin.y - rect.minY)
+            sprite.size = CGSize(width: rect.width, height: rect.height)
+        }
+        if textCrop.maskNode !== revealMask {
+            textCrop.maskNode = revealMask
+        }
     }
 }
 
@@ -173,6 +213,7 @@ final class KAGStageScene: SKScene {
     private var videoLoader: PAKResourceLoader?
     private var videoObserver: NSObjectProtocol?
     private(set) var linkHitAreas: [(id: String, rect: KAGRect)] = []
+    private var linkColorSignature = ""
     private var built = false
 
     init(assets: AssetProvider, textures: TextureCache, logicalSize: CGSize, stateProvider: @escaping () -> StageState) {
@@ -195,7 +236,7 @@ final class KAGStageScene: SKScene {
     override func didMove(to view: SKView) {
         guard !built else { return }
         built = true
-        renderScale = max(2, view.contentScaleFactor * min(view.bounds.width / logical.width, view.bounds.height / logical.height) * 1.0)
+        renderScale = KAGStageScene.textScale(for: view, logical: logical)
         addChild(content)
         content.addChild(world)
         world.zPosition = 0
@@ -223,6 +264,19 @@ final class KAGStageScene: SKScene {
         transitionNode.zPosition = 850
         addChild(transitionNode)
         rebuild()
+    }
+
+    /// Pixels per logical point once the canvas is aspect-fitted to the screen (text bitmaps
+    /// are rendered at this density; a fixed 2x drew ~2.4 times the pixels an iPhone needs).
+    static func textScale(for view: SKView, logical: CGSize) -> CGFloat {
+        let screen = view.window?.windowScene?.screen ?? UIScreen.main
+        let bounds = screen.bounds
+        let long = max(bounds.width, bounds.height)
+        let short = min(bounds.width, bounds.height)
+        let landscape = logical.width >= logical.height
+        let fit = min((landscape ? long : short) / max(1, logical.width), (landscape ? short : long) / max(1, logical.height))
+        let pixels = screen.scale * fit
+        return max(1, ceil(pixels * 4) / 4)
     }
 
     // MARK: Coordinates
@@ -362,6 +416,42 @@ final class KAGStageScene: SKScene {
         setMessagesHidden(state.messagesHidden)
     }
 
+    // MARK: Node caching helpers
+
+    private func setSignature(_ node: SKNode, _ signature: String) {
+        if node.userData == nil {
+            node.userData = NSMutableDictionary()
+        }
+        node.userData?["sig"] = signature
+    }
+
+    /// Reuses `existing` when it was built for `signature`, otherwise builds a replacement.
+    private func cachedNode(_ existing: SKNode?, signature: String, in parent: SKNode, make: () -> SKNode) -> SKNode {
+        if let node = existing, (node.userData?["sig"] as? String) == signature {
+            return node
+        }
+        existing?.removeFromParent()
+        let node = make()
+        setSignature(node, signature)
+        parent.addChild(node)
+        return node
+    }
+
+    private func ptextSignature(_ p: PTextState) -> String {
+        "\(p.text)|\(p.font)|\(p.width ?? -1)|\(p.align)"
+    }
+
+    /// Texture keys worth decoding ahead of building nodes (fully transparent crops have none).
+    private func appendTextureKey(_ ref: ImageRef?, to keys: inout [String]) {
+        guard let ref = ref else { return }
+        if let g = ref.geometry, g.isFullyTransparent { return }
+        keys.append(ref.key)
+    }
+
+    static func linkSignature(_ links: [TextLinkState]) -> String {
+        links.compactMap { link in link.color.map { link.id + "=" + $0.hexString } }.joined(separator: ",")
+    }
+
     // MARK: Image nodes
 
     /// Builds an image container positioned at its top-left; trimmed textures are placed at
@@ -391,14 +481,42 @@ final class KAGStageScene: SKScene {
         return container
     }
 
-    private func makeCharaNode(_ chara: CharaState) -> SKNode {
-        let container = SKNode()
-        container.addChild(makeImageNode(chara.base, width: chara.width, height: chara.height))
+    /// Builds a character (base + parts in z order). With `existing`, unchanged layers keep
+    /// their sprites, so `[chara_part]` swaps only the parts that changed.
+    private func makeCharaNode(_ chara: CharaState, reusing existing: SKNode? = nil) -> SKNode {
+        let container = existing ?? SKNode()
+        var reusable: [String: [SKNode]] = [:]
+        for child in container.children {
+            if let signature = child.userData?["sig"] as? String {
+                reusable[signature, default: []].append(child)
+            }
+        }
+        let size = "|\(chara.width)|\(chara.height)"
+        func layerNode(_ ref: ImageRef?, _ signature: String) -> SKNode {
+            if var candidates = reusable[signature], let node = candidates.popLast() {
+                reusable[signature] = candidates
+                return node
+            }
+            let node = makeImageNode(ref, width: chara.width, height: chara.height)
+            setSignature(node, signature)
+            return node
+        }
+        var layers: [SKNode] = [layerNode(chara.base, "base|" + chara.base.key + size)]
         for part in chara.sortedParts {
             guard let image = part.image else { continue }
-            container.addChild(makeImageNode(image, width: chara.width, height: chara.height))
+            layers.append(layerNode(image, "part|" + image.key + size))
         }
-        container.userData = NSMutableDictionary(dictionary: ["w": chara.width, "h": chara.height])
+        if !container.children.elementsEqual(layers, by: ===) {
+            container.removeAllChildren()
+            for node in layers {
+                container.addChild(node)
+            }
+        }
+        if container.userData == nil {
+            container.userData = NSMutableDictionary()
+        }
+        container.userData?["w"] = chara.width
+        container.userData?["h"] = chara.height
         return container
     }
 
@@ -506,21 +624,43 @@ final class KAGStageScene: SKScene {
         items.sort { $0.z != $1.z ? $0.z < $1.z : $0.order < $1.order }
 
         var current = layerItems[name] ?? [:]
-        var keep = Set<String>()
-        var ordered: [SKNode] = []
-        for entry in items {
-            keep.insert(entry.key)
-            let signature: String
+        let signatures = items.map { entry -> String in
             switch entry.item {
             case .image(let img):
-                signature = "\(img.image.key)|\(img.width ?? -1)|\(img.height ?? -1)"
+                return "\(img.image.key)|\(img.width ?? -1)|\(img.height ?? -1)"
             case .chara(let c):
-                signature = "\(c.base.key)|\(c.width)|\(c.height)|" + c.sortedParts.map { "\($0.part):\($0.image?.key ?? "none"):\($0.zIndex)" }.joined(separator: ",")
+                return "\(c.base.key)|\(c.width)|\(c.height)|" + c.sortedParts.map { "\($0.part):\($0.image?.key ?? "none"):\($0.zIndex)" }.joined(separator: ",")
             case .ptext(let p):
-                signature = "\(p.text)|\(p.font)|\(p.width ?? -1)|\(p.align)"
+                return ptextSignature(p)
             }
+        }
+        // Every image this layer needs but has not decoded yet, decoded in one parallel batch.
+        var pendingTextures: [String] = []
+        for (i, entry) in items.enumerated() where current[entry.key] == nil || itemSignatures[entry.key] != signatures[i] {
+            switch entry.item {
+            case .image(let img):
+                appendTextureKey(img.image, to: &pendingTextures)
+            case .chara(let c):
+                appendTextureKey(c.base, to: &pendingTextures)
+                for part in c.sortedParts {
+                    appendTextureKey(part.image, to: &pendingTextures)
+                }
+            case .ptext:
+                break
+            }
+        }
+        textures.prefetch(pendingTextures)
+        var keep = Set<String>()
+        var ordered: [SKNode] = []
+        for (i, entry) in items.enumerated() {
+            keep.insert(entry.key)
+            let signature = signatures[i]
             var node = current[entry.key]
-            if node == nil || itemSignatures[entry.key] != signature {
+            if let existing = node, itemSignatures[entry.key] != signature, duration <= 0, case .chara(let c) = entry.item {
+                // Instant part changes ([chara_part] without time) update the character in place.
+                _ = makeCharaNode(c, reusing: existing)
+                itemSignatures[entry.key] = signature
+            } else if node == nil || itemSignatures[entry.key] != signature {
                 let fresh: SKNode
                 switch entry.item {
                 case .image(let img): fresh = makeImageNode(img.image, width: img.width, height: img.height)
@@ -578,10 +718,12 @@ final class KAGStageScene: SKScene {
                 node.removeFromParent()
             }
         }
-        // Painter's order (SKView.ignoresSiblingOrder == false).
-        for node in ordered {
-            node.removeFromParent()
-            container.addChild(node)
+        // Painter's order (SKView.ignoresSiblingOrder == false); an unchanged order is left alone.
+        if !container.children.elementsEqual(ordered, by: ===) {
+            for node in ordered {
+                node.removeFromParent()
+                container.addChild(node)
+            }
         }
         layerItems[name] = current
     }
@@ -655,44 +797,88 @@ final class KAGStageScene: SKScene {
         node.alpha = 1
     }
 
+    /// Message-layer `[ptext]`s: a label is rasterised again only when its text or style changes.
     private func reconcilePTexts(_ ptexts: [PTextState], in root: SKNode) {
-        root.removeAllChildren()
+        var existing: [String: SKNode] = [:]
+        for child in root.children {
+            if let name = child.name {
+                existing[name] = child
+            }
+        }
+        var ordered: [SKNode] = []
         for p in ptexts.sorted(by: { $0.zIndex != $1.zIndex ? $0.zIndex < $1.zIndex : $0.order < $1.order }) {
-            let node = makePTextNode(p)
-            node.name = "ptext:" + p.id
-            node.position = skPoint(p.x, p.y)
-            node.alpha = CGFloat(p.opacity)
+            let key = "ptext:" + p.id
+            let node = cachedNode(existing[key], signature: ptextSignature(p), in: root) {
+                makePTextNode(p)
+            }
+            existing[key] = nil
+            node.name = key
+            if node.action(forKey: "anim") == nil && node.action(forKey: "kanim") == nil {
+                node.position = skPoint(p.x, p.y)
+                node.alpha = CGFloat(p.opacity)
+            }
             node.isHidden = !p.visible
-            root.addChild(node)
+            ordered.append(node)
+        }
+        for (_, stale) in existing {
+            stale.removeFromParent()
+        }
+        if !root.children.elementsEqual(ordered, by: ===) {
+            for node in ordered {
+                node.removeFromParent()
+                root.addChild(node)
+            }
         }
     }
 
-    private func renderMessageText(_ index: Int, revealed: Int) {
+    private func renderMessageText(_ index: Int, revealed requested: Int) {
         let state = stateProvider()
         guard state.fore.messages.indices.contains(index) else { return }
         let m = state.fore.messages[index]
         let node = messageNode(index)
-        let signature = "\(m.runs.count)|\(m.characterCount)|\(revealed)|\(m.rect)|\(m.vertical)"
-        if signature == node.textSignature { return }
-        node.textSignature = signature
-        let size = CGSize(width: max(1, m.rect.width - m.marginLeft - m.marginRight), height: max(1, m.rect.height - m.marginTop - m.marginBottom))
-        let linkColors = Dictionary(uniqueKeysWithValues: state.free.links.compactMap { link in link.color.map { (link.id, $0) } })
-        let rendered = MessageTextRenderer.render(runs: m.runs, revealed: revealed, size: size, lineSpacing: CGFloat(m.lineSpacing),
-                                                  pitch: CGFloat(m.pitch), vertical: m.vertical, scale: renderScale, linkColors: linkColors)
-        if let image = rendered.image {
-            node.textSprite.texture = SKTexture(image: image)
-            node.textSprite.size = image.size
-            node.textSprite.isHidden = false
+        let typingState = typing[index]
+        // While a segment is being typed the bitmap already holds all of it and the crop mask
+        // reveals one character after another (vertical text still redraws per character).
+        let drawCount: Int
+        if let typingState = typingState {
+            drawCount = m.vertical ? typingState.shown : typingState.to
         } else {
-            node.textSprite.texture = nil
-            node.textSprite.isHidden = true
+            drawCount = requested
         }
-        node.textSprite.position = skPoint(m.rect.x + m.marginLeft, m.rect.y + m.marginTop)
-        node.caret = rendered.caret
-        node.linkRects = rendered.linkRects
-        node.fontSize = CGFloat(m.runs.last?.font.size ?? 27)
-        positionGlyph(node, message: m)
-        rebuildLinkHitAreas()
+        let signature = "\(m.runs.count)|\(m.characterCount)|\(drawCount)|\(m.rect)|\(m.vertical)|"
+            + KAGStageScene.linkSignature(state.free.links)
+        if signature != node.textSignature {
+            node.textSignature = signature
+            let size = CGSize(width: max(1, m.rect.width - m.marginLeft - m.marginRight), height: max(1, m.rect.height - m.marginTop - m.marginBottom))
+            let linkColors = Dictionary(state.free.links.compactMap { link in link.color.map { (link.id, $0) } }, uniquingKeysWith: { _, last in last })
+            let rendered = MessageTextRenderer.render(runs: m.runs, revealed: drawCount, size: size, lineSpacing: CGFloat(m.lineSpacing),
+                                                      pitch: CGFloat(m.pitch), vertical: m.vertical, scale: renderScale, linkColors: linkColors)
+            if let image = rendered.image {
+                node.textSprite.texture = SKTexture(image: image)
+                node.textSprite.size = image.size
+                node.textSprite.isHidden = false
+            } else {
+                node.textSprite.texture = nil
+                node.textSprite.isHidden = true
+            }
+            node.textSprite.position = skPoint(m.rect.x + m.marginLeft, m.rect.y + m.marginTop)
+            node.reveal = rendered.image == nil ? nil : rendered.reveal
+            node.caret = rendered.caret
+            node.linkRects = rendered.linkRects
+            node.fontSize = CGFloat(m.runs.last?.font.size ?? 27)
+            positionGlyph(node, message: m)
+            rebuildLinkHitAreas()
+        }
+        updateReveal(node, shown: typingState?.shown)
+    }
+
+    /// Typewriter mask: only the first `shown` characters of the bitmap are visible.
+    private func updateReveal(_ node: MessageLayerNode, shown: Int?) {
+        if let shown = shown, let reveal = node.reveal, shown < reveal.characterCount {
+            node.setReveal(reveal.rects(revealing: shown))
+        } else {
+            node.setReveal(nil)
+        }
     }
 
     private func positionGlyph(_ node: MessageLayerNode, message: MessageLayerState? = nil) {
@@ -726,9 +912,9 @@ final class KAGStageScene: SKScene {
             typing[index] = nil
             previous.completion()
         }
+        typing[index] = TypingState(from: from, to: to, msPerChar: max(1, msPerChar), start: CACurrentMediaTime(), shown: from, completion: completion)
         updateMessage(index)
         renderMessageText(index, revealed: from)
-        typing[index] = TypingState(from: from, to: to, msPerChar: max(1, msPerChar), start: CACurrentMediaTime(), shown: from, completion: completion)
     }
 
     private func finishTyping(_ index: Int) {
@@ -755,7 +941,11 @@ final class KAGStageScene: SKScene {
             if count != state.shown {
                 state.shown = count
                 typing[index] = state
-                renderMessageText(index, revealed: count)
+                if let node = messageNodes[index], node.reveal != nil {
+                    updateReveal(node, shown: count)
+                } else {
+                    renderMessageText(index, revealed: count)
+                }
             }
             if count >= state.to {
                 finishTyping(index)
@@ -870,16 +1060,17 @@ final class KAGStageScene: SKScene {
         }
         normal.name = "normal"
         container.addChild(normal)
-        if let enter = b.exEnterImage ?? b.enterImage {
-            let hover = makeImageNode(enter, width: size.width, height: size.height)
-            hover.name = "hover"
-            hover.isHidden = true
-            container.addChild(hover)
-        }
+        // The enter image is built on the first press (setHighlight): touch screens have no
+        // hover, so decoding it for every button up front was wasted work.
         return container
     }
 
     private func syncButtons(_ buttons: [ButtonState], into parent: SKNode, keep: inout Set<String>) {
+        var pendingTextures: [String] = []
+        for b in buttons where buttonNodes[b.id] == nil || buttonSignatures[b.id] != buttonSignature(b) {
+            appendTextureKey(b.graphic, to: &pendingTextures)
+        }
+        textures.prefetch(pendingTextures)
         for b in buttons.sorted(by: { $0.order < $1.order }) {
             keep.insert(b.id)
             let signature = buttonSignature(b)
@@ -901,7 +1092,7 @@ final class KAGStageScene: SKScene {
                 resolved.position = skPoint(b.x, b.y)
             }
             resolved.isHidden = !b.visible
-            setHighlight(resolved, on: highlightedButton == b.id)
+            setHighlight(resolved, button: b, on: highlightedButton == b.id)
         }
     }
 
@@ -917,25 +1108,57 @@ final class KAGStageScene: SKScene {
         let state = stateProvider()
         var keep = Set<String>()
         syncButtons(state.fix.buttons, into: fixNode, keep: &keep)
-        for child in fixNode.children where child.name?.hasPrefix("ptext:") == true || child.name?.hasPrefix("image:") == true || child.name == "menu" {
-            child.removeFromParent()
+        var existing: [String: SKNode] = [:]
+        for child in fixNode.children {
+            if let name = child.name, name.hasPrefix("ptext:") || name.hasPrefix("image:") {
+                existing[name] = child
+            }
         }
-        for p in state.fix.ptexts {
-            let node = makePTextNode(p)
-            node.name = "ptext:" + p.id
-            node.position = skPoint(p.x, p.y)
-            node.alpha = CGFloat(p.opacity)
+        // Texts above the fix buttons, images above texts, each in declaration order.
+        for (i, p) in state.fix.ptexts.enumerated() {
+            let key = "ptext:" + p.id
+            let node = cachedNode(existing[key], signature: ptextSignature(p), in: fixNode) {
+                makePTextNode(p)
+            }
+            existing[key] = nil
+            node.name = key
+            node.zPosition = 1 + CGFloat(i) * 0.0001
+            if node.action(forKey: "anim") == nil && node.action(forKey: "kanim") == nil {
+                node.position = skPoint(p.x, p.y)
+                node.alpha = CGFloat(p.opacity)
+            }
             node.isHidden = !p.visible
-            fixNode.addChild(node)
         }
+        var pendingTextures: [String] = []
         for img in state.fix.images {
-            let node = makeImageNode(img.image, width: img.width, height: img.height)
-            node.name = "image:" + img.id
-            node.position = skPoint(img.x, img.y)
-            fixNode.addChild(node)
+            appendTextureKey(img.image, to: &pendingTextures)
         }
+        textures.prefetch(pendingTextures)
+        for (i, img) in state.fix.images.enumerated() {
+            let key = "image:" + img.id
+            let signature = "\(img.image.key)|\(img.width ?? -1)|\(img.height ?? -1)"
+            let node = cachedNode(existing[key], signature: signature, in: fixNode) {
+                makeImageNode(img.image, width: img.width, height: img.height)
+            }
+            existing[key] = nil
+            node.name = key
+            node.zPosition = 2 + CGFloat(i) * 0.0001
+            if node.action(forKey: "anim") == nil && node.action(forKey: "kanim") == nil {
+                node.position = skPoint(img.x, img.y)
+            }
+        }
+        for (_, stale) in existing {
+            stale.removeFromParent()
+        }
+        let menu = fixNode.childNode(withName: "menu")
         if state.menuButtonVisible {
-            fixNode.addChild(makeMenuButton())
+            if menu == nil {
+                let node = makeMenuButton()
+                node.zPosition = 3
+                fixNode.addChild(node)
+            }
+        } else {
+            menu?.removeFromParent()
         }
         let freeIDs = Set(state.free.buttons.map { $0.id })
         removeStaleButtons(keep: keep.union(freeIDs))
@@ -968,20 +1191,38 @@ final class KAGStageScene: SKScene {
         freeNode.isHidden = !state.free.visible
         var keep = Set<String>()
         syncButtons(state.free.buttons, into: freeNode, keep: &keep)
-        for child in freeNode.children where child.name?.hasPrefix("clickable:") == true || child.name?.hasPrefix("edit:") == true {
-            child.removeFromParent()
+        var existingEdits: [String: SKNode] = [:]
+        for child in freeNode.children {
+            guard let name = child.name else { continue }
+            if name.hasPrefix("clickable:") {
+                child.removeFromParent()
+            } else if name.hasPrefix("edit:") {
+                existingEdits[name] = child
+            }
         }
+        // Clickables and edit boxes stay above the free buttons (z 1 / 2).
         for c in state.free.clickables {
             let sprite = SKSpriteNode(color: c.color?.uiColor ?? .clear, size: CGSize(width: c.rect.width, height: c.rect.height))
             sprite.anchorPoint = CGPoint(x: 0, y: 1)
             sprite.alpha = c.color == nil ? 0.001 : CGFloat(c.opacity)
             sprite.position = skPoint(c.rect.x, c.rect.y)
             sprite.name = "clickable:" + c.id
+            sprite.zPosition = 1
             freeNode.addChild(sprite)
         }
         for e in state.free.edits {
+            let key = "edit:" + e.id
+            let signature = "\(e.rect)|\(e.value)|\(e.placeholder)|\(e.fontSize)|\(e.color.hexString)|\(e.face)"
+            if let cached = existingEdits[key], (cached.userData?["sig"] as? String) == signature {
+                existingEdits[key] = nil
+                continue
+            }
+            existingEdits[key]?.removeFromParent()
+            existingEdits[key] = nil
             let node = SKNode()
-            node.name = "edit:" + e.id
+            node.name = key
+            node.zPosition = 2
+            setSignature(node, signature)
             let box = SKShapeNode(rect: CGRect(x: 0, y: -e.rect.height, width: e.rect.width, height: e.rect.height), cornerRadius: 6)
             box.fillColor = UIColor(white: 1, alpha: 0.95)
             box.strokeColor = UIColor(white: 0.3, alpha: 1)
@@ -999,17 +1240,29 @@ final class KAGStageScene: SKScene {
             node.position = skPoint(e.rect.x, e.rect.y)
             freeNode.addChild(node)
         }
+        for (_, stale) in existingEdits {
+            stale.removeFromParent()
+        }
         let fixIDs = Set(state.fix.buttons.map { $0.id })
         removeStaleButtons(keep: keep.union(fixIDs))
-        for (index, _) in messageNodes {
-            messageNodes[index]?.textSignature = ""
-            if state.fore.messages.indices.contains(index) {
+        // Link colours are part of the message bitmap: redraw it only when they change.
+        let links = KAGStageScene.linkSignature(state.free.links)
+        if links != linkColorSignature {
+            linkColorSignature = links
+            for (index, _) in messageNodes where state.fore.messages.indices.contains(index) {
                 renderMessageText(index, revealed: typing[index]?.shown ?? state.fore.messages[index].revealed)
             }
         }
     }
 
-    private func setHighlight(_ node: SKNode, on: Bool) {
+    private func setHighlight(_ node: SKNode, button: ButtonState?, on: Bool) {
+        if on, node.childNode(withName: "hover") == nil, let b = button, let enter = b.exEnterImage ?? b.enterImage {
+            let size = b.size
+            let hover = makeImageNode(enter, width: size.width, height: size.height)
+            hover.name = "hover"
+            hover.isHidden = true
+            node.addChild(hover)
+        }
         if let hover = node.childNode(withName: "hover") {
             hover.isHidden = !on
             node.childNode(withName: "normal")?.isHidden = on
@@ -1021,11 +1274,11 @@ final class KAGStageScene: SKScene {
     /// Long-press / touch-down feedback (enter image).
     func setButtonHighlighted(_ id: String?) {
         if let previous = highlightedButton, let node = buttonNodes[previous] {
-            setHighlight(node, on: false)
+            setHighlight(node, button: nil, on: false)
         }
         highlightedButton = id
         if let id = id, let node = buttonNodes[id] {
-            setHighlight(node, on: true)
+            setHighlight(node, button: stateProvider().button(id: id), on: true)
         }
     }
 
@@ -1037,7 +1290,7 @@ final class KAGStageScene: SKScene {
         image.name = "hover"
         node.childNode(withName: "hover")?.removeFromParent()
         node.addChild(image)
-        setHighlight(node, on: true)
+        setHighlight(node, button: nil, on: true)
     }
 
     // MARK: Tooltip (button_ex tip)

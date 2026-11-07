@@ -29,54 +29,106 @@ final class PAKLibrary: ObservableObject {
         return base.appendingPathComponent("KAGGame", isDirectory: true).appendingPathComponent("assets.pak")
     }
 
-    func locate() {
-        phase = .searching
-        if let bundled = Bundle.main.url(forResource: "assets", withExtension: "pak"), mount(bundled) {
-            return
+    private enum Candidate {
+        case file(URL)
+        case bookmark(URL, scoped: Bool, stale: Bool)
+
+        var url: URL {
+            switch self {
+            case .file(let url), .bookmark(let url, _, _):
+                return url
+            }
         }
-        if let imported = PAKLibrary.importedURL, FileManager.default.fileExists(atPath: imported.path), mount(imported) {
-            return
+    }
+
+    /// Carries an opened archive out of the background task that decoded its table of contents.
+    private final class OpenedArchive: @unchecked Sendable {
+        let result: Result<PAKArchive, Error>
+
+        init(_ result: Result<PAKArchive, Error>) {
+            self.result = result
+        }
+    }
+
+    private var isOpening = false
+
+    func locate() {
+        guard !isOpening else { return }
+        phase = .searching
+        var candidates: [Candidate] = []
+        if let bundled = Bundle.main.url(forResource: "assets", withExtension: "pak") {
+            candidates.append(.file(bundled))
+        }
+        if let imported = PAKLibrary.importedURL, FileManager.default.fileExists(atPath: imported.path) {
+            candidates.append(.file(imported))
         }
         // File Sharing (Finder / iTunes) drops files into Documents.
         if let documents = try? FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false) {
             let shared = documents.appendingPathComponent("assets.pak")
-            if FileManager.default.fileExists(atPath: shared.path), mount(shared) {
-                return
+            if FileManager.default.fileExists(atPath: shared.path) {
+                candidates.append(.file(shared))
             }
         }
         if let data = UserDefaults.standard.data(forKey: PAKLibrary.bookmarkKey) {
             var stale = false
             if let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
                 let scoped = url.startAccessingSecurityScopedResource()
-                if mount(url) {
+                candidates.append(.bookmark(url, scoped: scoped, stale: stale))
+            } else {
+                UserDefaults.standard.removeObject(forKey: PAKLibrary.bookmarkKey)
+            }
+        }
+        mountCandidates(candidates)
+    }
+
+    private func mountCandidates(_ candidates: [Candidate]) {
+        isOpening = true
+        Task { @MainActor in
+            await self.mountFirst(candidates)
+            self.isOpening = false
+        }
+    }
+
+    /// Opens the first readable candidate. The 37k-entry table of contents of a full game is a
+    /// multi-megabyte JSON document, so it is decoded off the main thread.
+    private func mountFirst(_ candidates: [Candidate]) async {
+        var lastError: String?
+        for candidate in candidates {
+            switch await PAKLibrary.openArchive(at: candidate.url) {
+            case .success(let archive):
+                if case .bookmark(let url, let scoped, let stale) = candidate {
                     if scoped { securityScopedURL = url }
                     if stale, let refreshed = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
                         UserDefaults.standard.set(refreshed, forKey: PAKLibrary.bookmarkKey)
                     }
-                    return
                 }
-                if scoped { url.stopAccessingSecurityScopedResource() }
+                present(archive)
+                return
+            case .failure(let error):
+                lastError = "No se pudo abrir \(candidate.url.lastPathComponent): \(error)"
+                if case .bookmark(let url, let scoped, _) = candidate {
+                    if scoped { url.stopAccessingSecurityScopedResource() }
+                    UserDefaults.standard.removeObject(forKey: PAKLibrary.bookmarkKey)
+                }
             }
-            UserDefaults.standard.removeObject(forKey: PAKLibrary.bookmarkKey)
         }
-        phase = .needsImport(message: nil)
+        phase = .needsImport(message: lastError)
     }
 
-    @discardableResult
-    private func mount(_ url: URL) -> Bool {
-        do {
-            let archive = try PAKArchive(url: url)
-            let session = GameSession(assets: archive)
-            session.onExit = { [weak self] in
-                self?.unmount()
-            }
-            self.session = session
-            phase = .ready
-            return true
-        } catch {
-            phase = .needsImport(message: "No se pudo abrir \(url.lastPathComponent): \(error)")
-            return false
+    private static func openArchive(at url: URL) async -> Result<PAKArchive, Error> {
+        let opened = await Task.detached(priority: .userInitiated) {
+            OpenedArchive(Result { try PAKArchive(url: url) })
+        }.value
+        return opened.result
+    }
+
+    private func present(_ archive: PAKArchive) {
+        let session = GameSession(assets: archive)
+        session.onExit = { [weak self] in
+            self?.unmount()
         }
+        self.session = session
+        phase = .ready
     }
 
     func unmount() {
@@ -119,7 +171,8 @@ final class PAKLibrary: ObservableObject {
                 switch result {
                 case .success:
                     UserDefaults.standard.removeObject(forKey: PAKLibrary.bookmarkKey)
-                    self.mount(destination)
+                    self.phase = .importing("Abriendo \(destination.lastPathComponent)…")
+                    self.mountCandidates([.file(destination)])
                 case .failure(let error):
                     self.phase = .needsImport(message: "La importación falló: \(error.localizedDescription)")
                 }
@@ -129,18 +182,30 @@ final class PAKLibrary: ObservableObject {
 
     /// Opens the file in place (Files app document) and remembers it with a bookmark.
     func link(_ url: URL) {
+        guard !isOpening else { return }
         let scoped = url.startAccessingSecurityScopedResource()
+        let bookmark: Data
         do {
-            let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-            if mount(url) {
-                UserDefaults.standard.set(bookmark, forKey: PAKLibrary.bookmarkKey)
-                if scoped { securityScopedURL = url }
-                return
-            }
+            bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         } catch {
+            if scoped { url.stopAccessingSecurityScopedResource() }
             phase = .needsImport(message: "No se pudo vincular el archivo: \(error.localizedDescription)")
+            return
         }
-        if scoped { url.stopAccessingSecurityScopedResource() }
+        isOpening = true
+        phase = .importing("Abriendo \(url.lastPathComponent)…")
+        Task { @MainActor in
+            switch await PAKLibrary.openArchive(at: url) {
+            case .success(let archive):
+                UserDefaults.standard.set(bookmark, forKey: PAKLibrary.bookmarkKey)
+                if scoped { self.securityScopedURL = url }
+                self.present(archive)
+            case .failure(let error):
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                self.phase = .needsImport(message: "No se pudo abrir \(url.lastPathComponent): \(error)")
+            }
+            self.isOpening = false
+        }
     }
 }
 
