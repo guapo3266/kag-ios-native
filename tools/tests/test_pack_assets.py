@@ -153,7 +153,7 @@ class TranslationPassTests(unittest.TestCase):
         pa.apply_translation(texts, tr)
         dic = json.loads(texts["others/translate/assets/demo_dict.json"])
         es = dic["text"][0]["es-419"]
-        self.assertEqual(pa.TOKEN_RE.findall(es), ["[name]", "[p_]"])
+        self.assertEqual(pa.kag_tokens(es), ["[name]", "[p_]"])
         self.assertTrue(es.endswith("[p_]"))
         self.assertGreater(tr.stats["segment_fallback"], 0)
 
@@ -185,6 +185,121 @@ class TranslationPassTests(unittest.TestCase):
             self.assertEqual(len(calls), first_calls, "second run must be served from the cache")
             dic = json.loads(texts2["others/translate/assets/demo_dict.json"])
             self.assertEqual(dic["text"][0]["es-419"], "Hola, [name].[p_]")
+        finally:
+            shutil.rmtree(tmp)
+
+
+def table_translator(table, calls=None):
+    """Exact-match fake translator; unknown strings come back unchanged."""
+    def translate(texts):
+        if calls is not None:
+            calls.extend(texts)
+        return [table.get(t, t) for t in texts]
+    return translate
+
+
+class AttributeTranslationTests(unittest.TestCase):
+    TABLE = {
+        "Name:": "Nombre:",
+        "Trust": "Confianza",
+        "Normal mode.": "Modo normal.",
+        "Initial release": "Lanzamiento inicial",
+        "Since version 2.0, saves changed.": "Desde la versión 2.0, las partidas cambiaron.",
+        "Red incense": "Incienso rojo",
+        "Talk": "Hablar",
+        "Begin": "Comenzar",
+        "Say it": "Dilo 'ya'",
+    }
+
+    def _translate(self, sources, calls=None):
+        tr = pa.Translator(table_translator(self.TABLE, calls), pa.TranslationCache(None))
+        return tr.translate_units(sources)
+
+    def test_tx_attributes_keep_canonical_spacing(self):
+        src = "[tx_img x='160'  tx1='Name:' ][tx_img x='270'  n='f.name.name' ]"
+        self.assertEqual(self._translate([src])[src], "[tx_img x='160'  tx1='Nombre:' ][tx_img x='270'  n='f.name.name' ]")
+        src = "[tx_img tx1='Normal mode.'  l='y' ]"
+        self.assertEqual(self._translate([src])[src], "[tx_img tx1='Modo normal.'  l='y' ]")
+
+    def test_js_string_literal_translates_only_its_body(self):
+        src = "[tx_img tx1=\"&'Trust '\"  n='f.intro.trust'  l='x' ]"
+        self.assertEqual(self._translate([src])[src], "[tx_img tx1=\"&'Confianza '\"  n='f.intro.trust'  l='x' ]")
+        complex_expr = "[tx_img tx1=\"&'Trust '+f.name\"  l='x' ]"
+        self.assertEqual(self._translate([complex_expr])[complex_expr], complex_expr)
+
+    def test_dynamic_values_are_never_sent(self):
+        src = ("[button name='%n'  graphic='%gr'  hint='%hint' ]"
+               "[tx_img tx1='TF/effect/a.png'  tx2='f.foo.bar'  text='0xff0000'  hint='12'  tx='true' ]")
+        calls = []
+        self.assertEqual(self._translate([src], calls)[src], src)
+        self.assertEqual(calls, [])
+
+    def test_protected_edges_and_nested_brackets_survive(self):
+        src = "[tx_list tx='[[[Since version 2.0, saves changed.]]]' ][tx_list tx='・Initial release' ]"
+        self.assertEqual(self._translate([src])[src],
+                         "[tx_list tx='[[[Desde la versión 2.0, las partidas cambiaron.]]]' ][tx_list tx='・Lanzamiento inicial' ]")
+        src = "[tx_img tx1='Red incense「'  n='f.item.aroma_p'  tx2='」'  l='y' ]"
+        self.assertEqual(self._translate([src])[src], "[tx_img tx1='Incienso rojo「'  n='f.item.aroma_p'  tx2='」'  l='y' ]")
+
+    def test_quotes_in_translations_cannot_close_the_attribute(self):
+        src = "[ptext layer=1  text='Say it' ]"
+        self.assertEqual(self._translate([src])[src], "[ptext layer=1  text='Dilo ’ya’' ]")
+
+    def test_skeleton_detects_syntax_changes_only(self):
+        en = "[tx_img x='160'  tx1='Name:' ]"
+        self.assertEqual(pa.tag_skeleton(en), pa.tag_skeleton("[tx_img x='160'  tx1='Nombre:' ]"))
+        self.assertNotEqual(pa.tag_skeleton(en), pa.tag_skeleton("[tx_img x='161'  tx1='Nombre:' ]"))
+
+    def test_dictionary_pass_refreshes_masked_entries_and_button_hints(self):
+        cfg = {"translate": {"file": "d.json", "macro": ["tx_img"], "langs": ["en-US"]}}
+        dic = {
+            "text": [{"key": "[tx_img x='160'  tx1='名前：' ]", "en-US": "[tx_img x='160'  tx1='Name:' ]",
+                      "es-419": "[tx_img x='160'  tx1='Name:' ]"}],
+            "chara": [],
+            "hint": [{"key": "開始", "en-US": "Begin"}],
+            "graphic": [{"key": "menu/talk.png", "en-US": "Talk"}, {"key": "%gr", "en-US": None}],
+            "eval": [{"key": "f.a='未設定'", "en-US": "f.a='Name not set'"}],
+            "branch": [{"key": "f.a=='未設定'", "en-US": "f.a=='Name not set'"}],
+            "script": [],
+        }
+        texts = {"others/translate/assets/config.json": json.dumps(cfg),
+                 "others/translate/assets/d.json": json.dumps(dic, ensure_ascii=False)}
+        pa.apply_translation(texts, pa.Translator(table_translator(self.TABLE), pa.TranslationCache(None)))
+        out = json.loads(texts["others/translate/assets/d.json"])
+        self.assertEqual(out["text"][0]["es-419"], "[tx_img x='160'  tx1='Nombre:' ]")
+        self.assertEqual(out["hint"][0]["es-419"], "Comenzar")
+        self.assertEqual(out["graphic"][0]["es-419"], "Hablar")
+        self.assertNotIn("es-419", out["graphic"][1])
+        for section in ("eval", "branch", "script"):
+            self.assertEqual(out[section], dic[section])
+
+
+class TranslationCacheTests(unittest.TestCase):
+    def test_old_cache_drops_only_untranslated_identity_entries(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp, "cache.json")
+            key = pa.TranslationCache.key
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "target": "es-419", "entries": {
+                    key("Hello"): "Hola", key("Name:"): "Name:", key("Status:"): "Estado:",
+                    # whole [tx_img] units used to be sent as bare placeholders and cached as-is
+                    key("__KAG_0____KAG_1__"): "__KAG_0____KAG_1__"}}, fh)
+            cache = pa.TranslationCache(path)
+            self.assertEqual(cache.invalidated, 2)
+            self.assertIsNone(cache.get("Name:"))
+            self.assertEqual(cache.get("Hello"), "Hola")
+            calls = []
+            tr = pa.Translator(table_translator({"Name:": "Nombre:"}, calls), cache)
+            out = tr.translate_plain(["Hello", "Name:", "Status:"])
+            self.assertEqual(calls, ["Name:"], "only the invalidated entry is requested again")
+            self.assertEqual(out, {"Hello": "Hola", "Name:": "Nombre:", "Status:": "Estado:"})
+            with open(path, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["version"], pa.TranslationCache.VERSION)
+            # Identity results produced by the current version (names, "OK"...) stay cached.
+            cache.put("Aria", "Aria")
+            cache.flush()
+            self.assertEqual(pa.TranslationCache(path).get("Aria"), "Aria")
         finally:
             shutil.rmtree(tmp)
 

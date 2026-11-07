@@ -51,9 +51,9 @@ struct GameMenuView: View {
                         session.showMenu = false
                         session.showPerformance.toggle()
                     }
-                    menuButton("Cambiar juego", "externaldrive") {
+                    menuButton("Cambiar assets.pak", "externaldrive") {
                         session.showMenu = false
-                        session.confirm("¿Cerrar este juego y elegir otro assets.pak?") { ok in
+                        session.confirm("¿Cerrar el juego y volver al selector de assets.pak? Se perderá el progreso no guardado.") { ok in
                             if ok { session.exitGame() }
                         }
                     }

@@ -75,6 +75,19 @@ final class ScenarioTranslatorTests: XCTestCase {
         XCTAssertEqual(translated.tags.last?.name, "s")
     }
 
+    func testTranslatedIndexFollowsReplacements() {
+        let replacements = [
+            ScenarioTranslator.Replacement(start: 1, oldLength: 2, newLength: 4),
+            ScenarioTranslator.Replacement(start: 5, oldLength: 3, newLength: 1),
+        ]
+        XCTAssertEqual(ScenarioTranslator.translatedIndex(-1, through: replacements), -1)
+        XCTAssertEqual(ScenarioTranslator.translatedIndex(0, through: replacements), 0)
+        XCTAssertEqual(ScenarioTranslator.translatedIndex(2, through: replacements), 2, "inside a unit the offset is kept")
+        XCTAssertEqual(ScenarioTranslator.translatedIndex(4, through: replacements), 6)
+        XCTAssertEqual(ScenarioTranslator.translatedIndex(7, through: replacements), 7, "past a shorter unit: its last tag")
+        XCTAssertEqual(ScenarioTranslator.translatedIndex(9, through: replacements), 9)
+    }
+
     func testFallsBackToEnglishWhenSpanishMissing() throws {
         let translator = try makeTranslator()
         XCTAssertEqual(translator.memory.lookup("text", "テストメッセージです。[p_]"), "This is a secondary scene for [name].[p_]")

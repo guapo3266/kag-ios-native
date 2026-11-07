@@ -218,6 +218,42 @@ final class KAGRuntimeVMTests: XCTestCase {
         XCTAssertEqual(vm.engine.systemVariablesJSON(), "{}")
     }
 
+    func testActivateTranslationRetranslatesScenariosCachedBeforeThePlugin() throws {
+        // first.ks is parsed and cached before [loadjs translate/main.js] activates the dictionary;
+        // its macro body must not stay in the source language, and the longer translation
+        // (2 tags -> 4) must not break the positions the interpreter holds in that file.
+        let config = #"{"translate": {"file": "dict.json", "macro": [], "langs": ["es-419", "en-US"]}}"#
+        let dictionary = #"""
+        {"text": [{"key": "こんにちは[p]", "en-US": "Hello[p]", "es-419": "Hola,[r]amigo[p]"}],
+         "chara": [], "hint": [], "graphic": [], "eval": [], "branch": [], "script": []}
+        """#
+        let first = """
+        [macro name="greet"]
+        こんにちは[p]
+        [endmacro]
+        [loadjs storage="translate/main.js"]
+        [s]
+        [greet]
+        [s]
+        """
+        let vm = makeVM([
+            "others/translate/assets/config.json": config,
+            "others/translate/assets/dict.json": dictionary,
+            "scenario/first.ks": first,
+        ])
+        vm.start()
+        XCTAssertNotNil(vm.translator)
+        let cached = try XCTUnwrap(vm.scenarioCache["first.ks"])
+        XCTAssertFalse(cached.tags.contains { $0.name == "text" && $0.val == "こんにちは" }, "no untranslated copy stays cached")
+        XCTAssertTrue(cached.tags.contains { $0.name == "text" && $0.val == "amigo" })
+        XCTAssertTrue(text(vm).contains("Hola,"))
+        XCTAssertTrue(text(vm).contains("amigo"))
+        vm.tap()
+        XCTAssertTrue(vm.isStrongStop, "the macro returned to the remapped [greet] and reached the final [s]")
+        XCTAssertFalse(vm.halted)
+        XCTAssertEqual(vm.currentScenario, "first.ks")
+    }
+
     func testSystemVariablesAreSerialisedOncePerRun() {
         let vm = makeVM(["scenario/first.ks": "[eval exp=\"sf.a = 1\"][eval exp=\"sf.b = 2\"][eval exp=\"sf.c = 3\"][s]"])
         var payloads: [String] = []

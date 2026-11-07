@@ -842,8 +842,10 @@ public final class KAGRuntimeVM {
         locateY = rt.locateY
         keyConfigEnabled = rt.keyConfigEnabled
         if rt.translationActive && translator == nil {
-            activateTranslation()
+            // The snapshot's indices already refer to translated scenarios: drop the cache first
+            // so activation has nothing to re-translate (and nothing to re-index).
             scenarioCache.removeAll()
+            activateTranslation()
         }
         stage = rt.stage
         emit(.rebuild)
@@ -904,8 +906,44 @@ public final class KAGRuntimeVM {
             return false
         }
         translator = loaded
+        retranslateCachedScenarios(with: loaded)
         log(.info, "TyranoTranslate enabled, priority: \(loaded.memory.priority.joined(separator: ", "))")
         return true
+    }
+
+    /// Scenarios parsed before the dictionary was activated (`first.ks`, the file that loads the
+    /// plugin, macro files called first...) are translated now, so none stays cached in the
+    /// source language. Positions that point into them (the current tag, call and macro stacks,
+    /// macro definitions) move with the translated tags.
+    func retranslateCachedScenarios(with translator: ScenarioTranslator) {
+        guard !scenarioCache.isEmpty else { return }
+        var moved: [String: [ScenarioTranslator.Replacement]] = [:]
+        for (name, scenario) in Array(scenarioCache) {
+            let result = translator.translateWithReplacements(scenario)
+            scenarioCache[name] = result.scenario
+            if !result.replacements.isEmpty {
+                moved[name] = result.replacements
+            }
+        }
+        if let current = scenarioCache[currentScenario] {
+            tags = current.tags
+            labels = current.labels
+        }
+        guard !moved.isEmpty else { return }
+        func remap(_ index: Int, in storage: String) -> Int {
+            guard let replacements = moved[resolveScenarioName(storage)] else { return index }
+            return ScenarioTranslator.translatedIndex(index, through: replacements)
+        }
+        currentIndex = remap(currentIndex, in: currentScenario)
+        for i in callStack.indices {
+            callStack[i].index = remap(callStack[i].index, in: callStack[i].storage)
+        }
+        for i in macroStack.indices {
+            macroStack[i].index = remap(macroStack[i].index, in: macroStack[i].storage)
+        }
+        for (name, definition) in macros {
+            macros[name]?.index = remap(definition.index, in: definition.storage)
+        }
     }
 }
 #endif

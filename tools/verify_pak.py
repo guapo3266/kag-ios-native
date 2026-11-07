@@ -8,7 +8,7 @@ Checks performed:
   * optional expected substrings (e.g. Spanish CP1252 patch text)
   * every trimmed PNG decodes to (cropW, cropH) and, when --app-dir is given, reconstructs the
     original full canvas pixel-for-pixel (alpha everywhere, RGB wherever alpha > 0)
-  * optional translation dictionary invariants (es-419 present for text/chara, branch/eval/script
+  * optional translation dictionary invariants (es-419 present for text/chara/graphic/hint, branch/eval/script
     untouched)
 
 Exit status is 0 when every check passes, 1 otherwise.
@@ -195,9 +195,12 @@ def verify(pak_path: str, app_dir: Optional[str] = None, patch_zip: Optional[str
                 for entry in dictionary.get(section) or []:
                     if entry.get("en-US") and not entry.get("es-419"):
                         errors.append(f"translation: {section} entry {entry['key']!r} has no es-419")
-                    for tok in pa.TOKEN_RE.findall(entry.get("en-US", "")):
-                        if tok not in entry.get("es-419", ""):
-                            errors.append(f"translation: token {tok!r} lost in {entry['key']!r}")
+                    # Tags, %params, &expressions and line breaks must all survive; inside tags only
+                    # the human text of tx1/tx2/tx/text/hint attributes may differ.
+                    en_tokens = sorted(pa.tag_skeleton(t) for t in pa.kag_tokens(entry.get("en-US") or ""))
+                    es_tokens = sorted(pa.tag_skeleton(t) for t in pa.kag_tokens(entry.get("es-419") or ""))
+                    if entry.get("es-419") and en_tokens != es_tokens:
+                        errors.append(f"translation: KAG tokens changed in {entry['key']!r}")
             if app_dir:
                 orig_dict = _source_bytes(app_dir, patch_zip, "others/translate/assets/" + cfg["translate"]["file"])
                 if orig_dict is not None:

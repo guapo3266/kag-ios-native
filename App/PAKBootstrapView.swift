@@ -52,6 +52,8 @@ final class PAKLibrary: ObservableObject {
     }
 
     private var isOpening = false
+    private var activeName: String?
+    private var activeFolder: String?
 
     func locate() {
         guard !isOpening else { return }
@@ -60,15 +62,26 @@ final class PAKLibrary: ObservableObject {
         if let bundled = Bundle.main.url(forResource: "assets", withExtension: "pak") {
             candidates.append(.file(bundled))
         }
-        if let imported = PAKLibrary.importedURL, FileManager.default.fileExists(atPath: imported.path) {
-            candidates.append(.file(imported))
+        var imported: URL?
+        if let url = PAKLibrary.importedURL, FileManager.default.fileExists(atPath: url.path) {
+            imported = url
         }
         // File Sharing (Finder / iTunes) drops files into Documents.
+        var shared: URL?
         if let documents = try? FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false) {
-            let shared = documents.appendingPathComponent("assets.pak")
-            if FileManager.default.fileExists(atPath: shared.path) {
-                candidates.append(.file(shared))
+            let url = documents.appendingPathComponent("assets.pak")
+            if FileManager.default.fileExists(atPath: url.path) {
+                shared = url
             }
+        }
+        // A newer assets.pak copied into Documents must win over an older one imported earlier
+        // (and the other way round), so the most recently written or placed copy goes first.
+        if let imported = imported, let shared = shared, PAKLibrary.freshness(of: shared) > PAKLibrary.freshness(of: imported) {
+            candidates.append(.file(shared))
+            candidates.append(.file(imported))
+        } else {
+            if let imported = imported { candidates.append(.file(imported)) }
+            if let shared = shared { candidates.append(.file(shared)) }
         }
         if let data = UserDefaults.standard.data(forKey: PAKLibrary.bookmarkKey) {
             var stale = false
@@ -80,6 +93,13 @@ final class PAKLibrary: ObservableObject {
             }
         }
         mountCandidates(candidates)
+    }
+
+    /// When a copy was last written or placed on the device: Finder keeps the original
+    /// modification date when it copies a file, so the creation date of the copy counts too.
+    static func freshness(of url: URL) -> Date {
+        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+        return max(values?.contentModificationDate ?? .distantPast, values?.creationDate ?? .distantPast)
     }
 
     private func mountCandidates(_ candidates: [Candidate]) {
@@ -103,6 +123,8 @@ final class PAKLibrary: ObservableObject {
                         UserDefaults.standard.set(refreshed, forKey: PAKLibrary.bookmarkKey)
                     }
                 }
+                activeName = candidate.url.lastPathComponent
+                activeFolder = candidate.url.deletingLastPathComponent().lastPathComponent
                 present(archive)
                 return
             case .failure(let error):
@@ -136,13 +158,22 @@ final class PAKLibrary: ObservableObject {
         phase = .ready
     }
 
+    /// Closes the running game and returns to the file selector (nothing is searched again
+    /// automatically, so another assets.pak can be picked).
     func unmount() {
         session = nil
         if let url = securityScopedURL {
             url.stopAccessingSecurityScopedResource()
             securityScopedURL = nil
         }
-        phase = .needsImport(message: nil)
+        var message: String?
+        if let name = activeName {
+            let folder = activeFolder.map { " (\($0))" } ?? ""
+            message = "Se cerró \(name)\(folder). Elige otro archivo o pulsa “Buscar de nuevo” para usar el más reciente."
+        }
+        activeName = nil
+        activeFolder = nil
+        phase = .needsImport(message: message)
     }
 
     /// Copies the picked file into Application Support (works after the source disappears).
@@ -204,6 +235,8 @@ final class PAKLibrary: ObservableObject {
             case .success(let archive):
                 UserDefaults.standard.set(bookmark, forKey: PAKLibrary.bookmarkKey)
                 if scoped { self.securityScopedURL = url }
+                self.activeName = url.lastPathComponent
+                self.activeFolder = url.deletingLastPathComponent().lastPathComponent
                 self.present(archive)
             case .failure(let error):
                 if scoped { url.stopAccessingSecurityScopedResource() }

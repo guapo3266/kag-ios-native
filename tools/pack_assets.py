@@ -50,7 +50,7 @@ import urllib.request
 import zipfile
 import zlib
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 try:  # Pillow is listed in tools/requirements.txt; a pure zlib fallback is provided.
     from PIL import Image  # type: ignore
@@ -83,7 +83,7 @@ FONT_EXTENSIONS = {".ttf", ".otf", ".woff", ".woff2", ".ttc"}
 AUDIO_TRANSCODE = {".ogg": ".m4a", ".oga": ".m4a", ".opus": ".m4a"}
 VIDEO_TRANSCODE = {".webm": ".mp4", ".ogv": ".mp4"}
 
-TRANSLATABLE_SECTIONS = ("text", "chara")
+TRANSLATABLE_SECTIONS = ("text", "chara", "graphic", "hint")
 PROTECTED_SECTIONS = ("branch", "eval", "script")
 TARGET_LANG = "es-419"
 SOURCE_LANG = "en-US"
@@ -370,10 +370,10 @@ def normalize_text(text: str) -> str:
 # Translation (--translate-es)
 # --------------------------------------------------------------------------------------
 
-TOKEN_RE = re.compile(
+# Tokens other than tags that must survive translation verbatim.
+_OTHER_TOKEN_RE = re.compile(
     r"""
-      \[(?:[^\[\]]|\[[^\[\]]*\])*\]               # KAG tag, one level of nested brackets
-    | %[A-Za-z_][\w.]*(?:\|[^\s\[\]]*)?          # %macro_param (optionally %param|default)
+      %[A-Za-z_][\w.]*(?:\|[^\s\[\]]*)?          # %macro_param (optionally %param|default)
     | &[A-Za-z_$][\w$.]*(?:\[[^\]]*\])*          # &expression binding
     | \r\n | \r | \n                               # real line breaks
     | \\r\\n | \\r | \\n                           # escaped line breaks
@@ -384,14 +384,70 @@ PLACEHOLDER_RE = re.compile(r"_\s*_\s*K\s*A\s*G\s*_\s*(\d+)\s*_\s*_", re.IGNOREC
 _HAS_WORD = re.compile(r"[A-Za-z]")
 
 
+def has_words(masked: str) -> bool:
+    """Latin letters outside the ``__KAG_n__`` placeholders (which contain letters themselves)."""
+    return bool(_HAS_WORD.search(PLACEHOLDER_RE.sub("", masked)))
+
+
+def _scan_tag(text: str, start: int, quotes: bool = True) -> Optional[int]:
+    """End (exclusive) of the KAG tag opening at ``text[start] == '['``.
+
+    Quoted attribute values may contain brackets (``tx='[[[Note]]]'``); brackets outside
+    quotes nest (``exp="f.a[0]"``). Returns None when the tag is not closed."""
+    depth = 0
+    quote = ""
+    for i in range(start, len(text)):
+        c = text[i]
+        if quote:
+            if c == quote:
+                quote = ""
+        elif quotes and c in "'\"":
+            quote = c
+        elif c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
+
+
+def iter_kag_tokens(text: str) -> Iterator[Tuple[int, int]]:
+    """(start, end) of every KAG tag, %param, &expression and line break, left to right."""
+    pos = 0
+    n = len(text)
+    while pos < n:
+        if text[pos] == "[":
+            end = _scan_tag(text, pos)
+            if end is None:
+                end = _scan_tag(text, pos, quotes=False)  # unbalanced quote: bracket depth only
+            if end is not None:
+                yield pos, end
+                pos = end
+                continue
+        m = _OTHER_TOKEN_RE.match(text, pos)
+        if m and m.end() > pos:
+            yield pos, m.end()
+            pos = m.end()
+            continue
+        pos += 1
+
+
+def kag_tokens(text: str) -> List[str]:
+    return [text[a:b] for a, b in iter_kag_tokens(text)]
+
+
 def mask_kag_tokens(text: str) -> Tuple[str, List[str]]:
     tokens: List[str] = []
-
-    def repl(m: re.Match) -> str:
-        tokens.append(m.group(0))
-        return PLACEHOLDER_FMT.format(len(tokens) - 1)
-
-    return TOKEN_RE.sub(repl, text), tokens
+    parts: List[str] = []
+    pos = 0
+    for a, b in iter_kag_tokens(text):
+        parts.append(text[pos:a])
+        tokens.append(text[a:b])
+        parts.append(PLACEHOLDER_FMT.format(len(tokens) - 1))
+        pos = b
+    parts.append(text[pos:])
+    return "".join(parts), tokens
 
 
 def _edge_runs(masked: str) -> Tuple[List[int], List[int]]:
@@ -437,6 +493,137 @@ def unmask_kag_tokens(translated: str, tokens: List[str], masked_source: str) ->
     return PLACEHOLDER_RE.sub(lambda m: tokens[int(m.group(1))], translated)
 
 
+# Human-readable text inside tags: macro attributes such as [tx_img tx1='Name:'],
+# [tx_list tx='...'], [ptext text='...'] or [button hint='...'].
+TRANSLATABLE_ATTRIBUTES = frozenset({"tx1", "tx2", "tx", "text", "hint"})
+
+_TAG_NAME_RE = re.compile(r"\[\s*[^\s\[\]=]+")
+_ATTR_RE = re.compile(r"""([A-Za-z_][\w\-]*)\s*=\s*(?:'([^']*)'|"([^"]*)"|([^\s\]'"]+))""")
+_JS_STRING_RE = re.compile(r"""^&?(['"])((?:(?!\1)[^\\])*)\1$""")
+_JS_PATH_RE = re.compile(r"^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[[^\]]*\])+$")
+_NUMBER_RE = re.compile(r"^[-+]?(?:\d+\.?\d*|\.\d+)(?:%|px)?$")
+_COLOR_RE = re.compile(r"^(?:0x|#)[0-9A-Fa-f]{3,8}$")
+_ASSET_RE = re.compile(r"\.(?:png|jpe?g|gif|webp|bmp|ogg|m4a|mp3|wav|opus|mp4|webm|ogv|ks|js|json|css|html?|txt|ttf|otf|woff2?)$",
+                       re.IGNORECASE)
+_PATH_RE = re.compile(r"^[\w.\-]+(?:/[\w.\-]+)+/?$")
+_KEYWORDS = frozenset({"true", "false", "none", "null", "undefined", "default", "auto"})
+# Inside literals: bracket runs, Japanese quotes / bullets and line breaks stay verbatim.
+_LITERAL_TOKEN_RE = re.compile(
+    r"\[+|\]+|[「」『』【】・]|%[A-Za-z_][\w.]*|&[A-Za-z_$][\w$.]*|<br\s*/?>|\r\n|\r|\n|\\r\\n|\\r|\\n")
+
+
+def tag_attribute_spans(tag: str) -> List[Tuple[str, int, int, str]]:
+    """``(name, value_start, value_end, quote)`` of every ``key=value`` attribute of a tag."""
+    m = _TAG_NAME_RE.match(tag)
+    if not m or not tag.endswith("]"):
+        return []
+    out: List[Tuple[str, int, int, str]] = []
+    pos = m.end()
+    end = len(tag) - 1
+    while pos < end:
+        if tag[pos].isspace():
+            pos += 1
+            continue
+        a = _ATTR_RE.match(tag, pos, end)
+        if a:
+            for group, quote in ((2, "'"), (3, '"'), (4, "")):
+                if a.group(group) is not None:
+                    out.append((a.group(1), a.start(group), a.end(group), quote))
+                    break
+            pos = a.end()
+            continue
+        nxt = pos
+        while nxt < end and not tag[nxt].isspace():
+            nxt += 1
+        pos = max(nxt, pos + 1)
+    return out
+
+
+def is_human_text(value: str) -> bool:
+    """False for dynamic or technical values: numbers, colours, JS paths, files, keywords."""
+    t = value.strip()
+    if not _HAS_WORD.search(t) or t.lower() in _KEYWORDS:
+        return False
+    if _NUMBER_RE.match(t) or _COLOR_RE.match(t) or _JS_PATH_RE.match(t):
+        return False
+    if _ASSET_RE.search(t) or _PATH_RE.match(t) or re.fullmatch(r"\*\w+", t):
+        return False
+    return True
+
+
+def translatable_span(value: str) -> Optional[Tuple[int, int, str]]:
+    """``(start, end, js_quote)`` of the human text inside an attribute value.
+
+    Plain text translates whole; a single JavaScript string literal (``&'Trust '`` or
+    ``'Text'``) translates only its body. ``%param``, other ``&expressions`` and anything
+    technical are left alone (None)."""
+    if not value.strip():
+        return None
+    m = _JS_STRING_RE.match(value)
+    if m:
+        if not is_human_text(m.group(2)):
+            return None
+        return m.start(2), m.end(2), m.group(1)
+    if value.startswith(("&", "%")) or not is_human_text(value):
+        return None
+    return 0, len(value), ""
+
+
+def mask_literal(text: str) -> Tuple[str, List[str]]:
+    tokens: List[str] = []
+
+    def repl(m: re.Match) -> str:
+        tokens.append(m.group(0))
+        return PLACEHOLDER_FMT.format(len(tokens) - 1)
+
+    return _LITERAL_TOKEN_RE.sub(repl, text), tokens
+
+
+def split_literal_edges(text: str) -> Tuple[str, str, str]:
+    """``(prefix, core, suffix)``: protected tokens and spaces at either end of a literal
+    (``[[[``, ``「``, ``・``...) are kept out of the translation request entirely."""
+    edge = r"(?:\s|" + _LITERAL_TOKEN_RE.pattern + r")*"
+    lead = re.match(edge, text)
+    start = lead.end() if lead else 0
+    end = len(text)
+    while end > start:
+        m = re.search(r"(?:\s|" + _LITERAL_TOKEN_RE.pattern + r")$", text[start:end])
+        if not m or m.start() == m.end():
+            break
+        end = start + m.start()
+    return text[:start], text[start:end], text[end:]
+
+
+def fit_quotes(text: str, attr_quote: str, js_quote: str) -> Optional[str]:
+    """Makes a translation safe inside its quotes (typographic quotes replace delimiters)."""
+    for q in {attr_quote, js_quote}:
+        if q:
+            text = text.replace(q, "’" if q == "'" else "”")
+    if js_quote:
+        text = text.replace("\\", "/")
+    if not attr_quote and re.search(r"[\s\[\]'\"]", text):
+        return None  # an unquoted value cannot hold spaces or quotes
+    return text
+
+
+def tag_skeleton(tag: str) -> str:
+    """The tag with every translatable literal blanked: equal skeletons mean the KAG syntax,
+    attribute names, quoting and dynamic values were preserved by the translation."""
+    pieces: List[str] = []
+    pos = 0
+    for name, vs, ve, _quote in tag_attribute_spans(tag):
+        if name.lower() not in TRANSLATABLE_ATTRIBUTES:
+            continue
+        span = translatable_span(tag[vs:ve])
+        if span is None:
+            continue
+        pieces.append(tag[pos:vs + span[0]])
+        pieces.append("…")
+        pos = vs + span[1]
+    pieces.append(tag[pos:])
+    return "".join(pieces)
+
+
 _LATAM_LEXICON = {
     "ordenador": "computadora",
     "ordenadores": "computadoras",
@@ -477,19 +664,39 @@ def to_latam_spanish(text: str) -> str:
 
 
 class TranslationCache:
+    VERSION = 2
+
     def __init__(self, path: Optional[str]):
         self.path = path
         self.lock = threading.Lock()
         self.entries: Dict[str, str] = {}
         self.dirty = False
+        self.invalidated = 0
         if path and os.path.isfile(path):
             try:
                 with open(path, "r", encoding="utf-8") as fh:
                     data = json.load(fh)
                 if isinstance(data, dict) and isinstance(data.get("entries"), dict):
                     self.entries = {str(k): str(v) for k, v in data["entries"].items()}
+                    if int(data.get("version") or 1) < self.VERSION:
+                        self._drop_untranslated()
             except (OSError, ValueError) as exc:
                 warn(f"ignoring unreadable translation cache {path}: {exc}")
+
+    def _drop_untranslated(self) -> None:
+        """Caches written before tag attributes were translated may hold values identical to
+        their English source (whole [tx_img] / [tx_list] / [btn/] units were masked as one
+        opaque token). Those are dropped once so they are requested again; every real
+        translation is kept."""
+        prefix = self.key("")
+        for key in list(self.entries):
+            if not key.startswith(prefix):
+                continue
+            source = key[len(prefix):]
+            if _HAS_WORD.search(source) and " ".join(self.entries[key].split()) == " ".join(source.split()):
+                del self.entries[key]
+                self.invalidated += 1
+        self.dirty = True
 
     @staticmethod
     def key(text: str) -> str:
@@ -510,7 +717,7 @@ class TranslationCache:
         with self.lock:
             if not self.dirty:
                 return
-            payload = {"version": 1, "target": TARGET_LANG, "entries": self.entries}
+            payload = {"version": self.VERSION, "target": TARGET_LANG, "entries": self.entries}
             directory = os.path.dirname(os.path.abspath(self.path))
             os.makedirs(directory, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=".translation_cache.", dir=directory)
@@ -696,33 +903,81 @@ class Translator:
         """Splits text into (is_token, piece) items."""
         items: List[Tuple[bool, str]] = []
         pos = 0
-        for m in TOKEN_RE.finditer(text):
-            if m.start() > pos:
-                items.append((False, text[pos:m.start()]))
-            items.append((True, m.group(0)))
-            pos = m.end()
+        for a, b in iter_kag_tokens(text):
+            if a > pos:
+                items.append((False, text[pos:a]))
+            items.append((True, text[a:b]))
+            pos = b
         if pos < len(text):
             items.append((False, text[pos:]))
         return items
+
+    def translate_tag_attributes(self, tags: Iterable[str]) -> Dict[str, str]:
+        """Translates the human text in ``tx1`` / ``tx2`` / ``tx`` / ``text`` / ``hint``
+        attributes. Only the literal changes: tag name, attribute order, quotes, the
+        ``reduce.tagToString`` spacing and every dynamic value stay byte-identical."""
+        plans: Dict[str, List[Tuple[int, int, str, str, List[str], str, str]]] = {}  # tag -> literal edits
+        literals: List[str] = []
+        for tag in dict.fromkeys(tags):
+            edits = []
+            for name, vs, ve, quote in tag_attribute_spans(tag):
+                if name.lower() not in TRANSLATABLE_ATTRIBUTES:
+                    continue
+                span = translatable_span(tag[vs:ve])
+                if span is None:
+                    continue
+                start, end = vs + span[0], vs + span[1]
+                prefix, core, suffix = split_literal_edges(tag[start:end])
+                masked, tokens = mask_literal(core)
+                if not has_words(masked):
+                    continue
+                edits.append((start + len(prefix), end - len(suffix), core, masked, tokens, quote, span[2]))
+                literals.append(masked)
+            if edits:
+                plans[tag] = edits
+        translated = self.translate_plain(literals) if literals else {}
+        out: Dict[str, str] = {}
+        for tag, edits in plans.items():
+            new = tag
+            for start, end, core, masked, tokens, quote, js_quote in sorted(edits, key=lambda e: -e[0]):
+                dst = translated.get(masked)
+                if dst is None:
+                    continue
+                restored = unmask_kag_tokens(to_latam_spanish(dst.strip()), tokens, masked)
+                restored = fit_quotes(restored, quote, js_quote) if restored is not None else None
+                if restored is None or not restored.strip():
+                    continue
+                new = new[:start] + restored + new[end:]
+            if new != tag:
+                out[tag] = new
+        return out
 
     def translate_units(self, sources: Sequence[str]) -> Dict[str, Optional[str]]:
         masked_map: Dict[str, Tuple[str, List[str]]] = {}
         for src in dict.fromkeys(sources):
             masked_map[src] = mask_kag_tokens(src)
-        translated = self.translate_plain([m for m, _ in masked_map.values() if _HAS_WORD.search(m)])
+        translated = self.translate_plain([m for m, _ in masked_map.values() if has_words(m)])
+        # Tags keep their syntax; only human text in their attributes is translated.
+        tag_tr = self.translate_tag_attributes(
+            tok for _, tokens in masked_map.values() for tok in tokens if tok.startswith("["))
+
+        def translated_tokens(tokens: List[str]) -> List[str]:
+            return [tag_tr.get(tok, tok) for tok in tokens]
 
         out: Dict[str, Optional[str]] = {}
         fallback: List[str] = []
         for src, (masked, tokens) in masked_map.items():
-            if not _HAS_WORD.search(masked):
-                out[src] = src  # nothing translatable (only tags / punctuation)
+            new_tokens = translated_tokens(tokens)
+            if not has_words(masked):
+                # Only tags / punctuation outside the tags: the attribute literals carry the text.
+                out[src] = PLACEHOLDER_RE.sub(lambda m: new_tokens[int(m.group(1))], masked)
                 continue
             dst = translated.get(masked)
             if dst is None:
                 out[src] = None
                 continue
             # LatAm lexicon runs on the masked text so KAG tokens (asset names...) stay intact.
-            restored = unmask_kag_tokens(to_latam_spanish(dst), tokens, masked)
+            restored = unmask_kag_tokens(to_latam_spanish(dst), new_tokens, masked)
             if restored is None:
                 fallback.append(src)
             else:
@@ -740,7 +995,10 @@ class Translator:
                 pieces: List[str] = []
                 ok = True
                 for is_tok, piece in self._split_segments(src):
-                    if is_tok or not _HAS_WORD.search(piece):
+                    if is_tok:
+                        pieces.append(tag_tr.get(piece, piece))
+                        continue
+                    if not _HAS_WORD.search(piece):
                         pieces.append(piece)
                         continue
                     core = piece.strip()
@@ -801,7 +1059,8 @@ def apply_translation(texts: Dict[str, str], translator: Translator) -> Dict[str
             if not isinstance(en, str) or not en.strip():
                 continue
             existing = entry.get(TARGET_LANG)
-            if isinstance(existing, str) and existing.strip():
+            # An es-419 identical to en-US is the old masked-tag fallback, not a translation.
+            if isinstance(existing, str) and existing.strip() and existing != en:
                 continue
             pending.setdefault(en, []).append(entry)
 
@@ -828,6 +1087,7 @@ def apply_translation(texts: Dict[str, str], translator: Translator) -> Dict[str
         "pending": len(pending),
         "applied": applied,
         "offline": translator.offline,
+        "cache_invalidated": translator.cache.invalidated,
         **translator.stats,
     })
     return report

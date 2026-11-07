@@ -25,7 +25,13 @@ python3 tools/verify_pak.py assets.pak --app-dir path/to/resources/app --patch-z
 ```
 
 * `--translate-es` caches translations in `.translation_cache.json` (resumable) and never touches the
-  `branch`, `eval` or `script` dictionary sections. Without network access entries fall back to `en-US`.
+  `branch`, `eval` or `script` dictionary sections (their string literals take part in comparisons).
+  Without network access entries fall back to `en-US`.
+* Inside tags only the human text of `tx1`, `tx2`, `tx`, `text` and `hint` attributes is translated
+  (`[tx_img tx1='Name:' ]`, `&'Label '` string literals); `%params`, JavaScript paths, file names,
+  colours and numbers stay byte-identical, as does the `reduce.tagToString` spacing. The `graphic`
+  and `hint` sections (button tooltips) are translated too, and `es-419` values identical to `en-US`
+  are refreshed. Caches written by older versions drop their untranslated identity entries once.
 * Install `ffmpeg` to convert `.ogg` to `.m4a` (AAC 160k) and `.webm` to `.mp4` (H.264). Without it the
   original files are stored and a warning is printed.
 
@@ -39,7 +45,8 @@ xcodebuild build -project KAGNativeiOS.xcodeproj -scheme KAGNativeiOS -configura
 
 Put `assets.pak` in `App/Resources/` to bundle it. Otherwise the app starts with an import screen
 (Files app, copy or link in place) and also picks up `assets.pak` copied into its Documents folder
-through Finder file sharing.
+through Finder file sharing. When both an imported copy and a Documents copy exist, the most recently
+written or placed one is used; the in-game menu entry "Cambiar assets.pak" returns to the selector.
 
 ## Gestures
 

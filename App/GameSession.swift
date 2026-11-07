@@ -71,7 +71,7 @@ final class GameSession: ObservableObject {
 
     init(assets: AssetProvider) {
         self.assets = assets
-        let vm = KAGRuntimeVM(assets: assets)
+        let vm = KAGRuntimeVM(assets: assets, options: GameSession.vmOptions(for: assets))
         self.vm = vm
         self.title = vm.title
         self.saveStore = try? SaveStore(directory: SaveStore.defaultDirectory(projectID: vm.config.projectID),
@@ -96,6 +96,12 @@ final class GameSession: ObservableObject {
             #endif
         }
         wire(vm)
+    }
+
+    /// When the game ships the translation plugin, its dictionary is active before `first.ks`
+    /// is parsed, so no scenario or early `[eval]` ever runs in the source language.
+    static func vmOptions(for assets: AssetProvider) -> KAGRuntimeVM.Options {
+        KAGRuntimeVM.Options(forceTranslation: assets.exists("others/translate/assets/config.json"))
     }
 
     // MARK: Wiring
@@ -226,7 +232,7 @@ final class GameSession: ObservableObject {
         flush()
         audio.stopAll()
         textures.removeAll()
-        let fresh = KAGRuntimeVM(assets: assets)
+        let fresh = KAGRuntimeVM(assets: assets, options: GameSession.vmOptions(for: assets))
         vm = fresh
         wire(fresh)
         messagesHiddenByUser = false

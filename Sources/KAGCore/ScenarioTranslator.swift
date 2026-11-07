@@ -181,7 +181,21 @@ public final class ScenarioTranslator {
 
     /// `parseScenarioHook`: replaces translated text units and re-indexes labels.
     public func translate(_ scenario: KAGScenario) -> KAGScenario {
+        translateWithReplacements(scenario).scenario
+    }
+
+    /// A translated unit: `oldLength` source tags starting at `start` became `newLength` tags.
+    public struct Replacement: Equatable {
+        public var start: Int
+        public var oldLength: Int
+        public var newLength: Int
+    }
+
+    /// Same as `translate`, also reporting where tag indices moved (needed when a scenario that
+    /// was already running is translated after the fact).
+    public func translateWithReplacements(_ scenario: KAGScenario) -> (scenario: KAGScenario, replacements: [Replacement]) {
         var result = scenario
+        var replacements: [Replacement] = []
         let source = scenario.tags
         let units = parseScene(source)
         // Units are ordered and disjoint: the translated scenario is assembled in one pass
@@ -204,6 +218,7 @@ public final class ScenarioTranslator {
                 copy.line = line + tag.line
                 rebuilt.append(copy)
             }
+            replacements.append(Replacement(start: unit.start, oldLength: unit.length, newLength: replacement.count))
             cursor = unit.start + unit.length
         }
         if changed {
@@ -211,7 +226,30 @@ public final class ScenarioTranslator {
             result.tags = rebuilt
         }
         result.reindexLabels()
-        return result
+        return (result, replacements)
+    }
+
+    /// Index in the translated scenario of the tag that was at `index` in the source. An index
+    /// inside a replaced unit keeps its offset when the translation is long enough, otherwise it
+    /// moves to the unit's last tag (where a `[p]` / `[l]` wait usually sits).
+    public static func translatedIndex(_ index: Int, through replacements: [Replacement]) -> Int {
+        var offset = 0
+        for replacement in replacements {
+            if index < replacement.start {
+                break
+            }
+            let end = replacement.start + replacement.oldLength
+            if index >= end {
+                offset += replacement.newLength - replacement.oldLength
+                continue
+            }
+            let newStart = replacement.start + offset
+            if replacement.newLength == 0 {
+                return newStart - 1
+            }
+            return newStart + min(index - replacement.start, replacement.newLength - 1)
+        }
+        return index + offset
     }
 
     /// Tag start hooks registered by `translate.registerHooks`.
