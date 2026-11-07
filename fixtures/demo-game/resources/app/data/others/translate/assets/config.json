@@ -1,0 +1,28 @@
+{
+  "translate": {
+    "file": "demo_dict.json",
+    "macro": [
+      "name",
+      "p_",
+      "lr_",
+      "button",
+      "tx_img"
+    ],
+    "langs": [
+      "en-US"
+    ]
+  },
+  "update": {
+    "file": "",
+    "langs": [
+      "en-US"
+    ],
+    "props": [
+      "text",
+      "chara",
+      "eval",
+      "branch",
+      "script"
+    ]
+  }
+}

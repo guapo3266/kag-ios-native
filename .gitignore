@@ -1,0 +1,17 @@
+# Xcode & SwiftPM
+.build/
+DerivedData/
+build/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+.swiftpm/
+
+# Packed game containers & binaries (never commit game assets to CI repo)
+*.pak
+*.ipa
+*.sav
+__pycache__/
+.venv/
+.translation_cache.json
+.DS_Store

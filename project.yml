@@ -1,0 +1,106 @@
+name: KAGNativeiOS
+options:
+  bundleIdPrefix: com.kagengine
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  developmentLanguage: es
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: "NO"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    CLANG_ENABLE_MODULES: "YES"
+    SWIFT_STRICT_CONCURRENCY: minimal
+targets:
+  KAGCore:
+    type: framework
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources/KAGCore
+    dependencies:
+      - sdk: JavaScriptCore.framework
+    settings:
+      base:
+        PRODUCT_NAME: KAGCore
+        PRODUCT_BUNDLE_IDENTIFIER: com.kagengine.nativeios.KAGCore
+        GENERATE_INFOPLIST_FILE: "YES"
+        DEFINES_MODULE: "YES"
+        SKIP_INSTALL: "YES"
+        BUILD_LIBRARY_FOR_DISTRIBUTION: "NO"
+        APPLICATION_EXTENSION_API_ONLY: "NO"
+  KAGNativeiOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: App
+        excludes:
+          - "**/.gitkeep"
+          - "**/README.md"
+    dependencies:
+      - target: KAGCore
+        embed: true
+      - sdk: SpriteKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: JavaScriptCore.framework
+      - sdk: CoreImage.framework
+    info:
+      path: Config/KAGNativeiOS-Info.plist
+      properties:
+        CFBundleDisplayName: KAG Native
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        CFBundleDevelopmentRegion: es
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: false
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UIApplicationSupportsIndirectInputEvents: true
+        ITSAppUsesNonExemptEncryption: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.kagengine.pak
+            UTTypeDescription: KAG Asset Pack
+            UTTypeConformsTo:
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - pak
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: KAG Asset Pack
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Owner
+            LSItemContentTypes:
+              - com.kagengine.pak
+    settings:
+      base:
+        PRODUCT_NAME: KAGNativeiOS
+        PRODUCT_BUNDLE_IDENTIFIER: com.kagengine.nativeios
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+        ENABLE_PREVIEWS: "NO"
+        ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS: "NO"
+schemes:
+  KAGNativeiOS:
+    build:
+      targets:
+        KAGNativeiOS: all
+        KAGCore: all
+    run:
+      config: Debug
+    profile:
+      config: Release
+    archive:
+      config: Release

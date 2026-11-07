@@ -1,0 +1,233 @@
+import Foundation
+
+/// Port of TyranoTranslate `memory.js`: dictionary lookup with language priority.
+public final class TranslationMemory {
+    /// prop (`text`, `chara`, `eval`, ...) -> key -> language -> translation.
+    public private(set) var dictionary: [String: [String: [String: String]]] = [:]
+    public var priority: [String]
+
+    public init(json: [String: Any], priority: [String]) {
+        self.priority = priority
+        for (prop, value) in json {
+            guard let list = value as? [Any] else { continue }
+            var map: [String: [String: String]] = [:]
+            for item in list {
+                guard let entry = item as? [String: Any], let key = entry["key"] as? String else { continue }
+                var langs: [String: String] = [:]
+                for (lang, text) in entry where lang != "key" {
+                    if let s = text as? String {
+                        langs[lang] = s
+                    }
+                }
+                map[key] = langs
+            }
+            dictionary[prop] = map
+        }
+    }
+
+    public convenience init(data: Data, priority: [String]) throws {
+        let object = try JSONSerialization.jsonObject(with: data, options: [])
+        self.init(json: object as? [String: Any] ?? [:], priority: priority)
+    }
+
+    /// `memory.lookup(prop, key)`: first non-empty translation in priority order.
+    public func lookup(_ prop: String, _ key: String?) -> String? {
+        guard let key = key, let entry = dictionary[prop]?[key] else { return nil }
+        for lang in priority {
+            if let text = entry[lang], !text.isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+}
+
+/// `data/others/translate/assets/config.json`.
+public struct TranslateConfig: Equatable {
+    public var file: String
+    public var macros: [String]
+    public var langs: [String]
+
+    public init(file: String, macros: [String], langs: [String]) {
+        self.file = file
+        self.macros = macros
+        self.langs = langs
+    }
+
+    public init?(data: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let translate = object["translate"] as? [String: Any] else { return nil }
+        file = translate["file"] as? String ?? ""
+        macros = translate["macro"] as? [String] ?? []
+        langs = translate["langs"] as? [String] ?? []
+    }
+}
+
+/// Native port of TyranoTranslate (`reduce.js` + `translate.js` + `memory.js`).
+///
+/// * `translate(_:)` is the `parseScenario` hook: consecutive unit tags on the same line
+///   (text, `emb`, `p`, `l`, `r`, `lr` plus `config.translate.macro`) are grouped into units,
+///   looked up in the `text` dictionary and replaced by the parsed translation.
+/// * `applyTagHooks(name:pm:)` mirrors the `button` / `chara_ptext` / `eval` / `if` / `elsif`
+///   start hooks (`graphic`, `hint`, `chara`, `eval`, `branch` dictionaries).
+public final class ScenarioTranslator {
+    public static let defaultUnitTags: Set<String> = ["text", "emb", "p", "l", "r", "lr"]
+    public static let blockTags: [String: String] = ["html": "endhtml", "iscript": "endscript"]
+    public static let assetsDirectory = "others/translate/assets/"
+
+    public struct Unit: Equatable {
+        public var start: Int
+        public var end: Int
+        public var tags: [KAGTag]
+        public var source: String
+
+        public var length: Int { end - start }
+    }
+
+    public struct Units: Equatable {
+        public var text: [Unit] = []
+        public var script: [Unit] = []
+        public var html: [Unit] = []
+    }
+
+    public let memory: TranslationMemory
+    public private(set) var unitTags: Set<String>
+    public let config: TranslateConfig?
+    private let parser = KAGParser()
+
+    public init(memory: TranslationMemory, macros: [String] = [], config: TranslateConfig? = nil) {
+        self.memory = memory
+        self.unitTags = ScenarioTranslator.defaultUnitTags.union(macros)
+        self.config = config
+    }
+
+    /// Loads `config.json` + the configured dictionary from the assets.
+    /// Priority: `preferredLanguages` (default `es-419`, `en-US`) followed by `config.langs`.
+    public static func load(from assets: AssetProvider, preferredLanguages: [String] = ["es-419", "en-US"]) -> ScenarioTranslator? {
+        guard let configData = assets.data(for: assetsDirectory + "config.json"),
+              let config = TranslateConfig(data: configData), !config.file.isEmpty,
+              let dictData = assets.data(for: assetsDirectory + config.file) else { return nil }
+        var priority: [String] = []
+        for lang in preferredLanguages + config.langs where !priority.contains(lang) {
+            priority.append(lang)
+        }
+        guard let memory = try? TranslationMemory(data: dictData, priority: priority) else { return nil }
+        return ScenarioTranslator(memory: memory, macros: config.macros, config: config)
+    }
+
+    public func addUnitTags(_ names: [String]) {
+        unitTags.formUnion(names)
+    }
+
+    // MARK: reduce.js
+
+    public func isUnitTag(_ tag: KAGTag) -> Bool {
+        unitTags.contains(tag.name)
+    }
+
+    public func parseScene(_ tags: [KAGTag]) -> Units {
+        var units = Units()
+        var start: Int?
+        var blocks: [String] = []
+        for (i, tag) in tags.enumerated() {
+            if isUnitTag(tag) {
+                if start == nil {
+                    start = i
+                } else if tag.line != tags[i - 1].line, let s = start {
+                    addUnit(&units, blocks: blocks, tags: tags, start: s, end: i)
+                    start = i
+                }
+            } else if let s = start {
+                addUnit(&units, blocks: blocks, tags: tags, start: s, end: i)
+                start = nil
+            }
+            if let close = ScenarioTranslator.blockTags[tag.name] {
+                blocks.append(close)
+            } else if let last = blocks.last, last == tag.name {
+                blocks.removeLast()
+            }
+        }
+        return units
+    }
+
+    private func addUnit(_ units: inout Units, blocks: [String], tags: [KAGTag], start: Int, end: Int) {
+        let slice = Array(tags[start..<end])
+        let unit = Unit(start: start, end: end, tags: slice, source: ScenarioTranslator.unitToString(slice))
+        if blocks.isEmpty {
+            units.text.append(unit)
+        } else if blocks.last == "endscript" {
+            units.script.append(unit)
+        } else if blocks.last == "endhtml" {
+            units.html.append(unit)
+        }
+    }
+
+    public static func unitToString(_ tags: [KAGTag]) -> String {
+        tags.reduce(into: "") { result, tag in
+            result += tag.name == "text" ? tag.val : tagToString(tag)
+        }
+    }
+
+    /// `reduce.tagToString`: `[name key='value'  key2='value2' ]`.
+    public static func tagToString(_ tag: KAGTag) -> String {
+        var params = ""
+        for (key, value) in tag.pm.pairs {
+            params += " " + key + "='" + value + "' "
+        }
+        return "[" + tag.name + params + "]"
+    }
+
+    // MARK: translate.js
+
+    /// `parseScenarioHook`: replaces translated text units and re-indexes labels.
+    public func translate(_ scenario: KAGScenario) -> KAGScenario {
+        var result = scenario
+        let units = parseScene(scenario.tags)
+        var offset = 0
+        for unit in units.text {
+            guard let text = memory.lookup("text", unit.source) else { continue }
+            let replacement = parser.parse(text, name: scenario.name).tags
+            let line = unit.tags.first?.line ?? 0
+            let cloned = replacement.map { tag -> KAGTag in
+                var copy = tag
+                copy.line = line + tag.line
+                return copy
+            }
+            let lower = unit.start + offset
+            result.tags.replaceSubrange(lower..<(lower + unit.length), with: cloned)
+            offset += cloned.count - unit.length
+        }
+        result.reindexLabels()
+        return result
+    }
+
+    /// Tag start hooks registered by `translate.registerHooks`.
+    public func applyTagHooks(name: String, pm: inout KAGParams) {
+        switch name {
+        case "button":
+            if pm.nonEmpty("hint") == nil, let hint = memory.lookup("graphic", pm["graphic"]) {
+                pm["hint"] = hint
+            }
+            if let hint = memory.lookup("hint", pm["hint"]) {
+                pm["hint"] = hint
+            }
+        case "chara_ptext":
+            if let translated = memory.lookup("chara", pm["name"]) {
+                pm["name"] = translated
+            }
+        case "eval":
+            if let exp = memory.lookup("eval", pm["exp"]) {
+                pm["exp"] = exp
+            }
+            if let cond = memory.lookup("eval", pm["cond"]) {
+                pm["cond"] = cond
+            }
+        case "if", "elsif":
+            if let exp = memory.lookup("branch", pm["exp"]) {
+                pm["exp"] = exp
+            }
+        default:
+            break
+        }
+    }
+}

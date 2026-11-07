@@ -1,0 +1,33 @@
+{
+  "chara": [
+    {
+      "key": "システム",
+      "en-US": "System"
+    }
+  ],
+  "text": [
+    {
+      "key": "こんにちは、[name]。[p_]",
+      "en-US": "Hello, [name].[p_]"
+    },
+    {
+      "key": "テストメッセージです。[p_]",
+      "en-US": "This is a secondary scene for [name] that must auto-translate to neutral Spanish.[p_]"
+    }
+  ],
+  "hint": [],
+  "graphic": [],
+  "eval": [
+    {
+      "key": "f.player.name='未設定'",
+      "en-US": "f.player.name='Name not set'"
+    }
+  ],
+  "branch": [
+    {
+      "key": "tf.item=='赤ポプリ'",
+      "en-US": "tf.item=='red potpourri'"
+    }
+  ],
+  "script": []
+}

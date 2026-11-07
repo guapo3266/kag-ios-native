@@ -1,0 +1,62 @@
+workflows:
+  ios-unsigned-release:
+    name: KAG Native iOS (Unsigned IPA for Sideloading)
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        SCHEME_NAME: "KAGNativeiOS"
+        PROJECT_NAME: "KAGNativeiOS.xcodeproj"
+    scripts:
+      - name: Verify Python Asset Packer on Demo Fixture
+        script: |
+          python3 -m pip install --upgrade pip
+          if [ -f tools/requirements.txt ]; then
+            python3 -m pip install -r tools/requirements.txt
+          fi
+          python3 tools/pack_assets.py \
+            --app-dir fixtures/demo-game/resources/app \
+            --patch-zip fixtures/demo-spanish-patch.zip \
+            --output /tmp/demo_assets.pak
+          ls -lh /tmp/demo_assets.pak
+      - name: Run Swift Core Unit Tests
+        script: |
+          if [ -f Package.swift ]; then
+            swift test
+          fi
+      - name: Generate Xcode Project via XcodeGen
+        script: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          mkdir -p App/Resources
+          xcodegen generate
+      - name: Build Unsigned Release .app for iOS Device (arm64)
+        script: |
+          xcodebuild build \
+            -project "$PROJECT_NAME" \
+            -scheme "$SCHEME_NAME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$CM_BUILD_DIR/DerivedData" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+      - name: Package Unsigned .ipa for AltStore / SideStore / Sideloadly
+        script: |
+          APP_PATH=$(find "$CM_BUILD_DIR/DerivedData/Build/Products/Release-iphoneos" -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: Built .app not found"
+            exit 1
+          fi
+          mkdir -p "$CM_BUILD_DIR/ipa/Payload"
+          cp -R "$APP_PATH" "$CM_BUILD_DIR/ipa/Payload/"
+          cd "$CM_BUILD_DIR/ipa"
+          zip -qry "KAGNativeiOS-unsigned.ipa" Payload
+          ls -lh "$CM_BUILD_DIR/ipa/KAGNativeiOS-unsigned.ipa"
+    artifacts:
+      - $CM_BUILD_DIR/ipa/*.ipa
