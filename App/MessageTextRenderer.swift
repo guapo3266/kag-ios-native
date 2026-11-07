@@ -169,6 +169,10 @@ enum MessageTextRenderer {
     static func render(runs: [TextRun], revealed: Int?, size: CGSize, lineSpacing: CGFloat, pitch: CGFloat,
                        vertical: Bool, alignment: NSTextAlignment = .left, scale: CGFloat,
                        linkColors: [String: KAGColor] = [:], withReveal: Bool = true) -> RenderedText {
+        let start = CACurrentMediaTime()
+        defer {
+            PerformanceMonitor.shared.add("texto", seconds: CACurrentMediaTime() - start)
+        }
         guard size.width > 0, size.height > 0, !runs.isEmpty else {
             return RenderedText(image: nil, caret: .zero, linkRects: [:])
         }

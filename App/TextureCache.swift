@@ -63,6 +63,10 @@ final class TextureCache: NSObject {
         var seen = Set<String>()
         let missing = keys.filter { entries[$0] == nil && seen.insert($0).inserted }
         guard missing.count > 1 else { return }
+        let start = CACurrentMediaTime()
+        defer {
+            PerformanceMonitor.shared.add("imágenes", count: missing.count, seconds: CACurrentMediaTime() - start)
+        }
         let assets = self.assets
         var decoded = [UIImage?](repeating: nil, count: missing.count)
         decoded.withUnsafeMutableBufferPointer { buffer in
@@ -107,8 +111,11 @@ final class TextureCache: NSObject {
             entries[key] = existing
             return existing
         }
+        let start = CACurrentMediaTime()
         guard let image = TextureCache.decode(assets.data(for: key)) else { return nil }
-        return insert(key, image: image)
+        let entry = insert(key, image: image)
+        PerformanceMonitor.shared.add("imágenes", seconds: CACurrentMediaTime() - start)
+        return entry
     }
 
     @discardableResult

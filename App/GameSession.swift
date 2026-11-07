@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import KAGCore
+import QuartzCore
 import SpriteKit
 import SwiftUI
 
@@ -56,6 +57,10 @@ final class GameSession: ObservableObject {
     @Published private(set) var backlogEntries: [BacklogEntry] = []
     @Published private(set) var isAuto = false
     @Published private(set) var isSkipping = false
+    /// Diagnostics overlay (menu or three-finger tap); remembered across launches.
+    @Published var showPerformance = UserDefaults.standard.bool(forKey: "KAGShowPerformance") {
+        didSet { UserDefaults.standard.set(showPerformance, forKey: "KAGShowPerformance") }
+    }
 
     var pendingThumbnail: Data?
     var onExit: (() -> Void)?
@@ -157,10 +162,23 @@ final class GameSession: ObservableObject {
         skView = view
         touch.scene = scene
         touch.attach(to: view)
-        touch.onTapCanvas = { [weak self] in self?.vm.tap() }
-        touch.onButton = { [weak self] id in self?.vm.clickButton(id: id) }
-        touch.onClickable = { [weak self] id in self?.vm.clickClickable(id: id) }
-        touch.onLink = { [weak self] id in self?.vm.clickLink(id: id) }
+        touch.onTapCanvas = { [weak self] in
+            self?.resetPerformance()
+            self?.vm.tap()
+        }
+        touch.onButton = { [weak self] id in
+            self?.resetPerformance()
+            self?.vm.clickButton(id: id)
+        }
+        touch.onClickable = { [weak self] id in
+            self?.resetPerformance()
+            self?.vm.clickClickable(id: id)
+        }
+        touch.onLink = { [weak self] id in
+            self?.resetPerformance()
+            self?.vm.clickLink(id: id)
+        }
+        touch.onThreeFingerTap = { [weak self] in self?.showPerformance.toggle() }
         touch.onEdit = { [weak self] id in self?.vm.beginEditing(id: id) }
         touch.onMenu = { [weak self] in self?.showMenu = true }
         touch.onSwipeUp = { [weak self] in self?.openBacklog() }
@@ -184,8 +202,23 @@ final class GameSession: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        resetPerformance()
+        let begin = CACurrentMediaTime()
         vm.start(systemVariablesJSON: saveStore?.loadSystemVariablesJSON())
+        PerformanceMonitor.shared.addStartup("iniciar juego", seconds: CACurrentMediaTime() - begin)
         refreshFlags()
+    }
+
+    // MARK: Diagnostics
+
+    /// Starts a new measurement window for the performance overlay.
+    func resetPerformance() {
+        PerformanceMonitor.shared.reset()
+        vm.resetPerformanceCounters()
+    }
+
+    func performanceReport() -> String {
+        PerformanceMonitor.shared.report(vm: vm.performance)
     }
 
     /// `[title]` / `role=title`: restarts from `first.ks` with a fresh interpreter.

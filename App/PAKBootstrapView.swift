@@ -1,4 +1,5 @@
 import KAGCore
+import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -116,14 +117,18 @@ final class PAKLibrary: ObservableObject {
     }
 
     private static func openArchive(at url: URL) async -> Result<PAKArchive, Error> {
+        let begin = CACurrentMediaTime()
         let opened = await Task.detached(priority: .userInitiated) {
             OpenedArchive(Result { try PAKArchive(url: url) })
         }.value
+        PerformanceMonitor.shared.addStartup("abrir pak", seconds: CACurrentMediaTime() - begin)
         return opened.result
     }
 
     private func present(_ archive: PAKArchive) {
+        let begin = CACurrentMediaTime()
         let session = GameSession(assets: archive)
+        PerformanceMonitor.shared.addStartup("crear sesión", seconds: CACurrentMediaTime() - begin)
         session.onExit = { [weak self] in
             self?.unmount()
         }
@@ -266,6 +271,9 @@ struct PAKBootstrapView: View {
                 Text("KAG Native")
                     .font(.largeTitle.bold())
                     .foregroundColor(.white)
+                Text("Compilación \(BuildInfo.label)")
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.55))
                 switch library.phase {
                 case .searching:
                     ProgressView("Buscando assets.pak…")

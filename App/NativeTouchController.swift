@@ -21,6 +21,7 @@ final class NativeTouchController: NSObject, UIGestureRecognizerDelegate {
     var onMenu: (() -> Void)?
     var onSwipeUp: (() -> Void)?
     var onTwoFingerTap: (() -> Void)?
+    var onThreeFingerTap: (() -> Void)?
     var onButtonPreview: ((String?, Bool) -> Void)?
     var isUserHidingMessages: () -> Bool = { false }
     var onRestoreMessages: (() -> Void)?
@@ -40,6 +41,10 @@ final class NativeTouchController: NSObject, UIGestureRecognizerDelegate {
         twoFinger.numberOfTouchesRequired = 2
         twoFinger.delegate = self
 
+        let threeFinger = UITapGestureRecognizer(target: self, action: #selector(handleThreeFingerTap(_:)))
+        threeFinger.numberOfTouchesRequired = 3
+        threeFinger.delegate = self
+
         let swipe = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeUp(_:)))
         swipe.direction = .up
         swipe.numberOfTouchesRequired = 1
@@ -52,6 +57,7 @@ final class NativeTouchController: NSObject, UIGestureRecognizerDelegate {
 
         view.addGestureRecognizer(tap)
         view.addGestureRecognizer(twoFinger)
+        view.addGestureRecognizer(threeFinger)
         view.addGestureRecognizer(swipe)
         view.addGestureRecognizer(longPress)
     }
@@ -106,6 +112,12 @@ final class NativeTouchController: NSObject, UIGestureRecognizerDelegate {
         guard recognizer.state == .ended, !isInputBlocked() else { return }
         HapticsManager.shared.gestureToggle()
         onTwoFingerTap?()
+    }
+
+    @objc private func handleThreeFingerTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        HapticsManager.shared.gestureToggle()
+        onThreeFingerTap?()
     }
 
     @objc private func handleSwipeUp(_ recognizer: UISwipeGestureRecognizer) {

@@ -47,6 +47,10 @@ struct GameMenuView: View {
                             if ok { session.restart() }
                         }
                     }
+                    menuButton(session.showPerformance ? "Ocultar medidor" : "Medidor de rendimiento", "speedometer") {
+                        session.showMenu = false
+                        session.showPerformance.toggle()
+                    }
                     menuButton("Cambiar juego", "externaldrive") {
                         session.showMenu = false
                         session.confirm("¿Cerrar este juego y elegir otro assets.pak?") { ok in
@@ -61,6 +65,9 @@ struct GameMenuView: View {
                 .font(.headline)
                 .foregroundColor(.white.opacity(0.8))
                 .padding(.top, 4)
+                Text("Compilación \(BuildInfo.label)")
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.5))
             }
             .padding(28)
             .frame(maxWidth: 720)

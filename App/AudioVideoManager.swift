@@ -147,6 +147,10 @@ final class AudioVideoManager: NSObject, AVAudioPlayerDelegate {
     }
 
     private func makePlayer(_ request: AudioRequest) -> AVAudioPlayer? {
+        let start = CACurrentMediaTime()
+        defer {
+            PerformanceMonitor.shared.add("audio", seconds: CACurrentMediaTime() - start)
+        }
         guard let entry = assets.entry(for: request.key) else {
             onLog?("audio not found: \(request.storage)")
             return nil

@@ -91,6 +91,7 @@ public final class KAGRuntimeVM {
     var resolvedScenarioNames: [String: String] = [:]
     /// `sf` may have changed since `onSystemVariablesChanged` last received it.
     var systemVariablesDirty = false
+    var counters = PerformanceCounters()
     let parser = KAGParser()
 
     var started = false
@@ -202,6 +203,21 @@ public final class KAGRuntimeVM {
         }
     }
 
+    // MARK: Diagnostics
+
+    /// What the interpreter did since `resetPerformanceCounters()` (tags, scripts, run time).
+    public var performance: PerformanceCounters {
+        var result = counters
+        result.scriptCalls = engine.scriptCalls
+        result.scriptSeconds = engine.scriptSeconds
+        return result
+    }
+
+    public func resetPerformanceCounters() {
+        counters = PerformanceCounters()
+        engine.resetCounters()
+    }
+
     // MARK: System variables
 
     /// Every script may touch `sf`, but serialising it after each `[eval]` made menus with
@@ -264,9 +280,13 @@ public final class KAGRuntimeVM {
             return
         }
         running = true
+        let runStart = PerformanceCounters.now()
         defer {
             running = false
             flushSystemVariables()
+            let elapsed = PerformanceCounters.now() - runStart
+            counters.runSeconds += elapsed
+            counters.longestRunSeconds = max(counters.longestRunSeconds, elapsed)
             onStateChange?()
         }
         repeat {
@@ -378,6 +398,7 @@ public final class KAGRuntimeVM {
     // MARK: nextOrder
 
     func step() {
+        counters.tags += 1
         currentIndex += 1
         guard currentIndex < tags.count else {
             endStorage()
@@ -521,6 +542,11 @@ public final class KAGRuntimeVM {
         if let cached = scenarioCache[name] {
             apply(cached)
             return true
+        }
+        let loadStart = PerformanceCounters.now()
+        defer {
+            counters.scenarioLoads += 1
+            counters.scenarioSeconds += PerformanceCounters.now() - loadStart
         }
         guard let text = assets.text(for: "scenario/" + name) else {
             log(.error, "scenario file '\(name)' not found")

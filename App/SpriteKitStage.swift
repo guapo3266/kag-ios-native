@@ -292,6 +292,10 @@ final class KAGStageScene: SKScene {
     // MARK: Event entry point
 
     func handle(_ event: StageEvent, completion: @escaping () -> Void) {
+        let start = CACurrentMediaTime()
+        defer {
+            PerformanceMonitor.shared.add("escena:" + KAGStageScene.eventName(event), seconds: CACurrentMediaTime() - start)
+        }
         guard built else {
             completion()
             return
@@ -932,8 +936,17 @@ final class KAGStageScene: SKScene {
 
     var isTyping: Bool { !typing.isEmpty }
 
+    /// Case name of a stage event for the diagnostics overlay.
+    static func eventName(_ event: StageEvent) -> String {
+        if let label = Mirror(reflecting: event).children.first?.label {
+            return label
+        }
+        return String(describing: event)
+    }
+
     override func update(_ currentTime: TimeInterval) {
         let now = CACurrentMediaTime()
+        PerformanceMonitor.shared.frame(at: now)
         for index in Array(typing.keys) {
             guard var state = typing[index] else { continue }
             let elapsed = (now - state.start) * 1000

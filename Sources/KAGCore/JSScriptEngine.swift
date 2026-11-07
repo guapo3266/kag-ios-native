@@ -32,6 +32,9 @@ public final class JSScriptEngine {
     public var timerScheduler: ((Double, @escaping () -> Void) -> Void)?
 
     public private(set) var lastError: String?
+    /// Calls into JavaScript and the time they took (diagnostics overlay).
+    public private(set) var scriptCalls = 0
+    public private(set) var scriptSeconds = 0.0
     private var pendingException: String?
     private var timers: [Int: JSValue] = [:]
     private var nextTimerID = 1
@@ -60,6 +63,16 @@ public final class JSScriptEngine {
 
     // MARK: Evaluation
 
+    public func resetCounters() {
+        scriptCalls = 0
+        scriptSeconds = 0
+    }
+
+    private func noteScript(since start: Double) {
+        scriptCalls += 1
+        scriptSeconds += PerformanceCounters.now() - start
+    }
+
     private var execFunction: JSValue { context.objectForKeyedSubscript("__kag_exec") }
     private var embFunction: JSValue { context.objectForKeyedSubscript("__kag_emb") }
 
@@ -67,7 +80,9 @@ public final class JSScriptEngine {
     @discardableResult
     public func execute(_ script: String) -> Bool {
         pendingException = nil
+        let start = PerformanceCounters.now()
         _ = execFunction.call(withArguments: [script])
+        noteScript(since: start)
         let ok = consumeException(context: "script")
         onSystemVariablesChanged?()
         return ok
@@ -76,7 +91,9 @@ public final class JSScriptEngine {
     /// `kag.embScript`: evaluates an expression; `undefined` on any error.
     public func evaluate(_ expression: String) -> JSValue {
         pendingException = nil
+        let start = PerformanceCounters.now()
         let value: JSValue? = embFunction.call(withArguments: [expression])
+        noteScript(since: start)
         _ = consumeException(context: "expression")
         return value ?? undefined
     }
@@ -97,7 +114,9 @@ public final class JSScriptEngine {
     /// (`1`, `"1"` and `true` pass; `2` or `"yes"` do not).
     public func conditionPasses(_ expression: String) -> Bool {
         pendingException = nil
+        let start = PerformanceCounters.now()
         let value: JSValue? = context.objectForKeyedSubscript("__kag_cond").call(withArguments: [expression])
+        noteScript(since: start)
         _ = consumeException(context: "cond")
         return value?.toBool() ?? false
     }
@@ -106,7 +125,9 @@ public final class JSScriptEngine {
     @discardableResult
     public func evaluate(_ expression: String, preexp: JSValue?) -> JSValue {
         pendingException = nil
+        let start = PerformanceCounters.now()
         let value: JSValue? = context.objectForKeyedSubscript("__kag_emb_pre").call(withArguments: [expression, preexp ?? undefined])
+        noteScript(since: start)
         _ = consumeException(context: "expression")
         onSystemVariablesChanged?()
         return value ?? undefined
@@ -116,7 +137,9 @@ public final class JSScriptEngine {
     @discardableResult
     public func evaluateGlobal(_ source: String, sourceName: String) -> Bool {
         pendingException = nil
+        let start = PerformanceCounters.now()
         context.evaluateScript(source, withSourceURL: URL(string: "kag://\(sourceName)"))
+        noteScript(since: start)
         return consumeException(context: sourceName)
     }
 

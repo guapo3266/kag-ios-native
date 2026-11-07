@@ -226,6 +226,14 @@ final class KAGRuntimeVMTests: XCTestCase {
         XCTAssertEqual(payloads.count, 1, "sf is serialised when the run loop goes idle, not after every [eval]")
         XCTAssertEqual(payloads.last, vm.engine.systemVariablesJSON())
         XCTAssertTrue(payloads.last?.contains("\"c\":3") ?? false)
+
+        let perf = vm.performance
+        XCTAssertGreaterThanOrEqual(perf.tags, 4)
+        XCTAssertGreaterThanOrEqual(perf.scriptCalls, 3)
+        XCTAssertEqual(perf.scenarioLoads, 1)
+        vm.resetPerformanceCounters()
+        XCTAssertEqual(vm.performance.tags, 0)
+        XCTAssertEqual(vm.performance.scriptCalls, 0)
     }
 
     func testBacklogNologPushlogAndJoin() {

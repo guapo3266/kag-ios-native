@@ -95,6 +95,10 @@ struct GameContainerView: View {
             StageView(session: session)
                 .ignoresSafeArea()
 
+            if session.showPerformance {
+                PerformanceOverlayView(session: session)
+            }
+
             if session.isAuto || session.isSkipping {
                 VStack {
                     HStack {
