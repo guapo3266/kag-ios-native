@@ -177,7 +177,6 @@ static void evalSpline(const std::vector<float> &pts, float t, float &x, float &
 }
 
 void Renderable::update(double dtMs) {
-    if (disused) return;
     float v[4];
     if (moveTw.active) {
         moveTw.step(dtMs);
@@ -333,6 +332,90 @@ SpriteObj::SpriteObj(DieselVM *owner, const char *cls) : Renderable(owner, cls) 
     if (std::strcmp(cls, "SQSpriteMask") == 0) kind = Mask;
 }
 
+static uint32_t readBE32(const uint8_t *p) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+static uint16_t readBE16(const uint8_t *p) { return static_cast<uint16_t>((uint16_t(p[0]) << 8) | uint16_t(p[1])); }
+static uint32_t readLE32(const uint8_t *p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+static uint16_t readLE16(const uint8_t *p) { return static_cast<uint16_t>(uint16_t(p[0]) | (uint16_t(p[1]) << 8)); }
+
+static bool sniffImageSize(const std::string &realPath, float &outW, float &outH) {
+    FILE *f = std::fopen(realPath.c_str(), "rb");
+    if (!f) return false;
+    uint8_t buf[65536];
+    size_t n = std::fread(buf, 1, sizeof(buf), f);
+    std::fclose(f);
+    if (n < 12) return false;
+    // PNG
+    static const uint8_t kPng[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    if (n >= 24 && std::memcmp(buf, kPng, 8) == 0) {
+        uint32_t w = readBE32(buf + 16), h = readBE32(buf + 20);
+        if (w > 0 && h > 0) {
+            outW = static_cast<float>(w);
+            outH = static_cast<float>(h);
+            return true;
+        }
+    }
+    // JPEG
+    if (buf[0] == 0xFF && buf[1] == 0xD8) {
+        size_t i = 2;
+        while (i + 4 <= n) {
+            if (buf[i] != 0xFF) { ++i; continue; }
+            while (i < n && buf[i] == 0xFF) ++i;
+            if (i >= n) break;
+            uint8_t marker = buf[i++];
+            if (marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+            if (i + 2 > n) break;
+            uint16_t segLen = readBE16(buf + i);
+            if (segLen < 2 || i + segLen > n) break;
+            bool isSof = (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC);
+            if (isSof && segLen >= 7) {
+                uint16_t h = readBE16(buf + i + 3), w = readBE16(buf + i + 5);
+                if (w > 0 && h > 0) {
+                    outW = static_cast<float>(w);
+                    outH = static_cast<float>(h);
+                    return true;
+                }
+            }
+            i += segLen;
+        }
+    }
+    // BMP
+    if (n >= 26 && buf[0] == 'B' && buf[1] == 'M') {
+        int32_t w = static_cast<int32_t>(readLE32(buf + 18));
+        int32_t h = static_cast<int32_t>(readLE32(buf + 22));
+        if (w > 0 && h != 0) {
+            outW = static_cast<float>(w);
+            outH = static_cast<float>(h < 0 ? -h : h);
+            return true;
+        }
+    }
+    // WebP
+    if (n >= 30 && std::memcmp(buf, "RIFF", 4) == 0 && std::memcmp(buf + 8, "WEBP", 4) == 0) {
+        if (std::memcmp(buf + 12, "VP8X", 4) == 0) {
+            uint32_t w = 1 + (uint32_t(buf[24]) | (uint32_t(buf[25]) << 8) | (uint32_t(buf[26]) << 16));
+            uint32_t h = 1 + (uint32_t(buf[27]) | (uint32_t(buf[28]) << 8) | (uint32_t(buf[29]) << 16));
+            outW = static_cast<float>(w);
+            outH = static_cast<float>(h);
+            return true;
+        }
+        if (std::memcmp(buf + 12, "VP8L", 4) == 0 && n >= 25 && buf[20] == 0x2F) {
+            uint32_t b = readLE32(buf + 21);
+            outW = static_cast<float>((b & 0x3FFFu) + 1);
+            outH = static_cast<float>(((b >> 14) & 0x3FFFu) + 1);
+            return true;
+        }
+        if (std::memcmp(buf + 12, "VP8 ", 4) == 0 && n >= 30 && buf[23] == 0x9D && buf[24] == 0x01 && buf[25] == 0x2A) {
+            outW = static_cast<float>(readLE16(buf + 26) & 0x3FFFu);
+            outH = static_cast<float>(readLE16(buf + 28) & 0x3FFFu);
+            return outW > 0 && outH > 0;
+        }
+    }
+    return false;
+}
+
 bool SpriteObj::loadImage(const std::string &path) {
     if (!vm) return false;
     const SQPakEntry *e = vm->archive().find(path);
@@ -349,6 +432,17 @@ bool SpriteObj::loadImage(const std::string &path) {
         }
     }
     if (!e) {
+        // Also check saved files inside the game's sandbox (e.g. save slot thumbnails).
+        std::string real = vm->sandboxPath(path);
+        float w = 0, h = 0;
+        if (!real.empty() && sniffImageSize(real, w, h)) {
+            texture = "file://" + real;
+            kind = Image;
+            srcX = srcY = 0;
+            srcW = width = w;
+            srcH = height = h;
+            return true;
+        }
         vm->log(LogWarning, "imagen no encontrada: " + path);
         texture = SQPakArchive::normalize(path);
         kind = Image;
@@ -377,7 +471,6 @@ void SpriteObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
 
 void SpriteObj::update(double dtMs) {
     Renderable::update(dtMs);
-    if (disused) return;
     if (transitionTw.active) {
         transitionTw.step(dtMs);
         float v[1];
@@ -1180,7 +1273,6 @@ void ParticleObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
 
 void ParticleObj::update(double dtMs) {
     Renderable::update(dtMs);
-    if (disused) return;
     float dt = static_cast<float>(dtMs) / 1000.0f;
     for (auto &p : parts) {
         p.age += static_cast<float>(dtMs);

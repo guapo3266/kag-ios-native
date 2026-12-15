@@ -38,6 +38,17 @@ public:
     virtual void systemCall(const std::string &argument) { (void)argument; }
     /// Converts script strings from the game's code page to UTF-8 (identity for UTF-8 games).
     virtual std::string toUTF8(const std::string &bytes, int codePage) { (void)codePage; return bytes; }
+    /// Saves a captured screen or sprite texture scaled to width x height into `realPath` (sandboxed).
+    virtual bool saveSpriteImage(const std::string &realPath, uint32_t screenVersion, const std::string &textureKey,
+                                 int width, int height, int format) {
+        (void)realPath;
+        (void)screenVersion;
+        (void)textureKey;
+        (void)width;
+        (void)height;
+        (void)format;
+        return false;
+    }
 };
 
 struct InputState {
@@ -47,6 +58,7 @@ struct InputState {
         double startMs = 0;
         int state = 0;  // TOUCH_* (0 none, 1 down/began, 2 hold/moved, 3 up/ended)
         bool moving = false;
+        bool endedAfterTick = false;
     };
     std::vector<Touch> touches;
     float cursorX = 0, cursorY = 0, prevCursorX = 0, prevCursorY = 0;

@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Identifies the installed build in the menu, the start screen and the performance overlay.
 enum BuildInfo {
-    static let label = "multi-motor-10"
+    static let label = "multi-motor-11"
 }
 
 /// Main-thread timing for the diagnostics overlay: per-category buckets (image decoding, text
@@ -49,6 +49,11 @@ final class PerformanceMonitor {
             }
         }
         lastFrame = time
+    }
+
+    /// Drops the previous frame timestamp so time spent in overlays or background is not counted as a stall.
+    func pauseFrameClock() {
+        lastFrame = 0
     }
 
     func reset() {

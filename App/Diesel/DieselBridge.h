@@ -163,6 +163,10 @@ typedef NS_ENUM(NSInteger, DSLMediaOp) {
 - (float)glyphAdvanceForFont:(NSString *)font size:(float)size codepoint:(uint32_t)codepoint NS_SWIFT_NAME(glyphAdvance(forFont:size:codepoint:));
 - (float)lineHeightForFont:(NSString *)font size:(float)size NS_SWIFT_NAME(lineHeight(forFont:size:));
 - (void)engineLogLevel:(NSInteger)level text:(NSString *)text NS_SWIFT_NAME(engineLogLevel(_:text:));
+- (BOOL)saveSpriteImageAtPath:(NSString *)realPath screenVersion:(uint32_t)screenVersion
+                   textureKey:(NSString *)textureKey width:(NSInteger)width height:(NSInteger)height
+                       format:(NSInteger)format
+    NS_SWIFT_NAME(saveSpriteImage(atPath:screenVersion:textureKey:width:height:format:));
 @end
 
 /// One running Diesel game (DieselVM). Main thread only.

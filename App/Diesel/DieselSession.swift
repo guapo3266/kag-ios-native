@@ -6,6 +6,7 @@ import SwiftUI
 private final class DieselHostAdapter: NSObject, DSLEngineHost {
     let fonts: DieselFontRegistry
     var onLog: ((Int, String) -> Void)?
+    var onSaveSpriteImage: ((String, UInt32, String, Int, Int, Int) -> Bool)?
 
     init(fonts: DieselFontRegistry) {
         self.fonts = fonts
@@ -21,6 +22,11 @@ private final class DieselHostAdapter: NSObject, DSLEngineHost {
 
     func engineLogLevel(_ level: Int, text: String) {
         onLog?(level, text)
+    }
+
+    func saveSpriteImage(atPath realPath: String, screenVersion: UInt32, textureKey: String,
+                         width: Int, height: Int, format: Int) -> Bool {
+        onSaveSpriteImage?(realPath, screenVersion, textureKey, width, height, format) ?? false
     }
 }
 
@@ -167,8 +173,13 @@ final class DieselSession: ObservableObject {
         title = shownTitle
         let log = DieselLogFile(gameHash: archive.gameHash, title: shownTitle)
         logFile = log
-        renderer = DieselRenderer(scene: stage, textures: textureCache, glyphs: glyphCache, movies: movieManager)
+        let stageRenderer = DieselRenderer(scene: stage, textures: textureCache, glyphs: glyphCache, movies: movieManager)
+        renderer = stageRenderer
         stage.session = self
+        host.onSaveSpriteImage = { realPath, screenVersion, textureKey, width, height, format in
+            stageRenderer.saveSpriteImage(atPath: realPath, screenVersion: screenVersion,
+                                          textureKey: textureKey, width: width, height: height, format: format)
+        }
         host.onLog = { [weak self] level, text in
             log?.append(level: level, text: text)
             Task { @MainActor [weak self] in
@@ -198,6 +209,7 @@ final class DieselSession: ObservableObject {
 
     func attach(view: SKView) {
         self.view = view
+        renderer.view = view
         glyphs.renderScale = max(1, view.contentScaleFactor * 1.5)
         view.presentScene(scene)
     }
@@ -250,6 +262,7 @@ final class DieselSession: ObservableObject {
     func frame(seconds: Double) {
         guard let engine = engine, startupError == nil else { return }
         if messageBox != nil || showMenu {
+            PerformanceMonitor.shared.pauseFrameClock()
             renderer.apply(engine: engine, view: view)
             return  // the game waits while a native overlay is up (time does not advance)
         }
@@ -342,6 +355,9 @@ final class DieselSession: ObservableObject {
 
     func openMenu() {
         HapticsManager.shared.gestureToggle()
+        (view as? DieselSKView)?.clearTouches()
+        engine?.setTouches(nil, count: 0)
+        PerformanceMonitor.shared.pauseFrameClock()
         showMenu = true
     }
 
@@ -386,12 +402,16 @@ final class DieselSession: ObservableObject {
     }
 
     func enterBackground() {
+        (view as? DieselSKView)?.clearTouches()
+        engine?.setTouches(nil, count: 0)
+        PerformanceMonitor.shared.pauseFrameClock()
         scene.isPaused = true
         audio.pauseAll()
         movies.pauseAll()
     }
 
     func enterForeground() {
+        PerformanceMonitor.shared.pauseFrameClock()
         scene.resetClock()
         scene.isPaused = false
         audio.resumeAll()

@@ -716,6 +716,24 @@ void DieselVM::tick(double dtSeconds) {
         input_.left = false;
         leftReleaseAfterTick_ = false;
     }
+    // Advance touch states once per frame even when the platform sends no new touch events
+    // (stationary holds transition DOWN -> DOWN_HOLD; ended touches expire after one UP tick).
+    input_.touches.erase(std::remove_if(input_.touches.begin(), input_.touches.end(),
+                                        [](const InputState::Touch &t) { return t.state == 3; }),
+                         input_.touches.end());
+    for (auto &t : input_.touches) {
+        if (t.state == 1) {
+            if (t.endedAfterTick) {
+                t.state = 3;
+                t.endedAfterTick = false;
+            } else {
+                t.state = 2;
+            }
+        }
+        t.prevX = t.x;
+        t.prevY = t.y;
+        t.moving = false;
+    }
     stats_.frames++;
     stats_.objects = objects_.size();
     stats_.drawItems = drawItems_.size();
@@ -723,10 +741,6 @@ void DieselVM::tick(double dtSeconds) {
 }
 
 void DieselVM::setTouches(const std::vector<TouchPoint> &touches) {
-    // Touches that ended last frame disappear now.
-    input_.touches.erase(std::remove_if(input_.touches.begin(), input_.touches.end(),
-                                        [](const InputState::Touch &t) { return t.state == 3; }),
-                         input_.touches.end());
     for (const auto &tp : touches) {
         auto it = std::find_if(input_.touches.begin(), input_.touches.end(),
                                [&](const InputState::Touch &t) { return t.id == tp.id; });
@@ -738,7 +752,17 @@ void DieselVM::setTouches(const std::vector<TouchPoint> &touches) {
             t.y = t.startY = t.prevY = tp.y;
             t.startMs = nowMs_;
             t.state = 1;
+            t.endedAfterTick = false;
             input_.touches.push_back(t);
+            continue;
+        }
+        if (it->state == 3 && tp.phase < 3) {
+            it->x = it->startX = it->prevX = tp.x;
+            it->y = it->startY = it->prevY = tp.y;
+            it->startMs = nowMs_;
+            it->state = 1;
+            it->moving = false;
+            it->endedAfterTick = false;
             continue;
         }
         it->prevX = it->x;
@@ -746,17 +770,25 @@ void DieselVM::setTouches(const std::vector<TouchPoint> &touches) {
         it->x = tp.x;
         it->y = tp.y;
         it->moving = (it->x != it->prevX || it->y != it->prevY);
-        it->state = tp.phase >= 3 ? 3 : 2;
+        if (tp.phase >= 3) {
+            if (it->state == 1) it->endedAfterTick = true;  // let the next tick see DOWN, then UP
+            else it->state = 3;
+        } else if (it->state != 1) {
+            it->state = 2;
+        }
     }
-    // Touches the platform no longer reports end now.
+    // Touches the platform no longer reports end now (unless latched for one DOWN tick).
     for (auto &t : input_.touches) {
         bool present = std::any_of(touches.begin(), touches.end(), [&](const TouchPoint &tp) { return tp.id == t.id; });
-        if (!present && t.state != 3) t.state = 3;
+        if (!present && t.state != 3) {
+            if (t.state == 1) t.endedAfterTick = true;
+            else t.state = 3;
+        }
     }
     if (!touchAsMouse) return;
     const InputState::Touch *primary = nullptr;
     for (const auto &t : input_.touches) {
-        if (t.state == 1 || t.state == 2) {
+        if ((t.state == 1 || t.state == 2) && !t.endedAfterTick) {
             primary = &t;
             break;
         }
@@ -770,7 +802,7 @@ void DieselVM::setTouches(const std::vector<TouchPoint> &touches) {
         leftReleaseAfterTick_ = false;
     } else {
         for (const auto &t : input_.touches) {
-            if (t.state == 3) {
+            if (t.state == 3 || t.endedAfterTick) {
                 input_.cursorX = t.x;
                 input_.cursorY = t.y;
                 break;
@@ -844,7 +876,7 @@ void DieselVM::hitTest() {
         Renderable *r = dynamic_cast<Renderable *>(kv.second);
         if (!r) continue;
         r->up = false;
-        if (!r->clickable || r->lock || r->disused || r->erase || !r->visible) {
+        if (!r->clickable || r->disused || r->erase || !r->visible) {
             r->over = r->down = false;
             r->pressedInside = false;
             continue;
@@ -872,7 +904,7 @@ void DieselVM::buildDisplayList() {
     std::vector<Renderable *> list;
     for (auto &kv : objects_) {
         Renderable *r = dynamic_cast<Renderable *>(kv.second);
-        if (!r || r->disused || r->erase || !r->visible) continue;
+        if (!r || r->erase || !r->visible) continue;
         list.push_back(r);
     }
     std::sort(list.begin(), list.end(), drawOrder);

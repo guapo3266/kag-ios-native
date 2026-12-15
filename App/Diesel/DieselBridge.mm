@@ -264,6 +264,18 @@ public:
         NSString *s = [[NSString alloc] initWithBytes:bytes.data() length:bytes.size() encoding:enc];
         return s ? ToStd(s) : bytes;
     }
+
+    bool saveSpriteImage(const std::string &realPath, uint32_t screenVersion, const std::string &textureKey,
+                         int width, int height, int format) override {
+        id<DSLEngineHost> h = host;
+        if (!h) return false;
+        return [h saveSpriteImageAtPath:ToNS(realPath)
+                          screenVersion:screenVersion
+                             textureKey:ToNS(textureKey)
+                                  width:width
+                                 height:height
+                                 format:format] != NO;
+    }
 };
 
 }  // namespace

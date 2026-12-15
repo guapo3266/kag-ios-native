@@ -70,12 +70,28 @@ final class DieselTextureCache {
         }
     }
 
-    /// The image for an archive key, or nil while it is still decoding (or missing).
+    /// The image for an archive key or sandboxed file:// URL, or nil while decoding (or missing).
     func image(_ key: String) -> Image? {
         if var hit = cache[key] {
             hit.lastUse = frame
             cache[key] = hit
             return hit.image
+        }
+        if key.hasPrefix("file://") {
+            let path = String(key.dropFirst("file://".count))
+            let begin = CACurrentMediaTime()
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                  let cgImage = DieselTextureCache.decode(data) else {
+                return nil
+            }
+            let pixel = CGSize(width: cgImage.width, height: cgImage.height)
+            let texture = SKTexture(cgImage: cgImage)
+            texture.filteringMode = .linear
+            let image = Image(texture: texture, crop: CGRect(origin: .zero, size: pixel), pixelSize: pixel)
+            decodeSeconds += CACurrentMediaTime() - begin
+            decodeCount += 1
+            store(key, image)
+            return image
         }
         if failed.contains(key) || pending.contains(key) { return nil }
         guard let entry = archive.entry(forPath: key) else {
@@ -111,8 +127,16 @@ final class DieselTextureCache {
         return nil
     }
 
+    func invalidate(_ key: String) {
+        if let removed = cache.removeValue(forKey: key) {
+            totalCost -= removed.cost
+        }
+        failed.remove(key)
+    }
+
     func removeAll() {
         cache.removeAll()
+        failed.removeAll()
         totalCost = 0
     }
 }
@@ -259,6 +283,7 @@ final class DieselRenderer {
     private var screens: [UInt32: SKTexture] = [:]
     private var frame = 0
     private var warned: Set<String> = []
+    weak var view: SKView?
     var log: ((String) -> Void)?
     private(set) var lastNodeCount = 0
 
@@ -349,16 +374,65 @@ final class DieselRenderer {
         }
     }
 
+    private func captureCanvas(view: SKView?) -> SKTexture? {
+        guard let view = view ?? self.view else { return nil }
+        let bounds = CGRect(origin: .zero, size: scene.size)
+        return view.texture(from: scene, crop: bounds) ?? view.texture(from: scene)
+    }
+
     /// Snapshot for createScreen(): taken before this frame's changes, i.e. what was on screen.
     private func captureScreens(_ items: UnsafePointer<DSLDrawItem>, count: Int, view: SKView?) {
+        var active: Set<UInt32> = []
         for i in 0..<count where items[i].kind == DSLDrawKind.screen.rawValue {
             let version = items[i].mediaId
-            if screens[version] == nil, let view = view, let texture = view.texture(from: scene) {
+            active.insert(version)
+            if screens[version] == nil, let texture = captureCanvas(view: view) {
                 screens[version] = texture
-                if screens.count > 4, let oldest = screens.keys.min() {
-                    screens.removeValue(forKey: oldest)
-                }
             }
+        }
+        while screens.count > 16 {
+            guard let victim = screens.keys.filter({ !active.contains($0) }).min() else { break }
+            screens.removeValue(forKey: victim)
+        }
+    }
+
+    /// Writes a captured screen or loaded texture scaled to `width x height` pixels into the save sandbox.
+    func saveSpriteImage(atPath realPath: String, screenVersion: UInt32, textureKey: String,
+                         width: Int, height: Int, format: Int) -> Bool {
+        let source: SKTexture?
+        if screenVersion != 0 {
+            if let cached = screens[screenVersion] {
+                source = cached
+            } else if let captured = captureCanvas(view: nil) {
+                screens[screenVersion] = captured
+                source = captured
+            } else {
+                source = nil
+            }
+        } else if !textureKey.isEmpty {
+            source = textures.image(textureKey)?.texture
+        } else {
+            source = captureCanvas(view: nil)
+        }
+        guard let texture = source else { return false }
+        let cgImage = texture.cgImage()
+        let target = CGSize(width: max(1, width), height: max(1, height))
+        let rendererFormat = UIGraphicsImageRendererFormat()
+        rendererFormat.scale = 1
+        rendererFormat.opaque = false
+        let imgRenderer = UIGraphicsImageRenderer(size: target, format: rendererFormat)
+        let rendered = imgRenderer.image { _ in
+            UIImage(cgImage: cgImage).draw(in: CGRect(origin: .zero, size: target))
+        }
+        let payload = (format == 2 ? rendered.jpegData(compressionQuality: 0.9) : rendered.pngData())
+            ?? rendered.pngData()
+        guard let data = payload else { return false }
+        do {
+            try data.write(to: URL(fileURLWithPath: realPath), options: .atomic)
+            textures.invalidate("file://" + realPath)
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -646,6 +720,12 @@ final class DieselSKView: SKView {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         finish(touches, cancelled: true)
+    }
+
+    func clearTouches() {
+        tracked.removeAll()
+        twoFingerStart = nil
+        gestureConsumed = false
     }
 }
 

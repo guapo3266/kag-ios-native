@@ -592,6 +592,10 @@ struct Writer {
         SQObjectPtr key(SQString::Create(_ss(v), "serialize", -1));
         if (!_instance(o)->Get(key, method)) return;
         if (type(method) != OT_CLOSURE && type(method) != OT_NATIVECLOSURE) return;
+        if (type(method) == OT_CLOSURE) {
+            SQFunctionProto *fp = _funcproto(_closure(method)->_function);
+            if (!fp->_varparams && (fp->_nparameters - fp->_ndefaultparams) > 1) return;
+        }
         SQInteger top = sq_gettop(v);
         v->Push(method);
         v->Push(o);

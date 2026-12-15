@@ -82,9 +82,15 @@ std::string toText(const T &v) {
 
 struct TestHost : DieselHost {
     std::vector<LogLine> lines;
+    std::function<bool(const std::string &, uint32_t, const std::string &, int, int, int)> onSaveImage;
     void log(int level, const std::string &text) override {
         lines.push_back(LogLine{level, text});
         if (std::getenv("DIESEL_TEST_VERBOSE")) std::printf("      [log %d] %s\n", level, text.c_str());
+    }
+    bool saveSpriteImage(const std::string &realPath, uint32_t screenVersion, const std::string &textureKey,
+                         int width, int height, int format) override {
+        if (onSaveImage) return onSaveImage(realPath, screenVersion, textureKey, width, height, format);
+        return false;
     }
     bool contains(const std::string &needle) const {
         for (const auto &l : lines) {
@@ -1221,6 +1227,160 @@ TEST(serializer_thread_loads_into_fresh_vm) {
     CHECK_EQ(fresh.eval("DesRc"), std::string("0"));
     CHECK_EQ(fresh.eval("gStory.getstatus()"), std::string("suspended"));
     CHECK_EQ(fresh.eval("gStory.wakeup(4)"), std::string("107"));
+}
+
+TEST(disused_fade_completes_and_locked_buttons_remain_clickable) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/btn.png", bytes("\x89PNG"), "image", "png", 100, 50);
+    w.addText("media/script/main.nut",
+              "s <- SQSprite(); s.createScreen(); s.setDisused(true); s.fade(0, 300);\n"
+              "b <- SQSprite(); b.create(\"media/image/btn.png\"); b.setPosition(Vector2D(10, 10));\n"
+              "b.setClickable(true); b.setLock(true);\n"
+              "while (true) Suspend();\n",
+              "script", "nut");
+    Env env(w, "disused_fade");
+    CHECK(env.vm->start());
+    env.vm->tick(0.05);  // 50 ms into 300 ms fade
+    CHECK_EQ(env.eval("s.isFading()"), std::string("true"));
+    CHECK_EQ(env.eval("s.getAlpha() > 0.1 && s.getAlpha() < 0.99"), std::string("true"));
+    bool screenVisibleWhileFading = false;
+    for (const auto &it : env.vm->drawItems()) {
+        if (it.kind == DrawItem::Screen && it.a > 0.1f) screenVisibleWhileFading = true;
+    }
+    CHECK(screenVisibleWhileFading);
+    for (int i = 0; i < 20; ++i) env.vm->tick(0.02);  // +400 ms -> fade finishes
+    CHECK_EQ(env.eval("s.isFading()"), std::string("false"));
+    CHECK_EQ(env.eval("s.getAlpha() == 0"), std::string("true"));
+    // Locked clickable sprite still registers hover and click.
+    env.vm->setMouse(50, 30, true, false, 0);
+    env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("b.isOver() && b.isDown()"), std::string("true"));
+    env.vm->setMouse(50, 30, false, false, 0);
+    env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("b.isUp()"), std::string("true"));
+}
+
+TEST(touch_lifecycle_advances_per_tick_without_repeated_events) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.addText("media/script/main.nut",
+              "States <- []; Counts <- [];\n"
+              "local app = SQApp();\n"
+              "while (true) {\n"
+              "  Counts.append(app.getTouchContactNum());\n"
+              "  States.append(app.getTouchState(0));\n"
+              "  Suspend();\n"
+              "}\n",
+              "script", "nut");
+    Env env(w, "touch_lifecycle");
+    CHECK(env.vm->start());
+    TouchPoint t;
+    t.id = 1;
+    t.x = 200;
+    t.y = 200;
+    t.phase = 0;
+    env.vm->setTouches({t});
+    env.vm->tick(1.0 / 60);  // DOWN (1)
+    env.vm->tick(1.0 / 60);  // stationary without new setTouches -> HOLD (2)
+    t.phase = 3;
+    env.vm->setTouches({t});
+    env.vm->tick(1.0 / 60);  // UP (3), contactNum == 1 so isTouchUp() can observe it
+    env.vm->tick(1.0 / 60);  // expired -> FREE (0), contactNum == 0
+    CHECK_EQ(env.eval("States[1]"), std::string("1"));
+    CHECK_EQ(env.eval("States[2]"), std::string("2"));
+    CHECK_EQ(env.eval("States[3]"), std::string("3"));
+    CHECK_EQ(env.eval("Counts[3]"), std::string("1"));
+    CHECK_EQ(env.eval("States[4]"), std::string("0"));
+    CHECK_EQ(env.eval("Counts[4]"), std::string("0"));
+    // Sub-frame quick tap (began + ended before tick) produces DOWN on tick 5, UP on tick 6, FREE on tick 7.
+    TouchPoint q;
+    q.id = 2;
+    q.x = 300;
+    q.y = 300;
+    q.phase = 0;
+    env.vm->setTouches({q});
+    q.phase = 3;
+    env.vm->setTouches({q});
+    env.vm->tick(1.0 / 60);
+    env.vm->tick(1.0 / 60);
+    env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("States[5]"), std::string("1"));
+    CHECK_EQ(env.eval("States[6]"), std::string("3"));
+    CHECK_EQ(env.eval("States[7]"), std::string("0"));
+}
+
+TEST(sprite_save_image_and_sandbox_thumbnail_load) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "save_thumb");
+    int savedW = 0, savedH = 0, savedFmt = 0;
+    uint32_t savedVer = 0;
+    env.host.onSaveImage = [&](const std::string &realPath, uint32_t ver, const std::string &, int width, int height,
+                               int fmt) {
+        savedVer = ver;
+        savedW = width;
+        savedH = height;
+        savedFmt = fmt;
+        // Write a minimal 24-byte PNG header with the requested width/height.
+        uint8_t png[24] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
+        png[16] = static_cast<uint8_t>((width >> 24) & 0xFF);
+        png[17] = static_cast<uint8_t>((width >> 16) & 0xFF);
+        png[18] = static_cast<uint8_t>((width >> 8) & 0xFF);
+        png[19] = static_cast<uint8_t>(width & 0xFF);
+        png[20] = static_cast<uint8_t>((height >> 24) & 0xFF);
+        png[21] = static_cast<uint8_t>((height >> 16) & 0xFF);
+        png[22] = static_cast<uint8_t>((height >> 8) & 0xFF);
+        png[23] = static_cast<uint8_t>(height & 0xFF);
+        FILE *f = std::fopen(realPath.c_str(), "wb");
+        if (!f) return false;
+        std::fwrite(png, 1, sizeof(png), f);
+        std::fclose(f);
+        return true;
+    };
+    std::string uri = "file:///" + env.vm->saveRoot() + "0001/thum.npf";
+    CHECK(env.run(
+        "cap <- SQSprite(); cap.createScreen();\n"
+        "SaveOk <- cap.saveImage(\"0001/thum.npf\", 140, 80, 2);\n"
+        "SaveEsc <- cap.saveImage(\"../escape.npf\", 140, 80, 2);\n"
+        "thumb <- SQSprite(); LoadOk <- thumb.create(\"" + uri + "\");\n"
+        "TW <- thumb.getWidth(); TH <- thumb.getHeight(); TP <- thumb.getTexturePath();\n"));
+    CHECK_EQ(env.eval("SaveOk"), std::string("0"));
+    CHECK_EQ(env.eval("SaveEsc"), std::string("-1"));
+    CHECK_EQ(savedW, 140);
+    CHECK_EQ(savedH, 80);
+    CHECK_EQ(savedFmt, 2);
+    CHECK(savedVer > 0);
+    CHECK_EQ(env.eval("LoadOk"), std::string("0"));
+    CHECK_EQ(env.eval("TW"), std::string("140"));
+    CHECK_EQ(env.eval("TH"), std::string("80"));
+    CHECK(env.eval("TP").rfind("file://", 0) == 0);
+    CHECK(!env.host.contains("imagen no encontrada"));
+    env.vm->tick(1.0 / 60);
+    bool foundThumbDraw = false;
+    for (const auto &it : env.vm->drawItems()) {
+        if (it.kind == DrawItem::Image && it.texture.rfind("file://", 0) == 0 && it.w == 140.0f && it.h == 80.0f) {
+            foundThumbDraw = true;
+        }
+    }
+    CHECK(foundThumbDraw);
+}
+
+TEST(serializer_skips_argument_taking_serialize_hook) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "ser_arity");
+    CHECK(env.run(
+        "class NeedsArg { v = 7; function serialize(stream) { return stream; } }\n"
+        "class ZeroArg { v = 1; function serialize() { return 99; } function deserialize(x) { v = x; } }\n"
+        "data <- { a = NeedsArg(), b = ZeroArg() };\n"
+        "Ok <- SerializeRootTable(\"arity.dat\", data, null, null);\n"
+        "back <- {};\n"
+        "Ok2 <- DeserializeRootTable(\"arity.dat\", back, null, null);\n"));
+    CHECK_EQ(env.eval("Ok && Ok2"), std::string("true"));
+    CHECK_EQ(env.eval("back.a.v"), std::string("7"));
+    CHECK_EQ(env.eval("back.b.v"), std::string("99"));
+    CHECK(!env.host.contains("falló"));
 }
 
 // ------------------------------------------------------------------ runner

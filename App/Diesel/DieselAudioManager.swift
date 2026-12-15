@@ -15,6 +15,7 @@ final class DieselAudioManager {
     private var configurationObserver: NSObjectProtocol?
     private let cacheFolder: URL
     private var preloaded: [String: Data] = [:]
+    private var failedPlays: Set<UInt32> = []
 
     /// Native "Silencio" switch from the Diesel menu.
     var muted = false {
@@ -251,6 +252,7 @@ final class DieselAudioManager {
 
     private func unload(id: UInt32) {
         pendingPaths.removeValue(forKey: id)
+        failedPlays.remove(id)
         guard let voice = voices.removeValue(forKey: id) else { return }
         voice.generation += 1
         voice.player.stop()
@@ -260,7 +262,11 @@ final class DieselAudioManager {
     }
 
     private func play(id: UInt32) {
-        guard let voice = materialize(id: id) else { return }
+        guard let voice = materialize(id: id) else {
+            failedPlays.insert(id)
+            return
+        }
+        failedPlays.remove(id)
         stop(id: id)
         voice.seek(0)
         voice.positionFrames = 0
@@ -279,6 +285,7 @@ final class DieselAudioManager {
     }
 
     private func stop(id: UInt32) {
+        failedPlays.remove(id)
         guard let voice = voices[id] else { return }
         voice.generation += 1
         voice.player.stop()
@@ -375,6 +382,13 @@ final class DieselAudioManager {
                             pulse: voice.amplitude > 0.05 ? 1 : 0)
             voice.finished = false
         }
+        if !failedPlays.isEmpty {
+            for id in failedPlays {
+                dsl.reportMedia(id, movie: false, playing: false, finished: true,
+                                positionMs: 0, durationMs: 0, amplitude: 0, pulse: 0)
+            }
+            failedPlays.removeAll()
+        }
     }
 
     func pauseAll() {
@@ -390,6 +404,7 @@ final class DieselAudioManager {
 
     func shutdown() {
         pendingPaths.removeAll()
+        failedPlays.removeAll()
         for id in Array(voices.keys) { unload(id: id) }
         engine.stop()
         engineReady = false

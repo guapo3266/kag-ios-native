@@ -427,6 +427,19 @@ std::vector<MethodDef> spriteMethods() {
         METHOD("addSoundGroup", SELF(SpriteObj); (void)s; return 0;),
         METHOD("getCameraScale", SELF(SpriteObj); (void)s; return retVec2(v, 1.0f, 1.0f);),
         METHOD("getTexturePath", SELF(SpriteObj); return retString(v, s->texture);),
+        METHOD("saveImage", SELF(SpriteObj);
+               std::string real = D(v)->sandboxPath(a.str(0));
+               if (real.empty()) return retInt(v, -1);
+               size_t slash = real.find_last_of('/');
+               if (slash != std::string::npos && slash > 0) D(v)->ensureDirectory(real.substr(0, slash));
+               int w = a.integer(1, static_cast<int>(s->width));
+               int h = a.integer(2, static_cast<int>(s->height));
+               int fmt = a.integer(3, 1);
+               if (w <= 0) w = D(v)->screenWidth();
+               if (h <= 0) h = D(v)->screenHeight();
+               uint32_t sv = (s->kind == SpriteObj::Screen) ? s->screenVersion : 0;
+               bool ok = D(v)->host()->saveSpriteImage(real, sv, s->texture, w, h, fmt);
+               return retInt(v, ok ? 0 : -1);),
     };
 }
 
@@ -825,7 +838,7 @@ std::vector<MethodDef> appMethods() {
                }
                return 0;),
         // Touch
-        METHOD("getTouchContactNum", int n = 0; for (auto &t : D(v)->input().touches) if (t.state != 3) ++n; return retInt(v, n);),
+        METHOD("getTouchContactNum", return retInt(v, static_cast<int>(D(v)->input().touches.size()));),
         METHOD("getTouchState", Args a(v); const auto *t = touchAt(v, a.integer(0)); return retInt(v, t ? t->state : 0);),
         METHOD("isTouchMoving", Args a(v); const auto *t = touchAt(v, a.integer(0)); return retBool(v, t && t->moving);),
         METHOD("getTouchMove", Args a(v); const auto *t = touchAt(v, a.integer(0)); return t ? retVec2(v, t->x - t->prevX, t->y - t->prevY) : retVec2(v, 0, 0);),
