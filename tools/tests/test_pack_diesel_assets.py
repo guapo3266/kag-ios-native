@@ -366,6 +366,35 @@ class PackTests(unittest.TestCase):
             fh.write(b"KAGPAK01" + b"\0" * 40)
         self.assertTrue(verify_sqpak.verify(bad).errors)
 
+    def test_verifier_scrp_const_trailer(self):
+        loose = os.path.join(self.tmp, "loose_const")
+        shutil.copytree(FIXTURE, loose)
+        # Build a valid SCRP with a constant-table trailer (int + string + null)
+        body = b"\xfa\xfaRIQS" + b"\x00" * 24
+        const_off = 16 + len(body)
+        trailer = bytearray()
+        trailer += struct.pack("<I", 3)
+        name1 = b"CONST_A\x00"
+        trailer += struct.pack("<H", len(name1)) + name1 + struct.pack("<Ii", 0x05000002, 42)
+        name2 = b"CONST_B\x00"
+        val2 = b"ok"
+        trailer += struct.pack("<H", len(name2)) + name2 + struct.pack("<II", 0x08000010, len(val2)) + val2
+        name3 = b"CONST_C\x00"
+        trailer += struct.pack("<H", len(name3)) + name3 + struct.pack("<I", 0x01000001)
+        scrp_ok = b"SCRP" + struct.pack("<III", 16, len(body), const_off) + body + bytes(trailer)
+        target = os.path.join(loose, "media", "script", "consts.nut")
+        with open(target, "wb") as fh:
+            fh.write(scrp_ok)
+        pak_ok = os.path.join(self.tmp, "const_ok.pak")
+        pd.build(pd.BuildOptions(output=pak_ok, loose_dir=loose))
+        self.assertEqual(verify_sqpak.verify(pak_ok).errors, [])
+        # Truncated trailer must be rejected
+        with open(target, "wb") as fh:
+            fh.write(scrp_ok[:-5])
+        pak_bad = os.path.join(self.tmp, "const_bad.pak")
+        pd.build(pd.BuildOptions(output=pak_bad, loose_dir=loose))
+        self.assertTrue(any("SCRP" in e for e in verify_sqpak.verify(pak_bad).errors))
+
 
 if __name__ == "__main__":
     unittest.main()

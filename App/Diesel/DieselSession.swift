@@ -26,6 +26,7 @@ private final class DieselHostAdapter: NSObject, DSLEngineHost {
 
 /// A running Diesel (Squirrel 2.2.4) game: owns DieselCore through the ObjC++ bridge, the
 /// SpriteKit stage, audio and movies. Saves live in Application Support/DieselSaves/<gameHash>/.
+@MainActor
 final class DieselSession: ObservableObject {
     let archive: DSLArchive
     let scene: DieselScene
@@ -54,7 +55,8 @@ final class DieselSession: ObservableObject {
     private var renderer: DieselRenderer!
     private weak var view: SKView?
     private var started = false
-    private var toastTask: DispatchWorkItem?
+    private var lastFontCount = -1
+    private var toastTask: Task<Void, Never>?
     private var recentErrors: [String] = []
     private var errorCount = 0
     private var frameCount = 0
@@ -93,13 +95,19 @@ final class DieselSession: ObservableObject {
         renderer = DieselRenderer(scene: stage, textures: textureCache, glyphs: glyphCache, movies: movieManager)
         stage.session = self
         host.onLog = { [weak self] level, text in
-            self?.received(level: level, text: text)
+            Task { @MainActor [weak self] in
+                self?.received(level: level, text: text)
+            }
         }
         renderer.log = { [weak self] text in
-            self?.received(level: 1, text: text)
+            Task { @MainActor [weak self] in
+                self?.received(level: 1, text: text)
+            }
         }
         movies.log = { [weak self] text in
-            self?.received(level: 1, text: text)
+            Task { @MainActor [weak self] in
+                self?.received(level: 1, text: text)
+            }
         }
     }
 
@@ -142,9 +150,11 @@ final class DieselSession: ObservableObject {
             return
         }
         self.engine = engine
-        fonts.aliases = engine.fonts
+        syncFonts(from: engine)
         if !engine.windowTitle.isEmpty { title = engine.windowTitle }
         let ok = engine.start()
+        syncFonts(from: engine)
+        if !engine.windowTitle.isEmpty { title = engine.windowTitle }
         PerformanceMonitor.shared.addStartup("arrancar Diesel", seconds: CACurrentMediaTime() - begin)
         if !ok, !engine.lastError.isEmpty {
             showToast("Error de script: \(engine.lastError)")
@@ -181,8 +191,17 @@ final class DieselSession: ObservableObject {
         }
     }
 
+    private func syncFonts(from engine: DSLEngine) {
+        let count = engine.fontCount
+        if count != lastFontCount {
+            lastFontCount = count
+            fonts.aliases = engine.fonts
+        }
+    }
+
     private func pollEngine() {
         guard let engine = engine else { return }
+        syncFonts(from: engine)
         for command in engine.takeMediaCommands() {
             if command.movie {
                 movies.handle(command)
@@ -215,9 +234,11 @@ final class DieselSession: ObservableObject {
     func showToast(_ text: String) {
         toast = text
         toastTask?.cancel()
-        let task = DispatchWorkItem { [weak self] in self?.toast = nil }
-        toastTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: task)
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.toast = nil
+        }
     }
 
     // MARK: input
@@ -262,6 +283,7 @@ final class DieselSession: ObservableObject {
         textures.removeAll()
         glyphs.removeAll()
         engine = nil
+        lastFontCount = -1
         messageBox = nil
         startupError = nil
         errorCount = 0

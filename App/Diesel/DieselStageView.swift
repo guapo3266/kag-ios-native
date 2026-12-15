@@ -273,7 +273,17 @@ final class DieselRenderer {
         if warned.insert(text).inserted { log?(text) }
     }
 
-    private static let blendModes: [SKBlendMode] = [.alpha, .add, .subtract, .multiply, .screen]
+    /// Maps Diesel BLEND_MODE_* constants (0 disable, 1 normal, 2 add, 3 sub, 4 multiply, 5 screen, 6..20 extended).
+    private static func blendMode(for raw: UInt8) -> SKBlendMode {
+        switch raw {
+        case 0, 1: return .alpha
+        case 2, 8: return .add
+        case 3: return .subtract
+        case 4, 9, 10: return .multiply
+        case 5, 18: return .screen
+        default: return .alpha
+        }
+    }
 
     private func place(_ node: SKNode & DieselPlaceable, dest: CGRect, item: DSLDrawItem, z: CGFloat) {
         let height = scene.size.height
@@ -393,7 +403,7 @@ final class DieselRenderer {
             state.frame = frame
             let node = state.node
             node.isHidden = false
-            node.blendMode = DieselRenderer.blendModes[min(Int(item.blend), DieselRenderer.blendModes.count - 1)]
+            node.blendMode = DieselRenderer.blendMode(for: item.blend)
             var dest = CGRect(x: CGFloat(item.x), y: CGFloat(item.y), width: CGFloat(item.w), height: CGFloat(item.h))
             switch item.kind {
             case DSLDrawKind.color.rawValue:

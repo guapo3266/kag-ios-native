@@ -56,7 +56,7 @@ typedef struct {
     uint32_t subId;
     uint32_t parentId;
     uint8_t kind;
-    uint8_t blend;      // 0 alpha, 1 add, 2 subtract, 3 multiply, 4 screen
+    uint8_t blend;      // 0 disable, 1 normal (alpha), 2 add, 3 subtract, 4 multiply, 5 screen, 6..20 extended
     uint8_t filtering;  // 0 nearest, 1 linear
     uint8_t shadow;
     int32_t texture;    // image key / font name (glyphs)
@@ -203,6 +203,7 @@ typedef NS_ENUM(NSInteger, DSLMediaOp) {
 @property (nonatomic, readonly) double maxScriptMs;
 @property (nonatomic, readonly) NSInteger objectCount;
 @property (nonatomic, readonly) NSInteger taskCount;
+@property (nonatomic, readonly) NSInteger fontCount;
 @property (nonatomic, readonly) NSDictionary<NSString *, NSString *> *fonts;
 @end
 

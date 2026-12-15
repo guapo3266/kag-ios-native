@@ -44,6 +44,43 @@ class Result:
         self.warnings.append(msg)
 
 
+def _verify_scrp_const_trailer(blob: bytes, const_off: int) -> Optional[str]:
+    """Validates the optional SCRP constant-table trailer starting at ``const_off``."""
+    size = len(blob)
+    if const_off == size:
+        return None
+    if const_off + 4 > size:
+        return "tabla de constantes SCRP truncada"
+    pos = const_off
+    (count,) = struct.unpack_from("<I", blob, pos)
+    pos += 4
+    for i in range(count):
+        if pos + 2 > size:
+            return f"constante SCRP #{i} truncada (nombre)"
+        (nlen,) = struct.unpack_from("<H", blob, pos)
+        pos += 2 + nlen
+        if pos + 4 > size:
+            return f"constante SCRP #{i} truncada (tipo)"
+        (tag,) = struct.unpack_from("<I", blob, pos)
+        pos += 4
+        if tag == 0x01000001:  # OT_NULL
+            continue
+        elif tag in (0x05000002, 0x05000004):  # OT_INTEGER / OT_FLOAT
+            if pos + 4 > size:
+                return f"constante SCRP #{i} truncada (valor)"
+            pos += 4
+        elif tag == 0x08000010:  # OT_STRING
+            if pos + 4 > size:
+                return f"constante SCRP #{i} truncada (longitud cadena)"
+            (slen,) = struct.unpack_from("<I", blob, pos)
+            pos += 4 + slen
+            if pos > size:
+                return f"constante SCRP #{i} truncada (cadena)"
+        else:
+            return f"tipo de constante SCRP desconocido: 0x{tag:08x}"
+    return None
+
+
 def _read(fh, offset: int, length: int) -> bytes:
     fh.seek(offset)
     return fh.read(length)
@@ -116,13 +153,18 @@ def verify(path: str) -> Result:
                     if head[:4] != b"SCRP" or len(head) < 18:
                         res.error(f"{key}: realFormat=scrp sin cabecera SCRP")
                     else:
-                        body_off, body_size, total = struct.unpack_from("<III", head, 4)
-                        if body_off != 16 or total != length or body_size + body_off != total:
-                            res.error(f"{key}: cabecera SCRP incoherente ({body_off}, {body_size}, {total}, {length})")
+                        body_off, body_size, const_off = struct.unpack_from("<III", head, 4)
+                        if body_off != 16 or body_off + body_size != const_off or const_off > length:
+                            res.error(f"{key}: cabecera SCRP incoherente ({body_off}, {body_size}, {const_off}, {length})")
                         elif head[16:18] != b"\xfa\xfa":
                             res.error(f"{key}: el cuerpo SCRP no empieza por 0xFAFA")
-                        elif head[18:22] != b"RIQS":
-                            res.warn(f"{key}: bytecode sin marca RIQS")
+                        else:
+                            if head[18:22] != b"RIQS":
+                                res.warn(f"{key}: bytecode sin marca RIQS")
+                            if const_off < length:
+                                err = _verify_scrp_const_trailer(_read(fh, off, length), const_off)
+                                if err:
+                                    res.error(f"{key}: {err}")
                 elif real == "bytecode":
                     if head[:2] != b"\xfa\xfa":
                         res.error(f"{key}: bytecode sin firma 0xFAFA")
@@ -166,6 +208,9 @@ def verify(path: str) -> Result:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pak")
     ap.add_argument("--json", action="store_true", help="salida JSON")

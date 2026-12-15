@@ -156,7 +156,11 @@ SQInteger fallbackCall(HSQUIRRELVM v) {
         std::string key = std::string(cls) + "." + n;
         if (warned.insert(key).second) dvm->log(LogWarning, "método nativo no implementado (sin efecto): " + key);
     }
-    if (n.compare(0, 3, "get") == 0) return retInt(v, 0);
+    if (n.compare(0, 3, "get") == 0 || n.compare(0, 6, "create") == 0 || n.compare(0, 4, "load") == 0 ||
+        n.compare(0, 6, "unload") == 0 || n.compare(0, 5, "erase") == 0 || n.compare(0, 4, "bind") == 0 ||
+        n.compare(0, 4, "play") == 0 || n.compare(0, 4, "wait") == 0 || n.compare(0, 3, "end") == 0) {
+        return retInt(v, 0);
+    }
     return 0;
 }
 
@@ -476,23 +480,50 @@ bool pushValue(HSQUIRRELVM v, const char *className, const float *values, int n)
     return false;
 }
 
+void setMathRet(HSQUIRRELVM v, const float *values, int n) {
+    static const char *const kRetNames[16] = {
+        "SQMATH_RET_1",  "SQMATH_RET_2",  "SQMATH_RET_3",  "SQMATH_RET_4",
+        "SQMATH_RET_5",  "SQMATH_RET_6",  "SQMATH_RET_7",  "SQMATH_RET_8",
+        "SQMATH_RET_9",  "SQMATH_RET_10", "SQMATH_RET_11", "SQMATH_RET_12",
+        "SQMATH_RET_13", "SQMATH_RET_14", "SQMATH_RET_15", "SQMATH_RET_16",
+    };
+    SQInteger top = sq_gettop(v);
+    sq_pushroottable(v);
+    for (int i = 0; i < n && i < 16; ++i) {
+        sq_pushstring(v, kRetNames[i], -1);
+        sq_pushfloat(v, values[i]);
+        sq_newslot(v, -3, SQFalse);
+    }
+    sq_settop(v, top);
+}
+
 SQInteger retVec2(HSQUIRRELVM v, float x, float y) {
     float vals[2] = {x, y};
+    setMathRet(v, vals, 2);
     pushValue(v, "Vector2D", vals, 2);
     return 1;
 }
 SQInteger retVec3(HSQUIRRELVM v, float x, float y, float z) {
     float vals[3] = {x, y, z};
+    setMathRet(v, vals, 3);
     pushValue(v, "Vector3D", vals, 3);
     return 1;
 }
 SQInteger retColor(HSQUIRRELVM v, float r, float g, float b, float a) {
     float vals[4] = {r, g, b, a};
+    setMathRet(v, vals, 4);
+    pushValue(v, "ColorF", vals, 4);
+    return 1;
+}
+SQInteger retColor4(HSQUIRRELVM v, float r, float g, float b, float a) {
+    float vals[16] = {r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a};
+    setMathRet(v, vals, 16);
     pushValue(v, "ColorF", vals, 4);
     return 1;
 }
 SQInteger retRect(HSQUIRRELVM v, float x, float y, float w, float h) {
     float vals[4] = {x, y, w, h};
+    setMathRet(v, vals, 4);
     pushValue(v, "Rect2DF", vals, 4);
     return 1;
 }

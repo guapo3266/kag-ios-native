@@ -19,7 +19,7 @@ chara <- SQSprite();
 chara.create("media/image/chara.png");
 chara.setPriority(10);
 chara.setPosition(Vector2D(-220, 140));
-chara.move(900, 120, 140, 1);
+chara.move(120, 140, 900, 1);
 
 // Datos WebP guardados con nombre .png: el empaquetador anota realFormat=webp.
 button <- SQSprite();
@@ -50,7 +50,7 @@ if (len.text != 5 || len.ruby != 2) throw "CountTextLength";
 if (CompiledTable.answer != 42) throw "bytecode";
 
 local info = SQFile();
-if (!info.open("media/data/info.txt", "r")) throw "SQFile";
+if (info.open("media/data/info.txt", "r") < 0) throw "SQFile";
 gState.firstLine <- info.readString();
 info.close();
 

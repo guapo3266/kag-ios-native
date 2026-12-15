@@ -46,9 +46,11 @@ SQInteger retFloat(HSQUIRRELVM v, float f);
 SQInteger retString(HSQUIRRELVM v, const std::string &s);
 /// Pushes an instance of a prelude value class (Vector2D, Vector3D, ColorF, Rect2DF).
 bool pushValue(HSQUIRRELVM v, const char *className, const float *values, int n);
+void setMathRet(HSQUIRRELVM v, const float *values, int n);
 SQInteger retVec2(HSQUIRRELVM v, float x, float y);
 SQInteger retVec3(HSQUIRRELVM v, float x, float y, float z);
 SQInteger retColor(HSQUIRRELVM v, float r, float g, float b, float a);
+SQInteger retColor4(HSQUIRRELVM v, float r, float g, float b, float a);
 SQInteger retRect(HSQUIRRELVM v, float x, float y, float w, float h);
 void setTableNumber(HSQUIRRELVM v, const char *key, float value);
 void setTableInt(HSQUIRRELVM v, const char *key, int value);

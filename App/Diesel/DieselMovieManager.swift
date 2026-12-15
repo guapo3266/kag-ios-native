@@ -20,6 +20,7 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
         let node: SKVideoNode
         var loop = false
         var playing = false
+        var paused = false
         var finished = false
         var observer: NSObjectProtocol?
 
@@ -58,6 +59,7 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
                 movie.player.seek(to: .zero)
             }
             movie.finished = false
+            movie.paused = false
             movie.playing = true
             movie.player.play()
         case .stop:
@@ -65,10 +67,17 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
             movie.player.pause()
             movie.player.seek(to: .zero)
             movie.playing = false
+            movie.paused = false
         case .pause:
-            movies[command.mediaId]?.player.pause()
+            if let movie = movies[command.mediaId] {
+                movie.paused = true
+                movie.player.pause()
+            }
         case .resume:
-            if let movie = movies[command.mediaId], movie.playing { movie.player.play() }
+            if let movie = movies[command.mediaId], movie.playing {
+                movie.paused = false
+                movie.player.play()
+            }
         case .seek:
             movies[command.mediaId]?.player.seek(to: CMTime(seconds: command.valueMs / 1000, preferredTimescale: 600))
         case .unload:
@@ -138,7 +147,7 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
         for movie in movies.values {
             let position = movie.player.currentTime().seconds
             let duration = movie.player.currentItem?.duration.seconds ?? 0
-            engine.reportMedia(movie.id, movie: true, playing: movie.playing && movie.player.rate > 0, finished: movie.finished,
+            engine.reportMedia(movie.id, movie: true, playing: movie.playing && !movie.paused && !movie.finished, finished: movie.finished,
                                positionMs: position.isFinite ? position * 1000 : 0,
                                durationMs: duration.isFinite ? duration * 1000 : 0, amplitude: 0, pulse: 0)
             movie.finished = false

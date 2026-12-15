@@ -367,10 +367,11 @@ bool SpriteObj::loadImage(const std::string &path) {
 }
 
 void SpriteObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
-    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING) {
+    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING && vm) {
         const SQChar *s = "";
         sq_getstring(v, firstArg, &s);
-        loadImage(s);
+        // Real Diesel passes the logical nut name to SQSprite(name); only load if it's an actual archive path.
+        if (vm->archive().contains(s)) loadImage(s);
     }
 }
 
@@ -516,12 +517,12 @@ void SpriteObj::emit(std::vector<DrawItem> &out) const {
 TextObj::TextObj(DieselVM *owner) : Renderable(owner, "SQText") {}
 
 void TextObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
-    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING) {
+    if (firstArg + 1 <= top && sq_gettype(v, firstArg) == OT_STRING) {
         const SQChar *s = "";
         sq_getstring(v, firstArg, &s);
         fontName = s;
+        fontSize = toNumber(v, firstArg + 1, fontSize);
     }
-    if (firstArg + 1 <= top) fontSize = toNumber(v, firstArg + 1, fontSize);
 }
 
 void TextObj::print(const std::string &text, bool append) {
@@ -867,10 +868,10 @@ SoundObj::~SoundObj() {
 }
 
 void SoundObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
-    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING) {
+    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING && vm) {
         const SQChar *s = "";
         sq_getstring(v, firstArg, &s);
-        load(s);
+        if (vm->archive().contains(s)) load(s);
     }
 }
 
@@ -984,13 +985,42 @@ void ActionObj::setRange(float from, float to, double timeMs, float accel) {
     keys.push_back(Key{0, from, 0});
     keys.push_back(Key{std::max(0.0, timeMs), to, accel});
     elapsed = 0;
-    current = from;
+    nowNoPower = from;
+    current = from * power;
+}
+
+void ActionObj::setAction(float from, float to, double timeMs, int tempoIndex) {
+    tempo = (tempoIndex >= 0 && tempoIndex <= 60) ? tempoIndex : 0;
+    // Map common Diesel tempo indices (0 linear, 1.. ease-in/out curves) to smooth acceleration.
+    float accel = 0.0f;
+    if (tempo == 1 || tempo == 4 || tempo == 7) accel = 1.0f;
+    else if (tempo == 2 || tempo == 5 || tempo == 8) accel = -1.0f;
+    keys.clear();
+    keys.push_back(Key{0, from, 0});
+    keys.push_back(Key{std::max(0.0, timeMs), to, accel});
+    elapsed = 0;
+    paused = false;
+    if (timeMs <= 0) {
+        running = false;
+        nowNoPower = to;
+        current = to * power;
+        keys.front().value = to;
+    } else {
+        running = (from != to);
+        nowNoPower = from;
+        current = from * power;
+    }
+}
+
+void ActionObj::recompute() {
+    nowNoPower = evaluate(elapsed);
+    current = nowNoPower * power;
 }
 
 double ActionObj::totalTime() const { return keys.empty() ? 0 : keys.back().timeMs; }
 
 float ActionObj::evaluate(double t) const {
-    if (keys.empty()) return current;
+    if (keys.empty()) return nowNoPower;
     if (t <= keys.front().timeMs) return keys.front().value;
     if (t >= keys.back().timeMs) return keys.back().value;
     for (size_t i = 1; i < keys.size(); ++i) {
@@ -1025,7 +1055,8 @@ void ActionObj::update(double dtMs) {
             running = false;
         }
     }
-    current = evaluate(elapsed);
+    nowNoPower = evaluate(elapsed);
+    current = nowNoPower * power;
 }
 
 void ActionObj::reflect(Reflector &r) {
@@ -1035,6 +1066,9 @@ void ActionObj::reflect(Reflector &r) {
     r.flag("paused", paused);
     r.flag("loop", loop);
     r.num("current", current);
+    r.num("nowNoPower", nowNoPower);
+    r.num("power", power);
+    r.integer("tempo", tempo);
     r.integer("bezier", bezier);
     int n = static_cast<int>(keys.size());
     r.integer("keyCount", n);
@@ -1118,8 +1152,17 @@ void FileObj::close() {
     dirty = false;
 }
 
+void FileObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
+    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING) {
+        const SQChar *s = "";
+        sq_getstring(v, firstArg, &s);
+        nutName = s;
+    }
+}
+
 void FileObj::reflect(Reflector &r) {
     DObject::reflect(r);
+    r.str("nutName", nutName);
     r.integer("codePage", codePage);
 }
 
@@ -1128,10 +1171,10 @@ void FileObj::reflect(Reflector &r) {
 ParticleObj::ParticleObj(DieselVM *owner) : Renderable(owner, "SQParticle") {}
 
 void ParticleObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
-    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING) {
+    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING && vm) {
         const SQChar *s = "";
         sq_getstring(v, firstArg, &s);
-        texture = SQPakArchive::normalize(s);
+        if (vm->archive().contains(s)) texture = SQPakArchive::normalize(s);
     }
 }
 

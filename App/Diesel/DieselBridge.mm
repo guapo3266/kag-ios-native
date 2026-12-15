@@ -506,6 +506,10 @@ public:
     return static_cast<NSInteger>(_vm->stats().tasks);
 }
 
+- (NSInteger)fontCount {
+    return static_cast<NSInteger>(_vm->fonts().size());
+}
+
 - (NSDictionary<NSString *, NSString *> *)fonts {
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     for (const auto &kv : _vm->fonts()) out[ToNS(kv.first)] = ToNS(kv.second);

@@ -144,6 +144,7 @@ struct RefState {
     bool explicitTable = false;
     std::unordered_map<const void *, Path> paths;
     NativeMap natives;
+    std::set<const void *> ignored;
     std::vector<HSQOBJECT> held;
 };
 
@@ -168,6 +169,7 @@ void clearRefState(DieselVM *d) {
     s->held.clear();
     s->paths.clear();
     s->natives.clear();
+    s->ignored.clear();
     s->explicitTable = false;
 }
 
@@ -371,6 +373,8 @@ struct Writer {
     HSQUIRRELVM v;
     DieselVM *d;
     std::unordered_map<const void *, Path> ident;
+    std::unordered_map<const void *, Path> ignoredPaths;
+    std::set<const void *> ignored;
     NativeMap natives;
     std::unordered_map<const void *, std::pair<Path, std::vector<uint32_t>>> protoIdent;
     Filter f1, f2;
@@ -568,6 +572,16 @@ struct Writer {
                 break;
             case OT_INSTANCE: {
                 SQInstance *inst = _instance(o);
+                if (ignored.count(_refcounted(o))) {
+                    auto ip = ignoredPaths.find(_refcounted(o));
+                    if (ip != ignoredPaths.end() && !ip->second.empty()) {
+                        tag = "INRE";
+                        putPath(b, ip->second);
+                    } else {
+                        tag = "NULL";
+                    }
+                    break;
+                }
                 auto p = ident.find(_refcounted(o));
                 if (i != 0 && p != ident.end()) {
                     tag = "INSI";
@@ -775,16 +789,16 @@ struct Loader {
         }
     }
 
-    bool parse(const std::vector<uint8_t> &file) {
-        Reader r(file.data(), file.size());
+    bool parse(const uint8_t *fileData, size_t fileSize, size_t *consumed = nullptr) {
+        Reader r(fileData, fileSize);
         const char *order[] = {"ROOT", "INSC", "REFT", "INSR"};
         for (int s = 0; s < 4; ++s) {
-            if (!r.need(5) || std::memcmp(file.data() + r.pos, order[s], 4) != 0 || file[r.pos + 4] != 0) return false;
+            if (!r.need(5) || std::memcmp(fileData + r.pos, order[s], 4) != 0 || fileData[r.pos + 4] != 0) return false;
             r.pos += 5;
             uint32_t len = r.u32();
             if (!r.need(len)) return false;
-            Reader sec(file.data() + r.pos, len);
-            const uint8_t *base = file.data() + r.pos;
+            Reader sec(fileData + r.pos, len);
+            const uint8_t *base = fileData + r.pos;
             r.pos += len;
             if (s == 0) {
                 if (sec.u32() != kMagic || sec.u32() != kVersion) return false;
@@ -828,6 +842,7 @@ struct Loader {
                 if (!sec.ok) return false;
             }
         }
+        if (consumed) *consumed = r.pos;
         return true;
     }
 
@@ -1128,14 +1143,38 @@ void section(Buf &out, const char *tag, const Buf &payload) {
     putBytes(out, payload.data(), payload.size());
 }
 
-// SerializeRootTable(fileKey, rootObj, filter1, filter2)
+FileObj *findOpenFileByName(DieselVM *d, const std::string &name) {
+    if (!d || name.empty()) return nullptr;
+    for (const auto &kv : d->objects()) {
+        if (auto *f = dynamic_cast<FileObj *>(kv.second)) {
+            if (f->opened && f->nutName == name) return f;
+        }
+    }
+    return nullptr;
+}
+
+// SerializeRootTable(fileKey, rootObj, filter1, filter2) — standalone file mode (returns bool)
+// SerializeRootTable(openFileNutName, recreateCb, resetCb) — Diesel stream mode (returns int 0 / -1)
 SQInteger g_SerializeRootTable(HSQUIRRELVM v) {
     DieselVM *d = DieselVM::from(v);
     Args a(v);
-    std::string file = d->sandboxPath(a.str(0));
-    if (file.empty() || a.count() < 2) return retBool(v, false);
-    SQObjectPtr root = stack_get(v, 3);
-    if (type(root) != OT_TABLE && type(root) != OT_INSTANCE) return retBool(v, false);
+    std::string key = a.str(0);
+    FileObj *stream = findOpenFileByName(d, key);
+    bool streamMode = (stream != nullptr);
+    SQObjectPtr root;
+    if (streamMode) {
+        if (!stream->writable) return retInt(v, -1);
+        if (a.count() >= 2 && (type(stack_get(v, 3)) == OT_TABLE || type(stack_get(v, 3)) == OT_INSTANCE)) {
+            root = stack_get(v, 3);
+        } else {
+            root = v->_roottable;
+        }
+    } else {
+        std::string file = d->sandboxPath(key);
+        if (file.empty() || a.count() < 2) return retBool(v, false);
+        root = stack_get(v, 3);
+        if (type(root) != OT_TABLE && type(root) != OT_INSTANCE) return retBool(v, false);
+    }
 
     Writer w;
     w.v = v;
@@ -1148,6 +1187,10 @@ SQInteger g_SerializeRootTable(HSQUIRRELVM v) {
         buildIdentity(v, v->_roottable, false,
                       _refcounted(root) == _refcounted(v->_roottable) ? nullptr : _refcounted(root), w.ident, nullptr,
                       &w.natives);
+    }
+    if (rs && !rs->ignored.empty()) {
+        w.ignored = rs->ignored;
+        buildIdentity(v, v->_roottable, true, nullptr, w.ignoredPaths, nullptr, nullptr);
     }
     w.ident.erase(_refcounted(root));
     // Identified closures: their prototypes (and nested ones) are referenced, not copied.
@@ -1162,13 +1205,24 @@ SQInteger g_SerializeRootTable(HSQUIRRELVM v) {
         w.identClosures = list;
         w.collectProtos();
     }
-    w.f1.load(v, 4);
-    w.f2.load(v, 5);
+    if (streamMode) {
+        w.f1.mode = 1;
+        w.f1.names.insert("::SAVEFILE::");
+        w.f1.names.insert("::LOADFILE::");
+        w.f1.names.insert("::FILE_REPLACE::");
+        w.f2.mode = 1;
+        w.f2.names.insert("::SAVEFILE::");
+        w.f2.names.insert("::LOADFILE::");
+        w.f2.names.insert("::FILE_REPLACE::");
+    } else {
+        w.f1.load(v, 4);
+        w.f2.load(v, 5);
+    }
     w.ref(root);  // object 0
     for (uint32_t i = 0; i < w.objs.size() && !w.failed; ++i) w.process(i);
     if (w.failed) {
         d->log(LogError, "SerializeRootTable: grafo demasiado grande");
-        return retBool(v, false);
+        return streamMode ? retInt(v, -1) : retBool(v, false);
     }
     Buf rootSec, inscSec, reftSec, insrSec, out;
     putU32(rootSec, kMagic);
@@ -1194,6 +1248,15 @@ SQInteger g_SerializeRootTable(HSQUIRRELVM v) {
     section(out, "REFT", reftSec);
     section(out, "INSR", insrSec);
 
+    if (streamMode) {
+        if (stream->pos + out.size() > stream->data.size()) stream->data.resize(stream->pos + out.size());
+        if (!out.empty()) std::memcpy(stream->data.data() + stream->pos, out.data(), out.size());
+        stream->pos += out.size();
+        stream->dirty = true;
+        return retInt(v, 0);
+    }
+
+    std::string file = d->sandboxPath(key);
     size_t slash = file.find_last_of('/');
     if (slash != std::string::npos) d->ensureDirectory(file.substr(0, slash));
     std::string tmp = file + ".tmp";
@@ -1209,27 +1272,58 @@ SQInteger g_SerializeRootTable(HSQUIRRELVM v) {
     return retBool(v, std::rename(tmp.c_str(), file.c_str()) == 0);
 }
 
-// DeserializeRootTable(fileKey, rootObj, filter1, filter2 [, callback])
+// DeserializeRootTable(fileKey, rootObj, filter1, filter2 [, callback]) — standalone file mode (returns bool)
+// DeserializeRootTable(openFileNutName, recreateCb, resetCb, errCb) — Diesel stream mode (returns int 0 / -2)
 SQInteger g_DeserializeRootTable(HSQUIRRELVM v) {
     DieselVM *d = DieselVM::from(v);
     Args a(v);
-    std::string file = d->sandboxPath(a.str(0));
-    if (file.empty() || a.count() < 2) return retBool(v, false);
+    std::string key = a.str(0);
+    FileObj *stream = findOpenFileByName(d, key);
+    bool streamMode = (stream != nullptr);
+
     std::vector<uint8_t> bytes;
-    std::string err = readFileBytes(file, bytes);
-    if (!err.empty()) return retBool(v, false);
+    const uint8_t *bufPtr = nullptr;
+    size_t bufSize = 0;
     Loader l;
     l.v = v;
     l.d = d;
-    l.target = stack_get(v, 3);
-    l.f1.load(v, 4);
-    l.f2.load(v, 5);
-    if (a.count() >= 5) l.callback = stack_get(v, 6);
-    if (!l.parse(bytes)) {
-        d->log(LogError, "DeserializeRootTable: archivo dañado o de otro formato: " + a.str(0));
-        return retBool(v, false);
+    if (streamMode) {
+        if (stream->pos >= stream->data.size()) return retInt(v, -2);
+        bufPtr = stream->data.data() + stream->pos;
+        bufSize = stream->data.size() - stream->pos;
+        if (a.count() >= 2 && (type(stack_get(v, 3)) == OT_TABLE || type(stack_get(v, 3)) == OT_INSTANCE)) {
+            l.target = stack_get(v, 3);
+        } else {
+            l.target = v->_roottable;
+        }
+        l.f1.mode = 1;
+        l.f1.names.insert("::SAVEFILE::");
+        l.f1.names.insert("::LOADFILE::");
+        l.f1.names.insert("::FILE_REPLACE::");
+        l.f2.mode = 1;
+        l.f2.names.insert("::SAVEFILE::");
+        l.f2.names.insert("::LOADFILE::");
+        l.f2.names.insert("::FILE_REPLACE::");
+    } else {
+        std::string file = d->sandboxPath(key);
+        if (file.empty() || a.count() < 2) return retBool(v, false);
+        std::string err = readFileBytes(file, bytes);
+        if (!err.empty()) return retBool(v, false);
+        bufPtr = bytes.data();
+        bufSize = bytes.size();
+        l.target = stack_get(v, 3);
+        l.f1.load(v, 4);
+        l.f2.load(v, 5);
+        if (a.count() >= 5) l.callback = stack_get(v, 6);
     }
-    if (l.objs.empty() || type(l.target) == OT_NULL) return retBool(v, false);
+
+    size_t consumed = 0;
+    if (!l.parse(bufPtr, bufSize, &consumed)) {
+        d->log(LogError, "DeserializeRootTable: archivo dañado o de otro formato: " + key);
+        return streamMode ? retInt(v, -2) : retBool(v, false);
+    }
+    if (streamMode) stream->pos += consumed;
+    if (l.objs.empty() || type(l.target) == OT_NULL) return streamMode ? retInt(v, -2) : retBool(v, false);
     for (const auto &p : l.insc) {
         SQObjectPtr c = resolvePath(v, p);
         l.classes.push_back(type(c) == OT_CLASS ? c : SQObjectPtr());
@@ -1248,25 +1342,46 @@ SQInteger g_DeserializeRootTable(HSQUIRRELVM v) {
     for (uint32_t i = 0; i < n; ++i) {
         if (!l.createLate(i)) {
             d->log(LogError, "DeserializeRootTable: referencia débil inválida");
-            return retBool(v, false);
+            return streamMode ? retInt(v, -2) : retBool(v, false);
         }
     }
     for (uint32_t i = 0; i < n; ++i) {
         if (!l.fill(i)) {
             d->log(LogError, "DeserializeRootTable: datos inválidos (" + std::string(l.entries[i].tag, 4) + ")");
-            return retBool(v, false);
+            return streamMode ? retInt(v, -2) : retBool(v, false);
         }
     }
     l.runHooks();
-    return retBool(v, true);
+    return streamMode ? retInt(v, 0) : retBool(v, true);
 }
 
-// CreateReferenceTable([root]) — snapshot of the objects that exist now (classes, functions,
-// global tables, singletons): later saves reference them by path instead of copying them.
+// CreateReferenceTable([root]) — snapshot of existing objects (explicit mode)
+// CreateReferenceTable(orderCallback, ignoreInstances) — Diesel SaveVMState mode (keeps automatic
+// code identification so live tables/instances/suspended coroutines serialize structurally).
 SQInteger g_CreateReferenceTable(HSQUIRRELVM v) {
     DieselVM *d = DieselVM::from(v);
     clearRefState(d);
     RefState *s = refState(d, true);
+    if (sq_gettop(v) >= 2 && (type(stack_get(v, 2)) == OT_CLOSURE || type(stack_get(v, 2)) == OT_NATIVECLOSURE)) {
+        if (sq_gettop(v) >= 3) {
+            SQObjectPtr &ign = stack_get(v, 3);
+            if (type(ign) == OT_ARRAY) {
+                SQArray *arr = _array(ign);
+                for (SQInteger i = 0; i < arr->Size(); ++i) {
+                    if (ISREFCOUNTED(type(arr->_values[i]))) s->ignored.insert(_refcounted(arr->_values[i]));
+                }
+            } else if (type(ign) == OT_TABLE) {
+                SQObjectPtr refpos, k, val;
+                SQInteger idx;
+                while ((idx = _table(ign)->Next(false, refpos, k, val)) != -1) {
+                    refpos = idx;
+                    if (ISREFCOUNTED(type(val))) s->ignored.insert(_refcounted(val));
+                }
+            }
+        }
+        s->explicitTable = false;
+        return retInt(v, 0);
+    }
     SQObjectPtr start = v->_roottable;
     if (sq_gettop(v) >= 2) {
         SQObjectPtr &o = stack_get(v, 2);

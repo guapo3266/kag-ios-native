@@ -14,7 +14,11 @@ final class DieselFontRegistry {
     private var fonts: [FontKey: CTFont] = [:]
     private var advances: [AdvanceKey: Float] = [:]
     private var lineHeights: [FontKey: Float] = [:]
-    var aliases: [String: String] = [:]
+    var aliases: [String: String] = [:] {
+        didSet {
+            missing.removeAll()
+        }
+    }
 
     static let fallbackName = "HiraginoSans-W3"
 
@@ -37,11 +41,10 @@ final class DieselFontRegistry {
         if let cached = descriptors[resolved] { return cached }
         if missing.contains(resolved) { return nil }
         var result: CTFontDescriptor?
-        let fileList: NSArray? = archive.data(forPath: resolved).map {
-            CTFontManagerCreateFontDescriptorsFromData($0 as CFData) as NSArray
-        }
-        if let list = fileList, list.count > 0 {
-            result = (list[0] as! CTFontDescriptor)
+        if let data = archive.data(forPath: resolved),
+           let list = CTFontManagerCreateFontDescriptorsFromData(data as CFData) as? [CTFontDescriptor],
+           let first = list.first {
+            result = first
         } else if !resolved.isEmpty, !resolved.contains("/") {
             let candidate = CTFontDescriptorCreateWithNameAndSize(resolved as CFString, 12)
             let font = CTFontCreateWithFontDescriptor(candidate, 12, nil)

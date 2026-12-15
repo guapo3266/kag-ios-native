@@ -19,7 +19,7 @@ SQInteger g_Import(HSQUIRRELVM v) {
     std::string err;
     bool ok = D(v)->runScript(v, a.str(0), true, &err);
     if (!ok) D(v)->log(LogError, err);
-    return retBool(v, ok);
+    return retInt(v, ok ? 0 : -1);
 }
 
 SQInteger g_IncludeFile(HSQUIRRELVM v) {
@@ -27,12 +27,12 @@ SQInteger g_IncludeFile(HSQUIRRELVM v) {
     std::string err;
     bool ok = D(v)->runScript(v, a.str(0), false, &err);
     if (!ok) D(v)->log(LogError, err);
-    return retBool(v, ok);
+    return retInt(v, ok ? 0 : -1);
 }
 
 SQInteger g_PreCompile(HSQUIRRELVM v) {
     Args a(v);
-    return retBool(v, D(v)->precompile(a.str(0)));
+    return retInt(v, D(v)->precompile(a.str(0)) ? 0 : -1);
 }
 
 SQInteger g_Suspend(HSQUIRRELVM v) {

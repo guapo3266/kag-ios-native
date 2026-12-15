@@ -22,6 +22,7 @@ would change the bytecode layout.
 | `squirrel/sqobject.h` | `SQObjectPtr::operator=` for integers and floats runs `SQ_OBJECT_RAWINIT()` first. |
 | `squirrel/sqcompiler.cpp` | Constants built by the compiler start from a zeroed raw view (two places), so equal constants compare equal. |
 | `squirrel/sqapi.cpp` | `sq_newthread` copies the parent VM's foreign pointer: coroutines and tasks reach the host (DieselVM) like the main thread. |
+| `squirrel/sqbaselib.cpp` | `thread_call` passes `SQTrue` for `raiseerror` (matching `thread_wakeup`) so coroutine startup errors invoke the VM error handler and surface their inner stack trace instead of silently swallowing it. |
 
 ## Files left out
 

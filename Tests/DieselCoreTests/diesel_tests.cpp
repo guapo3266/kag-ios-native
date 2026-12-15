@@ -437,19 +437,19 @@ TEST(sqfile_sandbox_and_archive) {
         "local ap = SQFile(); ap.open(\"data/test.bin\", \"a\"); ap.writeString(\"!\"); ap.close();\n"
         "FileCopy(\"media/data/info.txt\", \"copy/info.txt\");\n"
         "CopyExists <- SQApp().isExistFile(\"copy/info.txt\");\n"));
-    CHECK_EQ(env.eval("OkW"), std::string("true"));
-    CHECK_EQ(env.eval("OkR"), std::string("true"));
+    CHECK_EQ(env.eval("OkW >= 0"), std::string("true"));
+    CHECK_EQ(env.eval("OkR >= 0"), std::string("true"));
     CHECK_EQ(env.eval("RI"), std::string("1234"));
     CHECK_EQ(env.eval("RF"), std::string("2.5"));
     CHECK_EQ(env.eval("L1"), std::string("hola"));
     CHECK_EQ(env.eval("L2"), std::string("mundo"));
     CHECK_EQ(env.eval("Eof"), std::string("true"));
     CHECK_EQ(env.eval("Size"), std::string("19"));
-    CHECK_EQ(env.eval("Arch"), std::string("true"));
+    CHECK_EQ(env.eval("Arch >= 0"), std::string("true"));
     CHECK_EQ(env.eval("Line"), std::string("primera linea"));
     CHECK_EQ(env.eval("Line2"), std::string("segunda"));
     CHECK_EQ(env.eval("ArchWrite"), std::string("false"));
-    CHECK_EQ(env.eval("Escape"), std::string("false"));
+    CHECK_EQ(env.eval("Escape < 0"), std::string("true"));
     CHECK_EQ(env.eval("CopyExists"), std::string("true"));
     std::string disk = readFile(env.dir / "save" / "data" / "test.bin");
     CHECK_EQ(disk.size(), size_t(20));
@@ -718,7 +718,7 @@ TEST(display_list_sprites_text_and_fade) {
     w.addText("media/script/main.nut",
               "bg <- SQSprite(); bg.create(\"media/image/bg.png\"); bg.setPriority(0);\n"
               "ch <- SQSprite(); ch.create(\"media/image/chara.png\"); ch.setPriority(5); ch.setPosition(Vector2D(100, 50));\n"
-              "ch.move(1000, 200, 50, 0);\n"
+              "ch.move(200, 50, 1000, 0);\n"
               "tx <- SQText(); tx.create(\"MAIN\", 24); tx.setPriority(9); tx.print(\"Hi<RUBY text=\\\"r\\\">漢</RUBY>\");\n"
               "while (true) Suspend();\n",
               "script", "nut");
@@ -905,6 +905,147 @@ TEST(fixture_pak_end_to_end) {
     CHECK_EQ(host.errors(), 0);
     CHECK(!vm.drawItems().empty());
     CHECK(host.contains("demo-diesel: ok"));
+}
+
+TEST(scrp_constant_table_trailer_loads_into_const_and_root) {
+    std::vector<uint8_t> blob = scrp("LoadedOk <- true;\n", "media/script/consts.nut");
+    auto pushU16 = [&](uint16_t v) {
+        blob.push_back(static_cast<uint8_t>(v));
+        blob.push_back(static_cast<uint8_t>(v >> 8));
+    };
+    auto pushU32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) blob.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    auto pushName = [&](const std::string &name) {
+        pushU16(static_cast<uint16_t>(name.size() + 1));
+        blob.insert(blob.end(), name.begin(), name.end());
+        blob.push_back(0);
+    };
+    // Append 4 constants: int, float, string, null.
+    pushU32(4u);
+    pushName("TEST_CONST_INT");
+    pushU32(0x05000002u);
+    pushU32(12345u);
+    pushName("TEST_CONST_FLT");
+    pushU32(0x05000004u);
+    float f = 2.5f;
+    uint32_t fu = 0;
+    std::memcpy(&fu, &f, 4);
+    pushU32(fu);
+    pushName("TEST_CONST_STR");
+    pushU32(0x08000010u);
+    std::string s = "diesel";
+    pushU32(static_cast<uint32_t>(s.size()));
+    blob.insert(blob.end(), s.begin(), s.end());
+    pushName("TEST_CONST_NULL");
+    pushU32(0x01000001u);
+
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/script/consts.nut", blob, "script", "scrp");
+    Env env(w, "scrp_consts");
+    CHECK(env.run("Rc <- Import(\"consts.nut\");"));
+    CHECK_EQ(env.eval("Rc"), std::string("0"));
+    CHECK_EQ(env.eval("LoadedOk"), std::string("true"));
+    CHECK_EQ(env.eval("TEST_CONST_INT"), std::string("12345"));
+    CHECK_EQ(env.eval("TEST_CONST_FLT"), std::string("2.5"));
+    CHECK_EQ(env.eval("TEST_CONST_STR"), std::string("diesel"));
+    CHECK_EQ(env.eval("getconsttable().TEST_CONST_INT"), std::string("12345"));
+    CHECK_EQ(env.eval("TEST_CONST_NULL == null"), std::string("true"));
+}
+
+TEST(diesel_stream_serializer_and_nul_strings) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "stream_save");
+    CHECK(env.run(
+        "class Singleton { tag = \"live\"; }\n"
+        "gSingle <- Singleton();\n"
+        "gState <- { hp = 77, msg = \"ok\" };\n"
+        "function story() { local n = 10; n += ::suspend(n); return n; }\n"
+        "gCo <- ::newthread(story);\n"
+        "First <- gCo.call();\n"
+        "function orderCb(o) { return 0; }\n"
+        "function dummyCb(o = null) { return 0; }\n"
+        "CreateReferenceTable(orderCb, [gSingle]);\n"
+        "local f = SQFile(\"::SAVEFILE::\");\n"
+        "OpenW <- f.open(\"slot_stream.sav\", 1);\n"
+        "f.writeInteger(2026);\n"
+        "f.writeString(\"linea1\\nlinea2\", true);\n"
+        "SerRc <- SerializeRootTable(\"::SAVEFILE::\", dummyCb, dummyCb);\n"
+        "f.close();\n"
+        "ClearReferenceTable();\n"
+        "gSingle.tag = \"kept\";\n"
+        "gState = { hp = 0, msg = \"wiped\" };\n"
+        "gCo = null;\n"
+        "local r = SQFile(\"::LOADFILE::\");\n"
+        "OpenR <- r.open(\"slot_stream.sav\", 0);\n"
+        "HdrInt <- r.readInteger();\n"
+        "HdrStr <- r.readString(0);\n"
+        "DesRc <- DeserializeRootTable(\"::LOADFILE::\", dummyCb, dummyCb, dummyCb);\n"
+        "r.close();\n"));
+    CHECK_EQ(env.eval("OpenW"), std::string("0"));
+    CHECK_EQ(env.eval("SerRc"), std::string("0"));
+    CHECK_EQ(env.eval("OpenR"), std::string("0"));
+    CHECK_EQ(env.eval("HdrInt"), std::string("2026"));
+    CHECK_EQ(env.eval("HdrStr"), std::string("linea1\nlinea2"));
+    CHECK_EQ(env.eval("DesRc"), std::string("0"));
+    CHECK_EQ(env.eval("gState.hp"), std::string("77"));
+    CHECK_EQ(env.eval("gSingle.tag"), std::string("kept"));
+    CHECK_EQ(env.eval("gCo.getstatus()"), std::string("suspended"));
+    CHECK_EQ(env.eval("gCo.wakeup(5)"), std::string("15"));
+}
+
+TEST(diesel_real_api_conventions) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "real_api");
+    CHECK(env.run(
+        "act <- SQAction1D();\n"
+        "act.setPower(0.5);\n"
+        "act.setAction(0, 100, 1000, 0);\n"
+        "act.setTimer(500);\n"
+        "ActNow <- act.getNow();\n"
+        "ActRaw <- act.getNowNoPower();\n"
+        "spr <- SQSprite(\"logical_name\");\n"
+        "spr.move(12, 34, 0, 0);\n"
+        "spr.setZ(5);\n"
+        "spr.rotate(0, 0, 45, 0, 0);\n"
+        "spr.setColor(-1, 0.25, 0.5, 0.75, 0, 0);\n"
+        "spr.getMove(); MX <- SQMATH_RET_1; MY <- SQMATH_RET_2; MZ <- SQMATH_RET_3;\n"
+        "spr.getRotate(); RZ <- SQMATH_RET_3;\n"
+        "spr.getColor(-1); CR <- SQMATH_RET_1; CG <- SQMATH_RET_2; CB <- SQMATH_RET_3; CR4 <- SQMATH_RET_13;\n"));
+    CHECK_EQ(env.eval("ActNow"), std::string("25"));
+    CHECK_EQ(env.eval("ActRaw"), std::string("50"));
+    CHECK_EQ(env.eval("MX"), std::string("12"));
+    CHECK_EQ(env.eval("MY"), std::string("34"));
+    CHECK_EQ(env.eval("MZ"), std::string("5"));
+    CHECK_EQ(env.eval("RZ"), std::string("45"));
+    CHECK_EQ(env.eval("CR"), std::string("0.25"));
+    CHECK_EQ(env.eval("CG"), std::string("0.5"));
+    CHECK_EQ(env.eval("CB"), std::string("0.75"));
+    CHECK_EQ(env.eval("CR4"), std::string("0.25"));
+    // Quick tap (began + ended before tick) must latch MOUSE_PUSH (2) then release (1).
+    TouchPoint down;
+    down.id = 10;
+    down.x = 100;
+    down.y = 100;
+    down.phase = 0;
+    TouchPoint up = down;
+    up.phase = 3;
+    env.vm->setTouches({down});
+    env.vm->setTouches({up});
+    env.vm->setTouches({});
+    CHECK_EQ(env.eval("SQApp().getMouseButtonStateL()"), std::string("2"));
+    env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("SQApp().getMouseButtonStateL()"), std::string("1"));
+    // Keyboard state uses KEY_INPUT_STATE_* (0 free, 1 down, 2 hold, 3 up).
+    env.vm->setKey(13, true);
+    CHECK_EQ(env.eval("SQApp().getKeyState(13)"), std::string("1"));
+    env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("SQApp().getKeyState(13)"), std::string("2"));
+    env.vm->setKey(13, false);
+    CHECK_EQ(env.eval("SQApp().getKeyState(13)"), std::string("3"));
 }
 
 // ------------------------------------------------------------------ runner

@@ -172,14 +172,16 @@ public:
     std::string sandboxPath(const std::string &path) const;
     bool ensureDirectory(const std::string &realPath) const;
 
-    // Fonts registered with SQApp.loadFont / [Font]
+    // Fonts registered with SQApp.loadFont / loadSystemFont / [Font]
     std::map<std::string, std::string> &fonts() { return fonts_; }
+    std::map<std::string, float> &fontSizes() { return fontSizes_; }
     std::string resolveFont(const std::string &name) const;
+    float resolveFontSize(const std::string &name, float fallback) const;
 
     // Global state for SQApp / SQSoundDevice
     float masterVolume = 1;
     std::map<int, float> typeVolumes;
-    std::map<int, float> groupVolumes;
+    std::map<std::string, float> groupVolumes;
     std::map<std::string, std::string> config;
     bool clearFlag = false;
     int frameRate = 60;
@@ -219,6 +221,8 @@ private:
     void updateInputEdges();
     int rightClickFrames_ = 0;
     bool pointerCancelled_ = false;
+    bool leftLatched_ = false;
+    bool leftReleaseAfterTick_ = false;
     void updateObjects(double dtMs);
     void hitTest();
     void runTasks();
@@ -252,6 +256,7 @@ private:
     std::vector<LogLine> logs_;
     std::string lastError_;
     std::map<std::string, std::string> fonts_;
+    std::map<std::string, float> fontSizes_;
 
     HSQOBJECT closeCallback_;
     bool hasCloseCallback_ = false;

@@ -317,12 +317,81 @@ bool DieselVM::loadScript(HSQUIRRELVM v, const std::string &path, std::string *e
     if (bytes.size() >= 16 && le32(bytes.data()) == kScrpMagic) {
         uint32_t offset = le32(bytes.data() + 4);
         uint32_t body = le32(bytes.data() + 8);
+        uint32_t constOff = le32(bytes.data() + 12);
         if (offset < 16 || offset >= bytes.size()) {
             if (error) *error = "cabecera SCRP inválida: " + key;
             return false;
         }
         size_t available = bytes.size() - offset;
         size_t length = (body > 0 && body <= available) ? body : available;
+        // SCRP files may append a serialized constant table at constOff (= offset + body):
+        // u32 count, then count x (u16 nameLen, char[nameLen], u32 SQObjectType, value).
+        // Populate both the compile-time const table and the root table so precompiled bytecode
+        // and dynamically compiled scripts see every declared constant.
+        if (constOff >= offset + length && constOff + 4 <= bytes.size()) {
+            const uint8_t *p = bytes.data() + constOff;
+            const uint8_t *end = bytes.data() + bytes.size();
+            uint32_t count = le32(p);
+            p += 4;
+            auto putConst = [&](bool intoRoot, const std::string &cname, uint32_t tag, int32_t iv, float fv,
+                                const std::string &sv) {
+                if (intoRoot) sq_pushroottable(v);
+                else sq_pushconsttable(v);
+                sq_pushstring(v, cname.c_str(), static_cast<SQInteger>(cname.size()));
+                if (tag == 0x01000001u) sq_pushnull(v);
+                else if (tag == 0x05000002u) sq_pushinteger(v, iv);
+                else if (tag == 0x05000004u) sq_pushfloat(v, fv);
+                else if (tag == 0x08000010u) sq_pushstring(v, sv.c_str(), static_cast<SQInteger>(sv.size()));
+                else {
+                    sq_pop(v, 2);
+                    return;
+                }
+                sq_newslot(v, -3, SQFalse);
+                sq_pop(v, 1);
+            };
+            for (uint32_t ci = 0; ci < count && p + 2 <= end; ++ci) {
+                uint16_t nlen = static_cast<uint16_t>(p[0] | (p[1] << 8));
+                p += 2;
+                if (p + nlen + 4 > end) break;
+                size_t cleanNlen = nlen;
+                while (cleanNlen > 0 && p[cleanNlen - 1] == 0) --cleanNlen;
+                std::string cname(reinterpret_cast<const char *>(p), cleanNlen);
+                p += nlen;
+                uint32_t tag = le32(p);
+                p += 4;
+                int32_t iv = 0;
+                float fv = 0.0f;
+                std::string sv;
+                if (tag == 0x01000001u) {
+                    // OT_NULL
+                } else if (tag == 0x05000002u) {
+                    if (p + 4 > end) break;
+                    std::memcpy(&iv, p, 4);
+                    p += 4;
+                } else if (tag == 0x05000004u) {
+                    if (p + 4 > end) break;
+                    std::memcpy(&fv, p, 4);
+                    p += 4;
+                } else if (tag == 0x08000010u) {
+                    if (p + 4 > end) break;
+                    uint32_t slen = le32(p);
+                    p += 4;
+                    if (p + slen > end) break;
+                    size_t cleanSlen = slen;
+                    while (cleanSlen > 0 && p[cleanSlen - 1] == 0) --cleanSlen;
+                    sv.assign(reinterpret_cast<const char *>(p), cleanSlen);
+                    p += slen;
+                } else {
+                    break;
+                }
+                if (!cname.empty()) {
+                    // Squirrel's compile-time const table only supports int/float/string (OT_NULL in
+                    // consttable crashes SQFuncState::GetConstant -> SQTable::NewSlot(OT_NULL)).
+                    if (tag != 0x01000001u) putConst(false, cname, tag, iv, fv, sv);
+                    putConst(true, cname, tag, iv, fv, sv);
+                }
+            }
+        }
         ByteCursor cur{bytes.data() + offset, length};
         if (SQ_FAILED(sq_readclosure(v, readBytes, &cur))) {
             sq_getlasterror(v);
@@ -630,6 +699,11 @@ void DieselVM::tick(double dtSeconds) {
     input_.prevCursorY = input_.cursorY;
     input_.prevKeys = input_.keys;
     input_.wheel = 0;
+    leftLatched_ = false;
+    if (leftReleaseAfterTick_) {
+        input_.left = false;
+        leftReleaseAfterTick_ = false;
+    }
     stats_.frames++;
     stats_.objects = objects_.size();
     stats_.drawItems = drawItems_.size();
@@ -678,7 +752,10 @@ void DieselVM::setTouches(const std::vector<TouchPoint> &touches) {
     if (primary) {
         input_.cursorX = primary->x;
         input_.cursorY = primary->y;
-        input_.left = !pointerCancelled_;
+        bool down = !pointerCancelled_;
+        if (down && !input_.left) leftLatched_ = true;
+        input_.left = down;
+        leftReleaseAfterTick_ = false;
     } else {
         for (const auto &t : input_.touches) {
             if (t.state == 3) {
@@ -687,13 +764,21 @@ void DieselVM::setTouches(const std::vector<TouchPoint> &touches) {
                 break;
             }
         }
-        input_.left = false;
+        // Preserve taps shorter than one frame so the next tick sees DOWN and the following sees UP.
+        if (leftLatched_ && !pointerCancelled_) {
+            leftReleaseAfterTick_ = true;
+        } else {
+            input_.left = false;
+            leftReleaseAfterTick_ = false;
+        }
         pointerCancelled_ = false;
     }
 }
 
 void DieselVM::cancelPointer() {
     pointerCancelled_ = true;
+    leftLatched_ = false;
+    leftReleaseAfterTick_ = false;
     input_.left = false;
     input_.prevLeft = false;
     for (auto &kv : objects_) {
@@ -841,7 +926,9 @@ void DieselVM::buildMediaStates() {
             }
             auto tv = typeVolumes.find(s->type);
             if (tv != typeVolumes.end()) vol *= tv->second;
-            for (int g : s->groups) {
+            auto tvAll = typeVolumes.find(99);
+            if (tvAll != typeVolumes.end()) vol *= tvAll->second;
+            for (const std::string &g : s->groups) {
                 auto gv = groupVolumes.find(g);
                 if (gv != groupVolumes.end()) vol *= gv->second;
             }
@@ -1043,6 +1130,15 @@ std::string DieselVM::resolveFont(const std::string &name) const {
     std::string key = SQPakArchive::normalize(name);
     if (archive_->contains(key)) return key;
     return name;
+}
+
+float DieselVM::resolveFontSize(const std::string &name, float fallback) const {
+    auto it = fontSizes_.find(name);
+    if (it != fontSizes_.end() && it->second > 0) return it->second;
+    for (const auto &kv : fontSizes_) {
+        if (lowerAscii(kv.first) == lowerAscii(name) && kv.second > 0) return kv.second;
+    }
+    return fallback;
 }
 
 bool DieselVM::saveConfig() const {

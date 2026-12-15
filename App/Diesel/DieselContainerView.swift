@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Full-screen Diesel game: stage, native menu (swipe down), script message boxes, diagnostics.
 struct DieselContainerView: View {
@@ -140,8 +141,10 @@ struct DieselMessageBoxView: View {
     }
 
     private var buttons: [Choice] {
-        switch box.buttons {
+        switch box.buttons & 0x0F {
         case 1: return [Choice(title: "Cancelar", result: 2, primary: false), Choice(title: "Aceptar", result: 1, primary: true)]
+        case 3: return [Choice(title: "Cancelar", result: 2, primary: false), Choice(title: "No", result: 7, primary: false),
+                        Choice(title: "Sí", result: 6, primary: true)]
         case 4: return [Choice(title: "No", result: 7, primary: false), Choice(title: "Sí", result: 6, primary: true)]
         default: return [Choice(title: "Aceptar", result: 1, primary: true)]
         }

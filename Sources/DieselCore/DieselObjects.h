@@ -92,7 +92,7 @@ public:
     float rotation = 0;              // degrees
     float alpha = 1;
     float colorR = 1, colorG = 1, colorB = 1;
-    int blend = 0;
+    int blend = 1;  // BLEND_MODE_NORMAL
     int filtering = 1;
     bool visible = true;
     float uvX = 0, uvY = 0;
@@ -219,6 +219,7 @@ public:
     double typeElapsed = 0;
     float typingSpeed = 40;  // ms per character
     float minTypingTime = 0, maxTypingTime = 0, typingThreshold = 0;
+    float charBaseAlpha = 1.0f, rubyBaseAlpha = 1.0f;
     bool typeAll = true;     // everything visible (no typing in progress)
 
     CharEffect charFx, rubyFx;
@@ -249,7 +250,7 @@ public:
 
     std::string path;
     int type = 0;
-    std::vector<int> groups;
+    std::vector<std::string> groups;
     float volume = 1;
     Tween volumeTw;
     float pan = 0;
@@ -284,9 +285,14 @@ public:
     double elapsed = 0;
     bool running = false, paused = false, loop = false;
     float current = 0;
+    float nowNoPower = 0;
+    float power = 1.0f;
+    int tempo = 0;
     int bezier = 0;  // 1 = smooth (cubic Hermite through keys)
 
     void setRange(float from, float to, double timeMs, float accel);
+    void setAction(float from, float to, double timeMs, int tempoIndex);
+    void recompute();
     double totalTime() const;
     float evaluate(double t) const;
     void update(double dtMs) override;
@@ -297,6 +303,7 @@ class FileObj : public DObject {
 public:
     explicit FileObj(DieselVM *vm);
     ~FileObj() override;
+    std::string nutName;
     std::vector<uint8_t> data;   // whole file for read mode
     size_t pos = 0;
     bool opened = false, writable = false, dirty = false;
@@ -304,6 +311,7 @@ public:
     int codePage = 65001;
     bool open(const std::string &path, const std::string &mode);
     void close();
+    void construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) override;
     void reflect(Reflector &r) override;
 };
 

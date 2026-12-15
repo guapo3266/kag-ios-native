@@ -109,55 +109,164 @@ class Quaternion {
     function _tostring() { return "Quaternion(" + x + ", " + y + ", " + z + ", " + w + ")"; }
 }
 
-function SQMATH_V3_Add(a, b) { return Vector3D(a.x + b.x, a.y + b.y, a.z + b.z); }
-function SQMATH_V3_Sub(a, b) { return Vector3D(a.x - b.x, a.y - b.y, a.z - b.z); }
+SQMATH_RET_1 <- 0.0; SQMATH_RET_2 <- 0.0; SQMATH_RET_3 <- 0.0; SQMATH_RET_4 <- 0.0;
+SQMATH_RET_5 <- 0.0; SQMATH_RET_6 <- 0.0; SQMATH_RET_7 <- 0.0; SQMATH_RET_8 <- 0.0;
+SQMATH_RET_9 <- 0.0; SQMATH_RET_10 <- 0.0; SQMATH_RET_11 <- 0.0; SQMATH_RET_12 <- 0.0;
+SQMATH_RET_13 <- 0.0; SQMATH_RET_14 <- 0.0; SQMATH_RET_15 <- 0.0; SQMATH_RET_16 <- 0.0;
+SQMATH_V3_1_X <- 0.0; SQMATH_V3_1_Y <- 0.0; SQMATH_V3_1_Z <- 0.0;
+SQMATH_V3_2_X <- 0.0; SQMATH_V3_2_Y <- 0.0; SQMATH_V3_2_Z <- 0.0;
+SQMATH_Q_1_X <- 0.0; SQMATH_Q_1_Y <- 0.0; SQMATH_Q_1_Z <- 0.0; SQMATH_Q_1_W <- 1.0;
+SQMATH_Q_2_X <- 0.0; SQMATH_Q_2_Y <- 0.0; SQMATH_Q_2_Z <- 0.0; SQMATH_Q_2_W <- 1.0;
+
+function _sqmath_v3_ret(x, y, z) { SQMATH_RET_1 = x; SQMATH_RET_2 = y; SQMATH_RET_3 = z; return Vector3D(x, y, z); }
+function _sqmath_q_ret(x, y, z, w) { SQMATH_RET_1 = x; SQMATH_RET_2 = y; SQMATH_RET_3 = z; SQMATH_RET_4 = w; return Quaternion(x, y, z, w); }
+
+function SQMATH_V3_Add(...) {
+    if (vargc >= 2) return _sqmath_v3_ret(vargv[0].x + vargv[1].x, vargv[0].y + vargv[1].y, vargv[0].z + vargv[1].z);
+    return _sqmath_v3_ret(SQMATH_V3_1_X + SQMATH_V3_2_X, SQMATH_V3_1_Y + SQMATH_V3_2_Y, SQMATH_V3_1_Z + SQMATH_V3_2_Z);
+}
+function SQMATH_V3_Sub(...) {
+    if (vargc >= 2) return _sqmath_v3_ret(vargv[0].x - vargv[1].x, vargv[0].y - vargv[1].y, vargv[0].z - vargv[1].z);
+    return _sqmath_v3_ret(SQMATH_V3_1_X - SQMATH_V3_2_X, SQMATH_V3_1_Y - SQMATH_V3_2_Y, SQMATH_V3_1_Z - SQMATH_V3_2_Z);
+}
 SQMATH_V3_Subtract <- SQMATH_V3_Sub;
-function SQMATH_V3_Scale(a, s) { return Vector3D(a.x * s, a.y * s, a.z * s); }
-function SQMATH_V3_Dot(a, b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-function SQMATH_V3_Cross(a, b) { return Vector3D(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
-function SQMATH_V3_LengthSq(a) { return a.x * a.x + a.y * a.y + a.z * a.z; }
-function SQMATH_V3_Length(a) { return sqrt(SQMATH_V3_LengthSq(a)); }
-function SQMATH_V3_Normalize(a) { local l = SQMATH_V3_Length(a); return l > 0 ? Vector3D(a.x / l, a.y / l, a.z / l) : Vector3D(0, 0, 0); }
-function SQMATH_V3_Lerp(a, b, t) { return Vector3D(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t); }
+function SQMATH_V3_Scale(a, s) { return _sqmath_v3_ret(a.x * s, a.y * s, a.z * s); }
+function SQMATH_V3_MulS(...) {
+    local s = vargc >= 2 ? vargv[1] : (vargc == 1 ? vargv[0] : 1.0);
+    if (vargc >= 2) return _sqmath_v3_ret(vargv[0].x * s, vargv[0].y * s, vargv[0].z * s);
+    return _sqmath_v3_ret(SQMATH_V3_1_X * s, SQMATH_V3_1_Y * s, SQMATH_V3_1_Z * s);
+}
+function SQMATH_V3_DivS(...) {
+    local s = vargc >= 2 ? vargv[1].tofloat() : (vargc == 1 ? vargv[0].tofloat() : 1.0);
+    if (s == 0.0) s = 1.0;
+    if (vargc >= 2) return _sqmath_v3_ret(vargv[0].x / s, vargv[0].y / s, vargv[0].z / s);
+    return _sqmath_v3_ret(SQMATH_V3_1_X / s, SQMATH_V3_1_Y / s, SQMATH_V3_1_Z / s);
+}
+function SQMATH_V3_Dot(...) {
+    local r = vargc >= 2 ? (vargv[0].x * vargv[1].x + vargv[0].y * vargv[1].y + vargv[0].z * vargv[1].z)
+                         : (SQMATH_V3_1_X * SQMATH_V3_2_X + SQMATH_V3_1_Y * SQMATH_V3_2_Y + SQMATH_V3_1_Z * SQMATH_V3_2_Z);
+    SQMATH_RET_1 = r; return r;
+}
+function SQMATH_V3_Cross(...) {
+    if (vargc >= 2) { local a = vargv[0], b = vargv[1]; return _sqmath_v3_ret(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
+    return _sqmath_v3_ret(SQMATH_V3_1_Y * SQMATH_V3_2_Z - SQMATH_V3_1_Z * SQMATH_V3_2_Y,
+                          SQMATH_V3_1_Z * SQMATH_V3_2_X - SQMATH_V3_1_X * SQMATH_V3_2_Z,
+                          SQMATH_V3_1_X * SQMATH_V3_2_Y - SQMATH_V3_1_Y * SQMATH_V3_2_X);
+}
+function SQMATH_V3_LengthSq(...) {
+    local r = vargc >= 1 ? (vargv[0].x * vargv[0].x + vargv[0].y * vargv[0].y + vargv[0].z * vargv[0].z)
+                         : (SQMATH_V3_1_X * SQMATH_V3_1_X + SQMATH_V3_1_Y * SQMATH_V3_1_Y + SQMATH_V3_1_Z * SQMATH_V3_1_Z);
+    SQMATH_RET_1 = r; return r;
+}
+SQMATH_V3_LenSq <- SQMATH_V3_LengthSq;
+function SQMATH_V3_Length(...) {
+    local r = sqrt(vargc >= 1 ? SQMATH_V3_LengthSq(vargv[0]) : SQMATH_V3_LengthSq());
+    SQMATH_RET_1 = r; return r;
+}
+SQMATH_V3_Len <- SQMATH_V3_Length;
+function SQMATH_V3_Normalize(...) {
+    local x = vargc >= 1 ? vargv[0].x : SQMATH_V3_1_X;
+    local y = vargc >= 1 ? vargv[0].y : SQMATH_V3_1_Y;
+    local z = vargc >= 1 ? vargv[0].z : SQMATH_V3_1_Z;
+    local l = sqrt(x * x + y * y + z * z);
+    return l > 0 ? _sqmath_v3_ret(x / l, y / l, z / l) : _sqmath_v3_ret(0.0, 0.0, 0.0);
+}
+SQMATH_V3_Norm <- SQMATH_V3_Normalize;
+function SQMATH_V3_Lerp(a, b, t) { return _sqmath_v3_ret(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t); }
 function SQMATH_V3_Distance(a, b) { return SQMATH_V3_Length(SQMATH_V3_Sub(a, b)); }
 function SQMATH_V3_Rotate(v, q) {
     local p = SQMATH_Q_Multiply(SQMATH_Q_Multiply(q, Quaternion(v.x, v.y, v.z, 0.0)), SQMATH_Q_Conjugate(q));
-    return Vector3D(p.x, p.y, p.z);
+    return _sqmath_v3_ret(p.x, p.y, p.z);
+}
+function SQMATH_V3_RotQ(...) {
+    return SQMATH_V3_Rotate(Vector3D(SQMATH_V3_1_X, SQMATH_V3_1_Y, SQMATH_V3_1_Z),
+                            Quaternion(SQMATH_Q_1_X, SQMATH_Q_1_Y, SQMATH_Q_1_Z, SQMATH_Q_1_W));
+}
+function SQMATH_V3_RotAxis(...) {
+    local ang = vargc >= 1 ? vargv[0] : 0.0;
+    local q = SQMATH_Q_RotationAxis(Vector3D(SQMATH_V3_2_X, SQMATH_V3_2_Y, SQMATH_V3_2_Z), ang);
+    return SQMATH_V3_Rotate(Vector3D(SQMATH_V3_1_X, SQMATH_V3_1_Y, SQMATH_V3_1_Z), q);
+}
+function SQMATH_V3_RotZXY(...) {
+    local rx = vargc >= 1 ? vargv[0] : SQMATH_V3_2_X;
+    local ry = vargc >= 2 ? vargv[1] : SQMATH_V3_2_Y;
+    local rz = vargc >= 3 ? vargv[2] : SQMATH_V3_2_Z;
+    local q = SQMATH_Q_RotationYawPitchRoll(ry, rx, rz);
+    return SQMATH_V3_Rotate(Vector3D(SQMATH_V3_1_X, SQMATH_V3_1_Y, SQMATH_V3_1_Z), q);
 }
 
-function SQMATH_Q_Identity() { return Quaternion(0.0, 0.0, 0.0, 1.0); }
-function SQMATH_Q_RotationAxis(axis, angle) {
-    local n = SQMATH_V3_Normalize(axis), s = sin(angle * 0.5);
-    return Quaternion(n.x * s, n.y * s, n.z * s, cos(angle * 0.5));
+function SQMATH_Q_Identity() { return _sqmath_q_ret(0.0, 0.0, 0.0, 1.0); }
+function SQMATH_Q_Add(...) {
+    if (vargc >= 2) return _sqmath_q_ret(vargv[0].x + vargv[1].x, vargv[0].y + vargv[1].y, vargv[0].z + vargv[1].z, vargv[0].w + vargv[1].w);
+    return _sqmath_q_ret(SQMATH_Q_1_X + SQMATH_Q_2_X, SQMATH_Q_1_Y + SQMATH_Q_2_Y, SQMATH_Q_1_Z + SQMATH_Q_2_Z, SQMATH_Q_1_W + SQMATH_Q_2_W);
 }
+function SQMATH_Q_Sub(...) {
+    if (vargc >= 2) return _sqmath_q_ret(vargv[0].x - vargv[1].x, vargv[0].y - vargv[1].y, vargv[0].z - vargv[1].z, vargv[0].w - vargv[1].w);
+    return _sqmath_q_ret(SQMATH_Q_1_X - SQMATH_Q_2_X, SQMATH_Q_1_Y - SQMATH_Q_2_Y, SQMATH_Q_1_Z - SQMATH_Q_2_Z, SQMATH_Q_1_W - SQMATH_Q_2_W);
+}
+function SQMATH_Q_RotationAxis(...) {
+    local axis = vargc >= 2 ? vargv[0] : Vector3D(SQMATH_V3_1_X, SQMATH_V3_1_Y, SQMATH_V3_1_Z);
+    local angle = vargc >= 2 ? vargv[1] : (vargc == 1 ? vargv[0] : 0.0);
+    local n = SQMATH_V3_Normalize(axis), s = sin(angle * 0.5);
+    return _sqmath_q_ret(n.x * s, n.y * s, n.z * s, cos(angle * 0.5));
+}
+SQMATH_Q_RotAxis <- SQMATH_Q_RotationAxis;
 function SQMATH_Q_RotationYawPitchRoll(yaw, pitch, roll) {
     local cy = cos(yaw * 0.5), sy = sin(yaw * 0.5), cp = cos(pitch * 0.5), sp = sin(pitch * 0.5);
     local cr = cos(roll * 0.5), sr = sin(roll * 0.5);
-    return Quaternion(cy * sp * cr + sy * cp * sr, sy * cp * cr - cy * sp * sr, cy * cp * sr - sy * sp * cr, cy * cp * cr + sy * sp * sr);
+    return _sqmath_q_ret(cy * sp * cr + sy * cp * sr, sy * cp * cr - cy * sp * sr, cy * cp * sr - sy * sp * cr, cy * cp * cr + sy * sp * sr);
 }
-function SQMATH_Q_Multiply(a, b) {
-    return Quaternion(a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-                      a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-                      a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-                      a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z);
+function SQMATH_Q_RotXYZ(...) {
+    local rx = vargc >= 1 ? vargv[0] : SQMATH_V3_1_X;
+    local ry = vargc >= 2 ? vargv[1] : SQMATH_V3_1_Y;
+    local rz = vargc >= 3 ? vargv[2] : SQMATH_V3_1_Z;
+    return SQMATH_Q_RotationYawPitchRoll(ry, rx, rz);
 }
-function SQMATH_Q_Dot(a, b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
-function SQMATH_Q_Length(q) { return sqrt(SQMATH_Q_Dot(q, q)); }
-function SQMATH_Q_Normalize(q) { local l = SQMATH_Q_Length(q); return l > 0 ? Quaternion(q.x / l, q.y / l, q.z / l, q.w / l) : SQMATH_Q_Identity(); }
-function SQMATH_Q_Conjugate(q) { return Quaternion(-q.x, -q.y, -q.z, q.w); }
-function SQMATH_Q_Inverse(q) { local d = SQMATH_Q_Dot(q, q); return d > 0 ? Quaternion(-q.x / d, -q.y / d, -q.z / d, q.w / d) : SQMATH_Q_Identity(); }
+function SQMATH_Q_Multiply(...) {
+    local a = vargc >= 2 ? vargv[0] : Quaternion(SQMATH_Q_1_X, SQMATH_Q_1_Y, SQMATH_Q_1_Z, SQMATH_Q_1_W);
+    local b = vargc >= 2 ? vargv[1] : Quaternion(SQMATH_Q_2_X, SQMATH_Q_2_Y, SQMATH_Q_2_Z, SQMATH_Q_2_W);
+    return _sqmath_q_ret(a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                         a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                         a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                         a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z);
+}
+SQMATH_Q_Mul <- SQMATH_Q_Multiply;
+function SQMATH_Q_Dot(...) {
+    local r = vargc >= 2 ? (vargv[0].x * vargv[1].x + vargv[0].y * vargv[1].y + vargv[0].z * vargv[1].z + vargv[0].w * vargv[1].w)
+                         : (SQMATH_Q_1_X * SQMATH_Q_2_X + SQMATH_Q_1_Y * SQMATH_Q_2_Y + SQMATH_Q_1_Z * SQMATH_Q_2_Z + SQMATH_Q_1_W * SQMATH_Q_2_W);
+    SQMATH_RET_1 = r; return r;
+}
+function SQMATH_Q_LenSq(...) {
+    local q = vargc >= 1 ? vargv[0] : Quaternion(SQMATH_Q_1_X, SQMATH_Q_1_Y, SQMATH_Q_1_Z, SQMATH_Q_1_W);
+    local r = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    SQMATH_RET_1 = r; return r;
+}
+function SQMATH_Q_Length(...) { local r = sqrt(vargc >= 1 ? SQMATH_Q_LenSq(vargv[0]) : SQMATH_Q_LenSq()); SQMATH_RET_1 = r; return r; }
+SQMATH_Q_Len <- SQMATH_Q_Length;
+function SQMATH_Q_Normalize(...) {
+    local q = vargc >= 1 ? vargv[0] : Quaternion(SQMATH_Q_1_X, SQMATH_Q_1_Y, SQMATH_Q_1_Z, SQMATH_Q_1_W);
+    local l = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    return l > 0 ? _sqmath_q_ret(q.x / l, q.y / l, q.z / l, q.w / l) : SQMATH_Q_Identity();
+}
+SQMATH_Q_Norm <- SQMATH_Q_Normalize;
+function SQMATH_Q_Conjugate(...) {
+    local q = vargc >= 1 ? vargv[0] : Quaternion(SQMATH_Q_1_X, SQMATH_Q_1_Y, SQMATH_Q_1_Z, SQMATH_Q_1_W);
+    return _sqmath_q_ret(-q.x, -q.y, -q.z, q.w);
+}
+SQMATH_Q_Conj <- SQMATH_Q_Conjugate;
+function SQMATH_Q_Inverse(q) { local d = SQMATH_Q_Dot(q, q); return d > 0 ? _sqmath_q_ret(-q.x / d, -q.y / d, -q.z / d, q.w / d) : SQMATH_Q_Identity(); }
 function SQMATH_Q_Slerp(a, b, t) {
     local d = SQMATH_Q_Dot(a, b), bx = b.x, by = b.y, bz = b.z, bw = b.w;
     if (d < 0) { d = -d; bx = -bx; by = -by; bz = -bz; bw = -bw; }
     if (d > 0.9995) return SQMATH_Q_Normalize(Quaternion(a.x + (bx - a.x) * t, a.y + (by - a.y) * t, a.z + (bz - a.z) * t, a.w + (bw - a.w) * t));
     local th = acos(d), s = sin(th), wa = sin((1.0 - t) * th) / s, wb = sin(t * th) / s;
-    return Quaternion(a.x * wa + bx * wb, a.y * wa + by * wb, a.z * wa + bz * wb, a.w * wa + bw * wb);
+    return _sqmath_q_ret(a.x * wa + bx * wb, a.y * wa + by * wb, a.z * wa + bz * wb, a.w * wa + bw * wb);
 }
 
-MOUSE_FREE <- 0; MOUSE_PUSH <- 1; MOUSE_HOLD <- 2; MOUSE_RELEASE <- 3;
+MOUSE_FREE <- 0; MOUSE_RELEASE <- 1; MOUSE_PUSH <- 2; MOUSE_HOLD <- 3;
 TOUCH_NONE <- 0; TOUCH_DOWN <- 1; TOUCH_HOLD <- 2; TOUCH_UP <- 3;
-BLEND_ALPHA <- 0; BLEND_ADD <- 1; BLEND_SUB <- 2; BLEND_MUL <- 3; BLEND_SCREEN <- 4;
-SOUND_TYPE_BGM <- 0; SOUND_TYPE_SE <- 1; SOUND_TYPE_VOICE <- 2; SOUND_TYPE_SYSTEM <- 3;
+BLEND_DISABLE <- 0; BLEND_ALPHA <- 1; BLEND_ADD <- 2; BLEND_SUB <- 3; BLEND_MUL <- 4; BLEND_SCREEN <- 5;
+SOUND_TYPE_BGM <- 0; SOUND_TYPE_VOICE <- 1; SOUND_TYPE_SE <- 2; SOUND_TYPE_SYSTEM <- 3; SOUND_TYPE_MOVIE <- 4; SOUND_TYPE_BGV <- 5; SOUND_TYPE_ALL <- 99;
 MB_OK <- 0; MB_OKCANCEL <- 1; MB_YESNO <- 4; IDOK <- 1; IDCANCEL <- 2; IDYES <- 6; IDNO <- 7;
 )SQ";
 
