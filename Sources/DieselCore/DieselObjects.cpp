@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include "DieselBind.h"
 #include "DieselVM.h"
@@ -652,6 +654,13 @@ static bool parseColorValue(const std::string &v, float rgba[4]) {
     return true;
 }
 
+// Space-delimited scripts can wrap between words. Keep CJK on the existing kinsoku
+// path, and keep annotated ruby groups atomic.
+static bool wordCharacter(uint32_t cp) {
+    return (cp >= 0x21 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0x052f) ||
+           (cp >= 0x1e00 && cp <= 0x1eff) || (cp >= 0x2010 && cp <= 0x2027);
+}
+
 void TextObj::layout() {
     dirty = false;
     glyphs.clear();
@@ -663,6 +672,31 @@ void TextObj::layout() {
     float lineAdvance = host->lineHeight(font, fontSize) + rowSpace;
     std::string text = host->toUTF8(markup, vm->settings().codePage);
     std::vector<TextToken> tokens = tokenizeText(text);
+    // Measure once. Inline style tags do not create break opportunities.
+    struct Measure {
+        uint32_t cp = 0;
+        float advance = 0, wordWidth = 0;
+    };
+    std::vector<Measure> metrics(tokens.size());
+    size_t word = tokens.size();
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const auto &token = tokens[i];
+        if (token.kind == TextToken::Tag) continue;
+        if (token.kind != TextToken::Char) {
+            word = tokens.size();
+            continue;
+        }
+        auto &m = metrics[i];
+        auto cps = utf8Decode(token.text);
+        m.cp = cps.empty() ? 0x20 : cps.front();
+        m.advance = host->glyphAdvance(font, fontSize, m.cp);
+        if (!wordCharacter(m.cp)) {
+            word = tokens.size();
+        } else {
+            if (word == tokens.size()) word = i;
+            metrics[word].wordWidth += m.advance + (i == word ? 0 : pitch);
+        }
+    }
     float cx = 0, cy = 0;
     float color[4] = {fontR, fontG, fontB, fontA};
     bool custom = false;
@@ -671,7 +705,8 @@ void TextObj::layout() {
         cx = 0;
         cy += lineAdvance;
     };
-    for (const auto &t : tokens) {
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const auto &t = tokens[i];
         switch (t.kind) {
             case TextToken::NewLine: newline(); break;
             case TextToken::Tag:
@@ -686,21 +721,25 @@ void TextObj::layout() {
                 }
                 break;
             case TextToken::Char: {
-                std::vector<uint32_t> cps = utf8Decode(t.text);
-                uint32_t cp = cps.empty() ? 0x20 : cps[0];
-                float adv = host->glyphAdvance(font, fontSize, cp);
-                if (fieldW > 0 && cx > 0 && cx + adv > fieldW + 0.01f && !kin.forbiddenAtHead(cp)) {
+                const auto &m = metrics[i];
+                uint32_t cp = m.cp;
+                float adv = m.advance;
+                if (fieldW > 0 && cx > 0) {
+                    // Keep the separator's typing index without starting a row with it.
+                    if ((cp == ' ' || cp == '\t') && cx + adv > fieldW) adv = 0;
+                    if (m.wordWidth > 0 && m.wordWidth <= fieldW + 0.01f &&
+                        cx + m.wordWidth > fieldW + 0.01f && !kin.forbiddenAtHead(cp)) newline();
+                }
+                if (fieldW > 0 && cx > 0 && adv > 0 && cx + adv > fieldW + 0.01f && !kin.forbiddenAtHead(cp)) {
                     // Keep a character that may not end a line together with this one.
                     if (!glyphs.empty()) {
                         Glyph &prev = glyphs.back();
                         std::vector<uint32_t> pc = utf8Decode(prev.ch);
                         if (!prev.ruby && !pc.empty() && kin.forbiddenAtEnd(pc[0]) && prev.x > 0) {
-                            float shift = prev.x;
                             prev.x = 0;
                             prev.y += lineAdvance;
                             cx = prev.w + pitch;
                             cy += lineAdvance;
-                            (void)shift;
                         } else {
                             newline();
                         }

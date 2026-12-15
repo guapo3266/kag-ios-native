@@ -12,7 +12,12 @@ final class DieselAudioManager {
     private var voices: [UInt32: Voice] = [:]
     private var pendingPaths: [UInt32: String] = [:]
     private var engineReady = false
-    private var configurationObserver: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
+    private var inBackground = false
+    private var interrupted = false
+    private var awaitingUser = false
+    private var suspended: Bool { inBackground || interrupted || awaitingUser }
+    var onNeedsResume: (() -> Void)?
     private let cacheFolder: URL
     private var preloaded: [String: Data] = [:]
     private var failedPlays: Set<UInt32> = []
@@ -123,26 +128,60 @@ final class DieselAudioManager {
             ?? FileManager.default.temporaryDirectory
         cacheFolder = caches.appendingPathComponent("DieselAudio", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
-        configurationObserver = NotificationCenter.default.addObserver(
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            self?.restartAfterConfigurationChange()
-        }
+            self?.rebuildPlayback()
+        })
+        let session = AVAudioSession.sharedInstance()
+        observers.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] note in
+            guard let self, let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            switch type {
+            case .began:
+                self.interrupted = true
+                self.suspendPlayback()
+            case .ended:
+                self.interrupted = false
+                let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                if AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
+                    self.resumePlayback()
+                } else {
+                    self.waitForUser()
+                }
+            @unknown default: break
+            }
+        })
+        observers.append(center.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] note in
+            guard let self, let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+            switch reason {
+            case .oldDeviceUnavailable:
+                self.suspendPlayback()
+                self.waitForUser()
+            case .newDeviceAvailable, .routeConfigurationChange, .override:
+                self.rebuildPlayback()
+            default: break
+            }
+        })
     }
 
     deinit {
-        if let observer = configurationObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
         engine.stop()
     }
 
     private func ensureEngine() -> Bool {
+        guard !suspended else { return false }
         if engineReady && engine.isRunning { return true }
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [])
-        try? session.setActive(true)
         engine.mainMixerNode.outputVolume = muted ? 0 : 1
         do {
+            if session.category != .playback { try session.setCategory(.playback, mode: .default) }
+            try session.setActive(true)
+            guard engine.outputNode.outputFormat(forBus: 0).sampleRate > 0 else { return false }
             engine.prepare()
             try engine.start()
             engineReady = true
@@ -152,11 +191,48 @@ final class DieselAudioManager {
         return engineReady
     }
 
-    private func restartAfterConfigurationChange() {
+    private func suspendPlayback() {
+        // Hardware changes invalidate scheduled buffers. Restore the last completed
+        // chunk, never the decoder's read-ahead position or a stale callback.
+        for voice in voices.values where voice.playing {
+            voice.generation += 1
+            voice.player.stop()
+            voice.pending.removeAll()
+            voice.exhausted = false
+            voice.amplitude = 0
+            voice.seek(voice.positionFrames)
+        }
+        engine.pause()
         engineReady = false
-        guard ensureEngine() else { return }
+    }
+
+    private func waitForUser() {
+        guard voices.values.contains(where: { $0.playing }) else { return }
+        awaitingUser = true
+        onNeedsResume?()
+    }
+
+    func resumeFromUser() {
+        awaitingUser = false
+        resumePlayback()
+    }
+
+    private func rebuildPlayback() {
+        suspendPlayback()
+        resumePlayback()
+    }
+
+    private func resumePlayback() {
+        guard !suspended, voices.values.contains(where: { $0.playing && !$0.paused }) else { return }
+        guard ensureEngine() else {
+            waitForUser()
+            return
+        }
         for voice in voices.values where voice.playing && !voice.paused {
-            voice.player.play()
+            if voice.pending.isEmpty {
+                for _ in 0..<Self.chunksAhead { schedule(voice) }
+            }
+            if voice.playing && !voice.player.isPlaying { voice.player.play() }
         }
     }
 
@@ -178,7 +254,7 @@ final class DieselAudioManager {
         case .resume:
             if let voice = voices[command.mediaId], voice.paused {
                 voice.paused = false
-                if ensureEngine() { voice.player.play() }
+                resumePlayback()
             }
         case .seek:
             if let voice = materialize(id: command.mediaId) {
@@ -274,14 +350,12 @@ final class DieselAudioManager {
     }
 
     private func start(_ voice: Voice) {
-        guard ensureEngine() else { return }
         voice.playing = true
         voice.paused = false
         voice.finished = false
         voice.exhausted = false
         voice.pending.removeAll()
-        for _ in 0..<DieselAudioManager.chunksAhead { schedule(voice) }
-        voice.player.play()
+        resumePlayback()
     }
 
     private func stop(id: UInt32) {
@@ -312,8 +386,9 @@ final class DieselAudioManager {
         voice.pending.append((buffer.frameLength, start, rms))
         let generation = voice.generation
         let id = voice.id
-        voice.player.scheduleBuffer(buffer, completionCallbackType: .dataConsumed) { [weak self] _ in
+        voice.player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self, weak voice] _ in
             DispatchQueue.main.async {
+                guard let voice, self?.voices[id] === voice else { return }
                 self?.consumed(id: id, generation: generation)
             }
         }
@@ -392,17 +467,22 @@ final class DieselAudioManager {
     }
 
     func pauseAll() {
-        for voice in voices.values where voice.playing { voice.player.pause() }
-        engine.pause()
-        engineReady = false
+        inBackground = true
+        suspendPlayback()
     }
 
     func resumeAll() {
-        guard ensureEngine() else { return }
-        for voice in voices.values where voice.playing && !voice.paused { voice.player.play() }
+        inBackground = false
+        resumePlayback()
+    }
+
+    func purgePreloads() {
+        preloaded.removeAll()
     }
 
     func shutdown() {
+        awaitingUser = false
+        purgePreloads()
         pendingPaths.removeAll()
         failedPlays.removeAll()
         for id in Array(voices.keys) { unload(id: id) }

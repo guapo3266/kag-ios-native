@@ -247,6 +247,19 @@ class PackTests(unittest.TestCase):
         with open(os.path.join(FIXTURE, "media", "script", "main.nut"), "rb") as fh:
             self.assertEqual(payload(data, entries["media/script/main.nut"]), fh.read())
 
+    def test_multilingual_layout_source_keeps_spaces_tags_and_breaks(self):
+        folder = os.path.join(self.tmp, "text")
+        shutil.copytree(FIXTURE, folder)
+        script = "media/script/main.nut"
+        source = 'local t = SQText(); t.print("Ágil  <COLOR=#abcdef>acción</COLOR><br>文字");\r\n'.encode()
+        with open(os.path.join(folder, script), "wb") as stream:
+            stream.write(source)
+        out = os.path.join(self.tmp, "text.pak")
+        self.assertEqual(pd.main(["--loose-dir", folder, "-o", out]), 0)
+        self.assertEqual(verify_sqpak.verify(out).errors, [])
+        data, _, entries = read_pak(out)
+        self.assertEqual(payload(data, entries[script]), source)
+
     def test_npk3_mount_order_patch_and_compression(self):
         key = os.urandom(32)
         game = os.path.join(self.tmp, "game")

@@ -134,6 +134,10 @@ final class DieselTextureCache {
         failed.remove(key)
     }
 
+    func purgeInactive() {
+        for (key, entry) in cache where entry.lastUse != frame { invalidate(key) }
+    }
+
     func removeAll() {
         cache.removeAll()
         failed.removeAll()
@@ -281,6 +285,7 @@ final class DieselRenderer {
     private var nodes: [NodeKey: NodeState] = [:]
     private var videoNodes: [UInt32: SKVideoNode] = [:]
     private var screens: [UInt32: SKTexture] = [:]
+    private var activeScreens: Set<UInt32> = []
     private var frame = 0
     private var warned: Set<String> = []
     weak var view: SKView?
@@ -390,6 +395,7 @@ final class DieselRenderer {
                 screens[version] = texture
             }
         }
+        activeScreens = active
         while screens.count > 16 {
             guard let victim = screens.keys.filter({ !active.contains($0) }).min() else { break }
             screens.removeValue(forKey: victim)
@@ -442,6 +448,7 @@ final class DieselRenderer {
         glyphs.beginFrame()
         var count = 0
         guard let items = engine.drawItems(withCount: &count), count > 0 else {
+            activeScreens.removeAll()
             removeUnseen()
             return
         }
@@ -491,11 +498,12 @@ final class DieselRenderer {
             case DSLDrawKind.glyph.rawValue:
                 let font = item.texture >= 0 ? engine.string(at: item.texture) : ""
                 let text = engine.string(at: item.text)
-                guard let texture = glyphs.texture(font: font, size: item.fontSize, text: text, box: dest.size) else {
+                guard let bitmap = glyphs.texture(font: font, size: item.fontSize, text: text, box: dest.size) else {
                     node.isHidden = true
                     continue
                 }
-                node.texture = texture
+                node.texture = bitmap.texture
+                dest = bitmap.rect.offsetBy(dx: dest.minX, dy: dest.minY)
                 node.shader = nil
                 state.textureKey = ""
                 node.color = UIColor(red: CGFloat(item.r), green: CGFloat(item.g), blue: CGFloat(item.b), alpha: 1)
@@ -577,7 +585,13 @@ final class DieselRenderer {
         lastNodeCount = nodes.count + videoNodes.count
     }
 
+    func purgeInactive() {
+        screens = screens.filter { activeScreens.contains($0.key) }
+        shaders.removeAll()  // live nodes retain their shaders
+    }
+
     func removeAll() {
+        activeScreens.removeAll()
         for state in nodes.values { state.node.removeFromParent() }
         nodes.removeAll()
         for video in videoNodes.values { video.removeFromParent() }
@@ -620,19 +634,8 @@ final class DieselScene: SKScene {
 final class DieselSKView: SKView {
     weak var session: DieselSession?
 
-    private struct Tracked {
-        let id: Int32
-        var point: CGPoint      // view points
-        var canvas: CGPoint
-        let start: CGPoint
-        let startTime: TimeInterval
-        var phase: Int32
-    }
-
-    private var tracked: [ObjectIdentifier: Tracked] = [:]
+    private var tracked: [ObjectIdentifier: DSLTouch] = [:]
     private var nextId: Int32 = 1
-    private var twoFingerStart: TimeInterval?
-    private var gestureConsumed = false
 
     private func canvasPoint(_ point: CGPoint) -> CGPoint {
         guard let scene = scene else { return point }
@@ -640,92 +643,49 @@ final class DieselSKView: SKView {
         return CGPoint(x: p.x, y: scene.size.height - p.y)
     }
 
-    private func push() {
-        let list = tracked.values.sorted { $0.id < $1.id }.map {
-            DSLTouch(identifier: $0.id, x: Float($0.canvas.x), y: Float($0.canvas.y), phase: $0.phase)
+    private func submit(_ touches: Set<UITouch>, phase: Int32, event: UIEvent?) {
+        var changed = false
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            if phase != 0 && tracked[key] == nil { continue }
+            let id = tracked[key]?.identifier ?? nextId
+            if phase == 0 { nextId = nextId == Int32.max ? 1 : nextId + 1 }
+            let point = touch.location(in: self)
+            let canvas = canvasPoint(point)
+            tracked[key] = DSLTouch(identifier: id, x: Float(canvas.x), y: Float(canvas.y),
+                                    viewX: Float(point.x), viewY: Float(point.y), phase: phase)
+            changed = true
         }
-        list.withUnsafeBufferPointer { buffer in
-            session?.setTouches(buffer.baseAddress, count: buffer.count)
+        guard changed else { return }
+        let list = tracked.values.sorted { $0.identifier < $1.identifier }
+        for (key, t) in tracked {
+            if t.phase >= 3 { tracked.removeValue(forKey: key) }
+            else { tracked[key]?.phase = 2 }
         }
-        for (key, value) in tracked where value.phase >= 3 {
-            tracked.removeValue(forKey: key)
-        }
-        for key in tracked.keys {
-            tracked[key]?.phase = 2
+        list.withUnsafeBufferPointer {
+            session?.submitTouches($0.baseAddress, count: $0.count, height: Float(bounds.height),
+                                   time: event?.timestamp ?? CACurrentMediaTime())
         }
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let now = CACurrentMediaTime()
-        if tracked.isEmpty { gestureConsumed = false }
-        for touch in touches {
-            let point = touch.location(in: self)
-            tracked[ObjectIdentifier(touch)] = Tracked(id: nextId, point: point, canvas: canvasPoint(point), start: point,
-                                                      startTime: now, phase: 0)
-            nextId = nextId == Int32.max ? 1 : nextId + 1
-        }
-        if tracked.count == 2, twoFingerStart == nil,
-           let first = tracked.values.min(by: { $0.id < $1.id }), now - first.startTime < 0.35,
-           hypot(first.point.x - first.start.x, first.point.y - first.start.y) < 14 {
-            twoFingerStart = now
-            session?.cancelPointer()
-        }
-        push()
+        submit(touches, phase: 0, event: event)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for touch in touches {
-            guard var t = tracked[ObjectIdentifier(touch)] else { continue }
-            t.point = touch.location(in: self)
-            t.canvas = canvasPoint(t.point)
-            t.phase = 1
-            tracked[ObjectIdentifier(touch)] = t
-        }
-        if !gestureConsumed {
-            let downward = tracked.values.allSatisfy { $0.point.y - $0.start.y > 90 && abs($0.point.x - $0.start.x) < 60 }
-            let fromTop = tracked.count == 1 && (tracked.values.first?.start.y ?? .infinity) < bounds.height * 0.2
-            if downward && (tracked.count == 2 || fromTop) {
-                gestureConsumed = true
-                twoFingerStart = nil
-                session?.cancelPointer()
-                session?.openMenu()
-            }
-        }
-        push()
-    }
-
-    private func finish(_ touches: Set<UITouch>, cancelled: Bool) {
-        for touch in touches {
-            guard var t = tracked[ObjectIdentifier(touch)] else { continue }
-            t.point = touch.location(in: self)
-            t.canvas = canvasPoint(t.point)
-            t.phase = cancelled ? 4 : 3
-            tracked[ObjectIdentifier(touch)] = t
-        }
-        let allEnding = tracked.values.allSatisfy { $0.phase >= 3 }
-        if allEnding, let started = twoFingerStart {
-            let still = tracked.values.allSatisfy { hypot($0.point.x - $0.start.x, $0.point.y - $0.start.y) < 20 }
-            if !cancelled && still && !gestureConsumed && CACurrentMediaTime() - started < 0.6,
-               let first = tracked.values.min(by: { $0.id < $1.id }) {
-                session?.rightClick(at: first.canvas)
-            }
-            twoFingerStart = nil
-        }
-        push()
+        submit(touches, phase: 1, event: event)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        finish(touches, cancelled: false)
+        submit(touches, phase: 3, event: event)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        finish(touches, cancelled: true)
+        submit(touches, phase: 4, event: event)
     }
 
     func clearTouches() {
         tracked.removeAll()
-        twoFingerStart = nil
-        gestureConsumed = false
     }
 }
 

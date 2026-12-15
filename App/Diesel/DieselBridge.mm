@@ -1,14 +1,18 @@
 // Objective-C++ bridge between the Swift app and DieselCore (C++). See DieselBridge.h.
 #import "DieselBridge.h"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "DieselGestures.h"
 #include "DieselVM.h"
 #include "DieselVorbis.h"
 #include "SQPakArchive.h"
@@ -288,7 +292,8 @@ public:
     std::vector<DSLMediaState> _media;
     std::unordered_map<std::string, int32_t> _stringIndex;
     NSMutableArray<NSString *> *_strings;
-    std::vector<diesel::TouchPoint> _touches;
+    diesel::DieselGestures _gestures;
+    std::vector<diesel::Contact> _touches;
 }
 
 - (instancetype)initWithArchive:(DSLArchive *)archive host:(id<DSLEngineHost>)host {
@@ -331,6 +336,7 @@ public:
 }
 
 - (void)tick:(double)seconds {
+    _gestures.advance(*_vm, seconds);
     _vm->tick(seconds);
     const auto &items = _vm->drawItems();
     _items.resize(items.size());
@@ -396,7 +402,7 @@ public:
     }
 }
 
-- (void)setTouches:(const DSLTouch *_Nullable)touches count:(NSInteger)count {
+- (BOOL)submitTouches:(const DSLTouch *_Nullable)touches count:(NSInteger)count height:(float)height time:(double)time {
     _touches.clear();
     for (NSInteger i = 0; touches && i < count; ++i) {
         diesel::TouchPoint t;
@@ -404,13 +410,13 @@ public:
         t.x = touches[i].x;
         t.y = touches[i].y;
         t.phase = touches[i].phase;
-        _touches.push_back(t);
+        _touches.push_back({t, touches[i].viewX, touches[i].viewY});
     }
-    _vm->setTouches(_touches);
+    return _gestures.submit(*_vm, _touches, height, time);
 }
 
 - (void)cancelPointer {
-    _vm->cancelPointer();
+    _gestures.reset(*_vm);
 }
 
 - (void)rightClickAtX:(float)x y:(float)y {

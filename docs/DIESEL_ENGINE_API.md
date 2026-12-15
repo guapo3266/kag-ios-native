@@ -154,9 +154,23 @@ invalid thread record says which call frame failed.
 
 Gestures:
 
-* One finger is the mouse: it moves the cursor and holds the left button.
-* A two-finger tap is a right click.
-* Swiping down with two fingers, or with one finger from the top edge, opens the native menu: Reiniciar, Cambiar juego, Silencio/Activar audio, Medidor de rendimiento.
+* One finger positions the cursor for a frame before pressing at the initial location. This
+  lets hover-driven sliders acquire focus. Moves coalesce per frame while dragging.
+* A stationary two-finger tap sends a right click after both fingers lift. Vertical motion
+  sends one wheel step per 22 view points (up 6, down 5, idle 4). Once scrolling starts,
+  changing direction keeps scrolling. Neither gesture forwards a left release.
+* A quick downward swipe with both fingers (90 points within 280 ms), or a one-finger
+  downward swipe from the top fifth, opens the native menu.
+
+Text layout measures Latin words across inline colour tags before wrapping. Explicit
+breaks, glyph indices, ruby groups and CJK line rules are preserved. A word wider than
+the entire field wraps by character. CoreText rasterizes the ink bounds with a pixel of
+padding independently of the logical advance and baseline.
+
+A memory warning evicts unused images, glyphs, inactive screen captures and audio preloads.
+Audio pauses during interruptions and backgrounding. A route or graph change rebuilds
+scheduled buffers from the last completed chunk. Script-paused voices stay paused.
+After headphones disconnect or iOS withholds automatic resumption, use “Reanudar audio”.
 
 The `PAKBootstrapView` library looks for `.pak` files in these places:
 

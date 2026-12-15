@@ -237,7 +237,6 @@ private:
     bool registerAll(std::string *error);
     void updateInputEdges();
     int rightClickFrames_ = 0;
-    bool pointerCancelled_ = false;
     bool leftLatched_ = false;
     bool leftReleaseAfterTick_ = false;
     void updateObjects(double dtMs);

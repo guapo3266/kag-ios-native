@@ -157,8 +157,14 @@ final class DieselFontRegistry {
 
 /// White glyph bitmaps (one texture per character, font and size) kept in an LRU cache.
 final class DieselGlyphCache {
+    struct Bitmap {
+        let texture: SKTexture
+        // Ink bounds relative to the original top-left cell, in canvas units.
+        let rect: CGRect
+    }
+
     private let fonts: DieselFontRegistry
-    private var textures: [Key: (texture: SKTexture, lastUse: Int)] = [:]
+    private var textures: [Key: (bitmap: Bitmap, lastUse: Int)] = [:]
     private var frame = 0
     var renderScale: CGFloat = 2
     let capacity = 3000
@@ -168,6 +174,8 @@ final class DieselGlyphCache {
         let size: Int
         let text: String
         let scale: Int
+        let width: CGFloat
+        let height: CGFloat
     }
 
     init(fonts: DieselFontRegistry) {
@@ -178,13 +186,14 @@ final class DieselGlyphCache {
         frame += 1
     }
 
-    func texture(font: String, size: Float, text: String, box: CGSize) -> SKTexture? {
-        guard !text.isEmpty, box.width > 0, box.height > 0 else { return nil }
-        let key = Key(font: font, size: Int((size * 4).rounded()), text: text, scale: Int(renderScale * 4))
+    func texture(font: String, size: Float, text: String, box: CGSize) -> Bitmap? {
+        guard !text.isEmpty, text != " ", box.width > 0, box.height > 0 else { return nil }
+        let key = Key(font: font, size: Int((size * 4).rounded()), text: text, scale: Int(renderScale * 4),
+                      width: box.width, height: box.height)
         if var hit = textures[key] {
             hit.lastUse = frame
             textures[key] = hit
-            return hit.texture
+            return hit.bitmap
         }
         guard let texture = render(font: font, size: size, text: text, box: box) else { return nil }
         textures[key] = (texture, frame)
@@ -195,18 +204,10 @@ final class DieselGlyphCache {
         return texture
     }
 
-    private func render(font name: String, size: Float, text: String, box: CGSize) -> SKTexture? {
+    private func render(font name: String, size: Float, text: String, box: CGSize) -> Bitmap? {
         let codepoint = text.unicodeScalars.first?.value ?? 0x20
         let ctFont = fonts.renderingFont(name, size: size, codepoint: codepoint)
         let scale = max(1, renderScale)
-        let pixelW = max(1, Int((box.width * scale).rounded(.up)))
-        let pixelH = max(1, Int((box.height * scale).rounded(.up)))
-        guard let context = CGContext(data: nil, width: pixelW, height: pixelH, bitsPerComponent: 8,
-                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        context.scaleBy(x: scale, y: scale)
-        context.setShouldAntialias(true)
-        context.setShouldSmoothFonts(false)
         let attributes: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): ctFont,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): UIColor.white.cgColor,
@@ -217,13 +218,31 @@ final class DieselGlyphCache {
         // Baseline: the glyph box is the line box DieselCore laid out; centre ascent+descent in it.
         let baseline = (box.height - (ascent + descent)) / 2 + descent
         let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        let x = max(0, (box.width - width) / 2)
-        context.textPosition = CGPoint(x: x, y: baseline)
+        let x = (box.width - width) / 2
+        // An advance is a pen movement. Accents, descenders and italic overhangs can
+        // extend beyond it. Round the ink outwards with a one-pixel antialiasing border.
+        let ink = CTLineGetBoundsWithOptions(line, [.useGlyphPathBounds])
+        guard !ink.isEmpty else { return nil }
+        let pixels = ink.offsetBy(dx: x, dy: baseline)
+            .applying(CGAffineTransform(scaleX: scale, y: scale)).integral.insetBy(dx: -1, dy: -1)
+        let bounds = pixels.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+        guard let context = CGContext(data: nil, width: Int(pixels.width), height: Int(pixels.height),
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.scaleBy(x: scale, y: scale)
+        context.setShouldAntialias(true)
+        context.setShouldSmoothFonts(false)
+        context.textPosition = CGPoint(x: x - bounds.minX, y: baseline - bounds.minY)
         CTLineDraw(line, context)
         guard let image = context.makeImage() else { return nil }
         let texture = SKTexture(cgImage: image)
         texture.filteringMode = .linear
-        return texture
+        let rect = CGRect(x: bounds.minX, y: box.height - bounds.maxY, width: bounds.width, height: bounds.height)
+        return Bitmap(texture: texture, rect: rect)
+    }
+
+    func purgeInactive() {
+        textures = textures.filter { $0.value.lastUse == frame }
     }
 
     func removeAll() {

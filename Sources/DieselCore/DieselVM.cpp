@@ -12,6 +12,7 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #if defined(_WIN32)
 #include <direct.h>
@@ -765,8 +766,7 @@ void DieselVM::setTouches(const std::vector<TouchPoint> &touches) {
             it->endedAfterTick = false;
             continue;
         }
-        it->prevX = it->x;
-        it->prevY = it->y;
+        // prevX/Y are the position at the last tick, even at higher input rates.
         it->x = tp.x;
         it->y = tp.y;
         it->moving = (it->x != it->prevX || it->y != it->prevY);
@@ -796,9 +796,8 @@ void DieselVM::setTouches(const std::vector<TouchPoint> &touches) {
     if (primary) {
         input_.cursorX = primary->x;
         input_.cursorY = primary->y;
-        bool down = !pointerCancelled_;
-        if (down && !input_.left) leftLatched_ = true;
-        input_.left = down;
+        if (!input_.left) leftLatched_ = true;
+        input_.left = true;
         leftReleaseAfterTick_ = false;
     } else {
         for (const auto &t : input_.touches) {
@@ -809,18 +808,21 @@ void DieselVM::setTouches(const std::vector<TouchPoint> &touches) {
             }
         }
         // Preserve taps shorter than one frame so the next tick sees DOWN and the following sees UP.
-        if (leftLatched_ && !pointerCancelled_) {
+        if (leftLatched_) {
             leftReleaseAfterTick_ = true;
         } else {
             input_.left = false;
             leftReleaseAfterTick_ = false;
         }
-        pointerCancelled_ = false;
     }
 }
 
 void DieselVM::cancelPointer() {
-    pointerCancelled_ = true;
+    // Cancellation is silent for both the touch API and the emulated mouse.
+    input_.touches.clear();
+    input_.wheel = 0;
+    rightClickFrames_ = 0;
+    input_.right = input_.prevRight = false;
     leftLatched_ = false;
     leftReleaseAfterTick_ = false;
     input_.left = false;

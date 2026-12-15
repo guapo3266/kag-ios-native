@@ -1,16 +1,20 @@
 // DieselCore C++ test suite (Squirrel 2.2.4 + DieselCore). Built and run by
 // tools/run_dieselcore_tests.py with g++ (Windows/Linux) or clang++ (macOS / Codemagic).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "DieselConfig.h"
+#include "DieselGestures.h"
+#include "DieselObjects.h"
 #include "DieselVM.h"
 #include "DieselVorbis.h"
 #include "SQPakArchive.h"
@@ -728,6 +732,39 @@ TEST(message_box_suspends_until_answer) {
     CHECK_EQ(env.eval("After"), std::string("true"));
 }
 
+TEST(text_wraps_words_preserving_typing_and_explicit_breaks) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "wrap");
+    TextObj text(env.vm.get());
+    text.fontSize = 20;  // test host advances ASCII by 10, other characters by 20
+    text.fieldW = 100;
+    text.print("prueba <COLOR=#ff0000>á</COLOR>gil. fin", false);
+    text.layout();
+    const auto &g = text.glyphs;
+    CHECK_EQ(text.glyphCount, 16);
+    CHECK(g[7].x == 0 && g[7].y > g[6].y && g[7].customColor);
+    CHECK(g[11].y == g[7].y && g[11].order == 11);
+    CHECK(g[15].y == g[7].y && g[15].x + g[15].w <= text.fieldW);
+    text.fieldW = 40;
+    text.print("abcd ef<br>gh\nabcdef", false);
+    text.layout();
+    CHECK(g[5].x == 0 && g[5].y == 25);
+    CHECK(g[7].x == 0 && g[7].y == 50);
+    CHECK(g[9].y == 75 && g[13].y == 100);
+    text.print("漢字語<RUBY text=\"a\">文</RUBY>", false);
+    text.layout();
+    CHECK(g[2].x == 0 && g[2].y == 25 && g[3].y == 25);
+    CHECK(g[4].ruby && g[4].order == g[3].order);
+    text.fieldW = 80;
+    text.print("uno dos.", false);
+    text.layout();
+    CHECK(g.back().y == 0);
+    text.pitch = 1;
+    text.layout();
+    CHECK(g[4].x == 0 && g.back().y == g[4].y);
+}
+
 TEST(display_list_sprites_text_and_fade) {
     SQPakWriter w;
     w.addText("setting.ini", kSetting, "config", "ini");
@@ -870,6 +907,82 @@ TEST(touch_drives_mouse_and_right_click) {
     CHECK_EQ(env.eval("RightPush"), std::string("1"));
     CHECK_EQ(env.eval("RightRelease"), std::string("1"));
     CHECK_EQ(env.eval("SQApp().getTouchContactNum()"), std::string("0"));
+}
+
+TEST(gesture_arbitration_hover_drag_wheel_and_cancel) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.addText("media/script/main.nut", R"(
+        local app = SQApp();
+        local b = SQSprite(); b.createColor(100,50,0xffffffff); b.setClickable(true);
+        log <- []; steps <- 0; right <- 0; ups <- 0;
+        while(true) {
+            local w = app.getMouseWheelState();
+            if (w != 4) steps += w == 6 ? 1 : -1;
+            if (app.getMouseButtonStateR() == MOUSE_PUSH) right++;
+            if (b.isUp()) ups++;
+            log.append([app.getMouseButtonStateL(),app.getTouchState(0),
+                        app.getCursorPosition().x,app.getMouseMove().x,b.isDown()]);
+            Suspend();
+        }
+    )", "script", "nut");
+    Env env(w, "gestures");
+    CHECK(env.vm->start());
+    auto &vm = *env.vm;
+    DieselGestures input;
+    auto tick = [&]() { input.advance(vm, 1.0 / 60); vm.tick(1.0 / 60); };
+    auto one = [&](int phase, float x, float y) {
+        return input.submit(vm, {{{1, x, y, phase}, x, y}}, 200, 1);
+    };
+    auto pair = [&](int phase, float y, double t) {
+        return input.submit(vm, {{{1, 10, y, phase}, 10, y}, {{2, 60, y, phase}, 60, y}}, 200, t);
+    };
+    one(0, 15, 30);
+    one(1, 23, 30);
+    one(1, 34, 30);
+    tick();
+    CHECK_EQ(env.eval("log.top()[0]==0 && log.top()[1]==0 && log.top()[2]==15"), std::string("true"));
+    tick();
+    CHECK_EQ(env.eval("log.top()[0]==2 && log.top()[1]==1 && log.top()[4]"), std::string("true"));
+    tick();
+    CHECK_EQ(env.eval("log.top()[0]==3 && log.top()[1]==2 && log.top()[3]==19"), std::string("true"));
+    one(3, 34, 30);
+    tick();
+    CHECK_EQ(env.eval("ups"), std::string("1"));
+    one(0, 20, 20);
+    tick();
+    pair(0, 100, 1.05);
+    CHECK(!pair(1, 50, 1.1));
+    tick();
+    CHECK(!pair(1, 180, 1.2));  // direction reversal stays a wheel
+    pair(3, 180, 1.3);
+    for (int i = 0; i < 10; ++i) tick();
+    CHECK_EQ(env.eval("steps"), std::string("-3"));
+    CHECK_EQ(env.eval("ups==1 && right==0 && log.top()[1]==0"), std::string("true"));
+    pair(0, 30, 2);
+    CHECK(pair(1, 135, 2.2));
+    pair(3, 135, 2.21);
+    tick();
+    CHECK_EQ(env.eval("steps"), std::string("-3"));
+    pair(0, 30, 3);
+    CHECK(!pair(1, 140, 3.5));
+    pair(3, 140, 3.6);
+    for (int i = 0; i < 6; ++i) tick();
+    CHECK_EQ(env.eval("steps"), std::string("-8"));
+    pair(0, 30, 4);
+    input.submit(vm, {{{1, 10, 30, 3}, 10, 30}, {{2, 60, 30, 2}, 60, 30}}, 200, 4.1);
+    tick();
+    input.submit(vm, {{{2, 60, 30, 3}, 60, 30}}, 200, 4.2);
+    tick();
+    one(0, 15, 30);
+    one(4, 15, 30);
+    tick();
+    CHECK_EQ(env.eval("ups==1 && right==1 && log.top()[1]==0"), std::string("true"));
+    one(0, 15, 30);
+    one(3, 15, 30);
+    tick(); tick(); tick();
+    CHECK_EQ(env.eval("ups"), std::string("2"));
+    CHECK_EQ(env.host.errors(), 0);
 }
 
 TEST(vorbis_wrapper_rejects_garbage) {

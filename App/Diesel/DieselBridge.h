@@ -90,6 +90,7 @@ typedef struct {
 typedef struct {
     int32_t identifier;
     float x, y;
+    float viewX, viewY;
     int32_t phase;  // 0 began, 1 moved, 2 stationary, 3 ended, 4 cancelled
 } DSLTouch;
 
@@ -177,7 +178,8 @@ typedef NS_ENUM(NSInteger, DSLMediaOp) {
 - (BOOL)start;
 - (void)tick:(double)seconds NS_SWIFT_NAME(tick(_:));
 
-- (void)setTouches:(const DSLTouch *_Nullable)touches count:(NSInteger)count NS_SWIFT_NAME(setTouches(_:count:));
+- (BOOL)submitTouches:(const DSLTouch *_Nullable)touches count:(NSInteger)count height:(float)height time:(double)time
+    NS_SWIFT_NAME(submitTouches(_:count:height:time:));
 - (void)cancelPointer;
 - (void)rightClickAtX:(float)x y:(float)y NS_SWIFT_NAME(rightClick(atX:y:));
 - (void)setMouseX:(float)x y:(float)y left:(BOOL)left right:(BOOL)right wheel:(float)wheel NS_SWIFT_NAME(setMouse(x:y:left:right:wheel:));

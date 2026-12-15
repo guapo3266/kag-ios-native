@@ -14,6 +14,15 @@ struct DieselContainerView: View {
 
             menuButton
 
+            if session.needsAudioResume {
+                Button { session.resumeAudio() } label: {
+                    Label("Reanudar audio", systemImage: "speaker.wave.2")
+                }
+                .buttonStyle(.borderedProminent)
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
+
             if session.showPerformance {
                 TimelineView(.periodic(from: .now, by: 0.5)) { _ in
                     Text(session.performanceReport())

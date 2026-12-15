@@ -1,3 +1,4 @@
+import UIKit
 import QuartzCore
 import SpriteKit
 import SwiftUI
@@ -107,6 +108,7 @@ final class DieselSession: ObservableObject {
     let scene: DieselScene
     @Published var showMenu = false
     @Published var showPerformance = false
+    @Published private(set) var needsAudioResume = false
     @Published var muted = false {
         didSet {
             audio.muted = muted
@@ -132,6 +134,7 @@ final class DieselSession: ObservableObject {
     private let movies: DieselMovieManager
     private var renderer: DieselRenderer!
     private weak var view: SKView?
+    private var memoryObserver: NSObjectProtocol?
     private var started = false
     private var lastFontCount = -1
     private var toastTask: Task<Void, Never>?
@@ -176,6 +179,17 @@ final class DieselSession: ObservableObject {
         let stageRenderer = DieselRenderer(scene: stage, textures: textureCache, glyphs: glyphCache, movies: movieManager)
         renderer = stageRenderer
         stage.session = self
+        audio.onNeedsResume = { [weak self] in self?.needsAudioResume = true }
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.textures.purgeInactive()
+                self?.glyphs.purgeInactive()
+                self?.renderer.purgeInactive()
+                self?.audio.purgePreloads()
+            }
+        }
         host.onSaveSpriteImage = { realPath, screenVersion, textureKey, width, height, format in
             stageRenderer.saveSpriteImage(atPath: realPath, screenVersion: screenVersion,
                                           textureKey: textureKey, width: width, height: height, format: format)
@@ -201,6 +215,7 @@ final class DieselSession: ObservableObject {
     }
 
     deinit {
+        if let memoryObserver { NotificationCenter.default.removeObserver(memoryObserver) }
         audio.shutdown()
         movies.shutdown()
     }
@@ -254,7 +269,7 @@ final class DieselSession: ObservableObject {
         pollEngine()
         if !UserDefaults.standard.bool(forKey: "DieselMenuHintShown") {
             UserDefaults.standard.set(true, forKey: "DieselMenuHintShown")
-            showToast("Desliza hacia abajo con dos dedos para abrir el menú.")
+            showToast("Desliza con dos dedos para el historial. Baja rápido con ambos para abrir el menú.")
         }
     }
 
@@ -305,6 +320,7 @@ final class DieselSession: ObservableObject {
         movies.update(engine: engine)
         if messageBox == nil, let box = engine.takeMessageBox() {
             HapticsManager.shared.buttonPress()
+            clearInput()
             messageBox = box
         }
         PerformanceMonitor.shared.frame(at: CACurrentMediaTime())
@@ -335,28 +351,19 @@ final class DieselSession: ObservableObject {
 
     // MARK: input
 
-    func setTouches(_ touches: UnsafePointer<DSLTouch>?, count: Int) {
-        guard let engine = engine else { return }
-        if showMenu || messageBox != nil {
-            engine.setTouches(nil, count: 0)  // overlays own the touches: end the game's ones
-            return
-        }
-        engine.setTouches(touches, count: count)
+    func submitTouches(_ touches: UnsafePointer<DSLTouch>?, count: Int, height: Float, time: Double) {
+        guard !showMenu, messageBox == nil, let engine = engine else { return }
+        if engine.submitTouches(touches, count: count, height: height, time: time) { openMenu() }
     }
 
-    func cancelPointer() {
+    private func clearInput() {
+        (view as? DieselSKView)?.clearTouches()
         engine?.cancelPointer()
-    }
-
-    func rightClick(at point: CGPoint) {
-        guard !showMenu, messageBox == nil else { return }
-        engine?.rightClick(atX: Float(point.x), y: Float(point.y))
     }
 
     func openMenu() {
         HapticsManager.shared.gestureToggle()
-        (view as? DieselSKView)?.clearTouches()
-        engine?.setTouches(nil, count: 0)
+        clearInput()
         PerformanceMonitor.shared.pauseFrameClock()
         showMenu = true
     }
@@ -370,6 +377,11 @@ final class DieselSession: ObservableObject {
 
     // MARK: menu actions
 
+    func resumeAudio() {
+        needsAudioResume = false
+        audio.resumeFromUser()
+    }
+
     /// Restarts the game from main.nut (saves are kept).
     func restart() {
         logFile?.append(level: 0, text: engine?.rebootRequested == true ? "reinicio pedido por el juego" : "reinicio desde el menú")
@@ -378,6 +390,7 @@ final class DieselSession: ObservableObject {
         renderer.removeAll()
         textures.removeAll()
         glyphs.removeAll()
+        needsAudioResume = false
         engine = nil
         lastFontCount = -1
         messageBox = nil
@@ -402,8 +415,7 @@ final class DieselSession: ObservableObject {
     }
 
     func enterBackground() {
-        (view as? DieselSKView)?.clearTouches()
-        engine?.setTouches(nil, count: 0)
+        clearInput()
         PerformanceMonitor.shared.pauseFrameClock()
         scene.isPaused = true
         audio.pauseAll()
