@@ -124,7 +124,7 @@ def verify(path: str) -> Result:
             key = e.get("key", "")
             off = e.get("offset", -1)
             length = e.get("length", -1)
-            if not key or key != key.lower() or "\\" in key:
+            if not key or any("A" <= c <= "Z" for c in key) or "\\" in key:
                 res.error(f"clave no normalizada: {key!r}")
             if key in keys:
                 res.error(f"clave duplicada: {key}")

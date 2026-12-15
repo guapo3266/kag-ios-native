@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <set>
 #include <utility>
 
@@ -304,6 +305,35 @@ SQInteger g_RebootRequest(HSQUIRRELVM v) {
     return 0;
 }
 
+// Safe time/clock/date subset of Squirrel's sqstdsystem (without system/remove/rename/getenv).
+SQInteger g_Time(HSQUIRRELVM v) {
+    return retInt(v, static_cast<int>(std::time(nullptr)));
+}
+
+SQInteger g_Clock(HSQUIRRELVM v) {
+    return retFloat(v, static_cast<float>(static_cast<double>(std::clock()) / static_cast<double>(CLOCKS_PER_SEC)));
+}
+
+SQInteger g_Date(HSQUIRRELVM v) {
+    Args a(v);
+    std::time_t t = a.has(0) ? static_cast<std::time_t>(a.integer(0)) : std::time(nullptr);
+    int fmt = a.has(1) ? a.integer(1) : 'l';
+    std::tm *tmPtr = (fmt == 'u') ? std::gmtime(&t) : std::localtime(&t);
+    std::tm tmv;
+    if (tmPtr) tmv = *tmPtr;
+    else std::memset(&tmv, 0, sizeof(tmv));
+    sq_newtable(v);
+    setTableInt(v, "sec", tmv.tm_sec);
+    setTableInt(v, "min", tmv.tm_min);
+    setTableInt(v, "hour", tmv.tm_hour);
+    setTableInt(v, "day", tmv.tm_mday);
+    setTableInt(v, "month", tmv.tm_mon);
+    setTableInt(v, "year", tmv.tm_year + 1900);
+    setTableInt(v, "wday", tmv.tm_wday);
+    setTableInt(v, "yday", tmv.tm_yday);
+    return 1;
+}
+
 }  // namespace
 
 void registerGlobals(DieselVM &dvm) {
@@ -334,6 +364,9 @@ void registerGlobals(DieselVM &dvm) {
     defineGlobal(v, "SetClearTrue", g_SetClearTrue);
     defineGlobal(v, "GetClearFlag", g_GetClearFlag);
     defineGlobal(v, "RebootRequest", g_RebootRequest);
+    defineGlobal(v, "time", g_Time);
+    defineGlobal(v, "clock", g_Clock);
+    defineGlobal(v, "date", g_Date);
     // CreateReferenceTable, ClearReferenceTable, SerializeRootTable and DeserializeRootTable are
     // registered by registerSerializer().
 }

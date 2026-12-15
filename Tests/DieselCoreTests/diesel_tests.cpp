@@ -1046,6 +1046,8 @@ TEST(diesel_real_api_conventions) {
     CHECK_EQ(env.eval("SQApp().getKeyState(13)"), std::string("2"));
     env.vm->setKey(13, false);
     CHECK_EQ(env.eval("SQApp().getKeyState(13)"), std::string("3"));
+    // Safe time/clock/date globals (from Squirrel system library subset).
+    CHECK_EQ(env.eval("time() > 1700000000 && date().year >= 2024 && clock() >= 0"), std::string("true"));
 }
 
 // ------------------------------------------------------------------ runner

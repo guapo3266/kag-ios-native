@@ -165,6 +165,7 @@ class HelperTests(unittest.TestCase):
             "  setting.ini ": "setting.ini",
             "../x/y": "x/y",
             "media/漢字/A.png": "media/漢字/a.png",
+            "media/cg/Test３Ｐa.PNG": "media/cg/test３Ｐa.png",
         }
         for raw, want in cases.items():
             self.assertEqual(pd.normalize_key(raw), want, raw)
