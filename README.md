@@ -14,6 +14,13 @@ The full contract is in [`docs/ENGINE_COMPATIBILITY_SPEC.md`](docs/ENGINE_COMPAT
 | `Sources/KAGCore/` | Platform-neutral engine: PAK reader, `Config.tjs`, KAG parser, TyranoTranslate port, JavaScriptCore bridge, VM, saves |
 | `Tests/KAGCoreTests/` | `swift test` suite (parser quirks, CP1252 patch, translation, `%param`/`&expr`/`TG.stat`, sleepgame, save/load) |
 | `App/` | SwiftUI app: SpriteKit stage, touch gestures, save/load, backlog, dialogs, `[edit]` input bar, audio/video |
+| `tools/pack_diesel_assets.py` | Diesel packer: NPK3 reader (AES-256-CBC key only through `--npk-key`), loose folders, image sniffing and trimming, video to H.264 MP4, `SQPAK01` writer |
+| `tools/verify_sqpak.py` | `SQPAK01` verifier (header, TOC, alignment, ranges, `SCRP` bytecode, image magic, crop bounds) |
+| `tools/run_dieselcore_tests.py` | Builds and runs the DieselCore C++ suite with g++ or clang++ |
+| `Sources/DieselCore/` | Diesel engine in C++17: Squirrel 2.2.4 (32-bit bytecode), `setting.ini`, `SQ*` classes, tasks, serializer, Vorbis |
+| `Tests/DieselCoreTests/` | C++ tests (bytecode, serializer, tasks, display list, audio state, sandbox, demo pak end to end) |
+| `App/Diesel/` | Diesel iOS layer: ObjC++ bridge, SpriteKit stage and effects, AVAudioEngine audio, movies from the pak, native menu |
+| `docs/DIESEL_ENGINE_API.md` | Diesel engine reference: packing, runtime, serializer format, iOS layer |
 | `project.yml` | XcodeGen spec producing `KAGNativeiOS.xcodeproj` (used by `codemagic.yaml`) |
 
 ## Packing a game
@@ -36,6 +43,18 @@ python3 tools/verify_pak.py assets.pak --app-dir path/to/resources/app --patch-z
   are refreshed. Caches written by older versions drop their untranslated identity entries once.
 * Install `ffmpeg` to convert `.ogg` to `.m4a` (AAC 160k) and `.webm` to `.mp4` (H.264). Without it the
   original files are stored and a warning is printed.
+
+## Packing a Diesel game
+
+```bash
+python3 tools/pack_diesel_assets.py --game-dir path/to/game --npk-key <64 hex chars> --trim -o game.pak
+python3 tools/pack_diesel_assets.py --loose-dir fixtures/demo-diesel --trim -o demo-diesel.pak
+python3 tools/verify_sqpak.py game.pak
+```
+
+The NPK3 key is only read from `--npk-key` or `DIESEL_NPK_KEY`; it is never stored. The app picks the
+engine from the first 8 bytes of each `.pak` (`KAGPAK01` or `SQPAK01`) and shows a library when more
+than one game is installed. See [docs/DIESEL_ENGINE_API.md](docs/DIESEL_ENGINE_API.md).
 
 ## Building the app
 

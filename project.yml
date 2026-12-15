@@ -33,6 +33,37 @@ targets:
         SKIP_INSTALL: "YES"
         BUILD_LIBRARY_FOR_DISTRIBUTION: "NO"
         APPLICATION_EXTENSION_API_ONLY: "NO"
+  DieselCore:
+    type: library.static
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources/DieselCore
+        excludes:
+          - "ThirdParty"
+          - "ThirdParty/**"
+          - "DieselVorbis.c"
+          - "**/*.md"
+      # Third-party code (Squirrel 2.2.4, stb_vorbis through DieselVorbis.c) builds without warnings.
+      - path: Sources/DieselCore/ThirdParty/squirrel
+        compilerFlags: ["-w"]
+        excludes:
+          - "COPYRIGHT"
+          - "HISTORY"
+          - "**/*.md"
+      - path: Sources/DieselCore/DieselVorbis.c
+        compilerFlags: ["-w"]
+    settings:
+      base:
+        PRODUCT_NAME: DieselCore
+        CLANG_CXX_LANGUAGE_STANDARD: "c++17"
+        CLANG_CXX_LIBRARY: "libc++"
+        GCC_C_LANGUAGE_STANDARD: "gnu11"
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Sources/DieselCore"
+          - "$(SRCROOT)/Sources/DieselCore/ThirdParty/squirrel/include"
+          - "$(SRCROOT)/Sources/DieselCore/ThirdParty/squirrel/squirrel"
+        SKIP_INSTALL: "YES"
   KAGNativeiOS:
     type: application
     platform: iOS
@@ -45,10 +76,15 @@ targets:
     dependencies:
       - target: KAGCore
         embed: true
+      - target: DieselCore
+        link: true
       - sdk: SpriteKit.framework
       - sdk: AVFoundation.framework
       - sdk: JavaScriptCore.framework
       - sdk: CoreImage.framework
+      - sdk: CoreText.framework
+      - sdk: ImageIO.framework
+      - sdk: libc++.tbd
     info:
       path: Config/KAGNativeiOS-Info.plist
       properties:
@@ -92,12 +128,20 @@ targets:
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
         ENABLE_PREVIEWS: "NO"
         ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS: "NO"
+        SWIFT_OBJC_BRIDGING_HEADER: "App/Diesel/KAGNativeiOS-Bridging-Header.h"
+        CLANG_CXX_LANGUAGE_STANDARD: "c++17"
+        CLANG_CXX_LIBRARY: "libc++"
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Sources/DieselCore"
+          - "$(SRCROOT)/Sources/DieselCore/ThirdParty/squirrel/include"
+          - "$(SRCROOT)/Sources/DieselCore/ThirdParty/squirrel/squirrel"
 schemes:
   KAGNativeiOS:
     build:
       targets:
         KAGNativeiOS: all
         KAGCore: all
+        DieselCore: all
     run:
       config: Debug
     profile:

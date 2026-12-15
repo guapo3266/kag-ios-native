@@ -1,0 +1,1245 @@
+#include "DieselObjects.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "DieselBind.h"
+#include "DieselVM.h"
+
+namespace diesel {
+
+namespace {
+constexpr float kPi = 3.14159265358979323846f;
+
+float lerp(float a, float b, float t) { return a + (b - a) * t; }
+
+uint32_t xorshift(uint32_t &s) {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return s;
+}
+}  // namespace
+
+float easeAccel(float t, float accel) {
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    if (accel > 0) return std::pow(t, 1.0f + accel);
+    if (accel < 0) return 1.0f - std::pow(1.0f - t, 1.0f - accel);
+    return t;
+}
+
+// ---------------------------------------------------------------- Tween
+
+void Tween::start(int n, const float *a, const float *b, double durationMs, float acceleration, int loopMode) {
+    dims = std::max(1, std::min(4, n));
+    for (int i = 0; i < 4; ++i) {
+        from[i] = i < dims ? a[i] : 0;
+        to[i] = i < dims ? b[i] : 0;
+    }
+    duration = std::max(0.0, durationMs);
+    elapsed = 0;
+    accel = acceleration;
+    loop = loopMode;
+    active = duration > 0;
+}
+
+bool Tween::step(double dtMs) {
+    if (!active) return false;
+    elapsed += dtMs;
+    if (elapsed >= duration) {
+        if (loop == 1 && duration > 0) {
+            elapsed = std::fmod(elapsed, duration);
+        } else if (loop == 2 && duration > 0) {
+            elapsed = std::fmod(elapsed, duration);
+            for (int i = 0; i < 4; ++i) std::swap(from[i], to[i]);
+        } else {
+            elapsed = duration;
+            active = false;
+        }
+    }
+    return active;
+}
+
+float Tween::progress() const {
+    if (duration <= 0) return 1;
+    return easeAccel(static_cast<float>(elapsed / duration), accel);
+}
+
+void Tween::value(float *out) const {
+    float t = progress();
+    for (int i = 0; i < dims; ++i) out[i] = lerp(from[i], to[i], t);
+}
+
+double Tween::remaining() const { return active ? std::max(0.0, duration - elapsed) : 0.0; }
+
+void Tween::setElapsed(double ms) {
+    elapsed = std::max(0.0, std::min(ms, duration));
+    if (elapsed >= duration && loop == 0) active = false;
+}
+
+void Tween::finish() {
+    elapsed = duration;
+    active = false;
+}
+
+void Reflector::dbl(const char *name, double &v) {
+    float f = static_cast<float>(v);
+    num(name, f);
+    v = f;
+}
+
+void Reflector::tween(const char *name, Tween &t) {
+    std::string n = name;
+    flag((n + ".on").c_str(), t.active);
+    dbl((n + ".t").c_str(), t.elapsed);
+    dbl((n + ".d").c_str(), t.duration);
+    num((n + ".a").c_str(), t.accel);
+    integer((n + ".l").c_str(), t.loop);
+    integer((n + ".n").c_str(), t.dims);
+    for (int i = 0; i < 4; ++i) {
+        num((n + ".f" + std::to_string(i)).c_str(), t.from[i]);
+        num((n + ".v" + std::to_string(i)).c_str(), t.to[i]);
+    }
+}
+
+// ---------------------------------------------------------------- DObject
+
+DObject::DObject(DieselVM *owner, const char *cls) : vm(owner), id(0), className(cls ? cls : "SQObjectBase") {
+    if (vm) id = vm->registerObject(this);
+}
+
+DObject::~DObject() {
+    if (vm) vm->unregisterObject(this);
+}
+
+void DObject::reflect(Reflector &r) {
+    r.flag("lock", lock);
+    r.flag("disused", disused);
+    r.flag("erase", erase);
+    r.flag("hidable", hidable);
+    r.integer("priority", priority);
+    r.num("timeScale", timeScale);
+}
+
+// ---------------------------------------------------------------- Renderable
+
+Renderable::Renderable(DieselVM *owner, const char *cls) : DObject(owner, cls) {}
+
+void Renderable::setEffect(int index, float value, double timeMs, float accel) {
+    if (index < 0 || index >= FX_COUNT) return;
+    if (timeMs > 0) {
+        float a = fx[index], b = value;
+        fxTw[index].start(1, &a, &b, timeMs, accel);
+    } else {
+        fxTw[index].active = false;
+        fx[index] = value;
+    }
+}
+
+static void evalBezier(const std::vector<float> &pts, float t, float &x, float &y) {
+    size_t n = pts.size() / 2;
+    if (n == 0) return;
+    std::vector<float> tmp(pts.begin(), pts.begin() + static_cast<long>(n * 2));
+    for (size_t level = n - 1; level > 0; --level) {
+        for (size_t i = 0; i < level; ++i) {
+            tmp[i * 2] = lerp(tmp[i * 2], tmp[(i + 1) * 2], t);
+            tmp[i * 2 + 1] = lerp(tmp[i * 2 + 1], tmp[(i + 1) * 2 + 1], t);
+        }
+    }
+    x = tmp[0];
+    y = tmp[1];
+}
+
+static void evalSpline(const std::vector<float> &pts, float t, float &x, float &y) {
+    size_t n = pts.size() / 2;
+    if (n == 0) return;
+    if (n == 1) {
+        x = pts[0];
+        y = pts[1];
+        return;
+    }
+    float f = t * static_cast<float>(n - 1);
+    size_t seg = std::min(static_cast<size_t>(f), n - 2);
+    float u = f - static_cast<float>(seg);
+    auto P = [&](long i, int c) {
+        long k = std::max(0L, std::min(static_cast<long>(n) - 1, i));
+        return pts[static_cast<size_t>(k) * 2 + c];
+    };
+    long s = static_cast<long>(seg);
+    for (int c = 0; c < 2; ++c) {
+        float p0 = P(s - 1, c), p1 = P(s, c), p2 = P(s + 1, c), p3 = P(s + 2, c);
+        float u2 = u * u, u3 = u2 * u;
+        float val = 0.5f * ((2 * p1) + (-p0 + p2) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 + (-p0 + 3 * p1 - 3 * p2 + p3) * u3);
+        if (c == 0) x = val; else y = val;
+    }
+}
+
+void Renderable::update(double dtMs) {
+    if (disused) return;
+    float v[4];
+    if (moveTw.active) {
+        moveTw.step(dtMs);
+        moveTw.value(v);
+        x = v[0];
+        y = v[1];
+    }
+    if (pathTw.active) {
+        pathTw.step(dtMs);
+        float t = pathTw.progress();
+        if (pathMode == 0) evalBezier(pathPoints, t, x, y);
+        else evalSpline(pathPoints, t, x, y);
+    }
+    if (fadeTw.active) {
+        fadeTw.step(dtMs);
+        fadeTw.value(v);
+        alpha = v[0];
+    }
+    if (scaleTw.active) {
+        scaleTw.step(dtMs);
+        scaleTw.value(v);
+        scaleX = v[0];
+        scaleY = v[1];
+    }
+    if (rotateTw.active) {
+        rotateTw.step(dtMs);
+        rotateTw.value(v);
+        rotation = v[0];
+    }
+    if (colorTw.active) {
+        colorTw.step(dtMs);
+        colorTw.value(v);
+        colorR = v[0];
+        colorG = v[1];
+        colorB = v[2];
+    }
+    if (scrollTw.active) {
+        scrollTw.step(dtMs);
+        scrollTw.value(v);
+        uvX = v[0];
+        uvY = v[1];
+    }
+    if (shakeTw.active) {
+        shakeTw.step(dtMs);
+        float decay = 1.0f - shakeTw.progress();
+        if (shakeRandom && vm) {
+            std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+            shakeOffX = shakeAmpX * decay * d(vm->rng());
+            shakeOffY = shakeAmpY * decay * d(vm->rng());
+        } else {
+            float phase = static_cast<float>(shakeTw.elapsed) * 0.05f;
+            shakeOffX = shakeAmpX * decay * std::sin(phase * 2.3f);
+            shakeOffY = shakeAmpY * decay * std::cos(phase * 1.7f);
+        }
+        if (!shakeTw.active) shakeOffX = shakeOffY = 0;
+    }
+    for (int i = 0; i < FX_COUNT; ++i) {
+        if (fxTw[i].active) {
+            fxTw[i].step(dtMs);
+            fxTw[i].value(v);
+            fx[i] = v[0];
+        }
+    }
+    if (rippleSpeed != 0) fx[FX_RIPPLE_PHASE] += rippleSpeed * static_cast<float>(dtMs) / 1000.0f;
+    if (rasterSpeed != 0) fx[FX_RASTER_PHASE] += rasterSpeed * static_cast<float>(dtMs) / 1000.0f;
+}
+
+void Renderable::reflect(Reflector &r) {
+    DObject::reflect(r);
+    r.num("x", x);
+    r.num("y", y);
+    r.num("z", z);
+    r.num("width", width);
+    r.num("height", height);
+    r.num("centerX", centerX);
+    r.num("centerY", centerY);
+    r.num("scaleX", scaleX);
+    r.num("scaleY", scaleY);
+    r.num("rotation", rotation);
+    r.num("alpha", alpha);
+    r.num("colorR", colorR);
+    r.num("colorG", colorG);
+    r.num("colorB", colorB);
+    r.integer("blend", blend);
+    r.integer("filtering", filtering);
+    r.flag("visible", visible);
+    r.num("uvX", uvX);
+    r.num("uvY", uvY);
+    r.tween("moveTw", moveTw);
+    r.tween("fadeTw", fadeTw);
+    r.tween("scaleTw", scaleTw);
+    r.tween("rotateTw", rotateTw);
+    r.tween("colorTw", colorTw);
+    r.tween("scrollTw", scrollTw);
+    r.tween("shakeTw", shakeTw);
+    r.num("shakeAmpX", shakeAmpX);
+    r.num("shakeAmpY", shakeAmpY);
+    r.flag("shakeRandom", shakeRandom);
+    r.flag("clickable", clickable);
+    r.flag("changeCursor", changeCursor);
+    for (int i = 0; i < FX_COUNT; ++i) {
+        std::string n = "fx" + std::to_string(i);
+        r.num(n.c_str(), fx[i]);
+    }
+    r.num("rippleSpeed", rippleSpeed);
+    r.num("rasterSpeed", rasterSpeed);
+    int target = static_cast<int>(captureTarget);
+    r.integer("captureTarget", target);
+    captureTarget = static_cast<uint32_t>(target);
+}
+
+bool Renderable::hitTest(float px, float py) const {
+    if (width <= 0 || height <= 0) return false;
+    float pivotX = x + centerX + shakeOffX, pivotY = y + centerY + shakeOffY;
+    float dx = px - pivotX, dy = py - pivotY;
+    float rad = -rotation * kPi / 180.0f;
+    float c = std::cos(rad), s = std::sin(rad);
+    float lx = dx * c - dy * s, ly = dx * s + dy * c;
+    if (scaleX != 0) lx /= scaleX;
+    if (scaleY != 0) ly /= scaleY;
+    lx += centerX;
+    ly += centerY;
+    return lx >= 0 && ly >= 0 && lx < width && ly < height;
+}
+
+void Renderable::fillTransform(DrawItem &item) const {
+    item.objectId = id;
+    item.parentId = captureTarget;
+    item.x = x + shakeOffX;
+    item.y = y + shakeOffY;
+    item.w = width;
+    item.h = height;
+    item.pivotX = item.x + centerX;
+    item.pivotY = item.y + centerY;
+    item.scaleX = scaleX;
+    item.scaleY = scaleY;
+    item.rotation = rotation;
+    item.r = colorR;
+    item.g = colorG;
+    item.b = colorB;
+    item.a = std::max(0.0f, std::min(1.0f, alpha));
+    item.blend = static_cast<uint8_t>(blend);
+    item.filtering = static_cast<uint8_t>(filtering);
+    item.uvOffsetX = uvX;
+    item.uvOffsetY = uvY;
+    std::memcpy(item.fx, fx, sizeof(fx));
+}
+
+// ---------------------------------------------------------------- SpriteObj
+
+SpriteObj::SpriteObj(DieselVM *owner, const char *cls) : Renderable(owner, cls) {
+    if (std::strcmp(cls, "SQSpriteRenderTarget") == 0) kind = RenderTarget;
+    if (std::strcmp(cls, "SQSpriteMask") == 0) kind = Mask;
+}
+
+bool SpriteObj::loadImage(const std::string &path) {
+    if (!vm) return false;
+    const SQPakEntry *e = vm->archive().find(path);
+    if (!e) {
+        // Scripts often omit the extension or use a different one than the packed file.
+        static const char *const exts[] = {".png", ".webp", ".jpg", ".jpeg", ".bmp"};
+        std::string base = path;
+        size_t dot = base.find_last_of('.');
+        size_t slash = base.find_last_of('/');
+        if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) base = base.substr(0, dot);
+        for (const char *ext : exts) {
+            e = vm->archive().find(base + ext);
+            if (e) break;
+        }
+    }
+    if (!e) {
+        vm->log(LogWarning, "imagen no encontrada: " + path);
+        texture = SQPakArchive::normalize(path);
+        kind = Image;
+        return false;
+    }
+    texture = e->key;
+    kind = Image;
+    float w = static_cast<float>(e->origW > 0 ? e->origW : e->cropW);
+    float h = static_cast<float>(e->origH > 0 ? e->origH : e->cropH);
+    srcX = srcY = 0;
+    srcW = w;
+    srcH = h;
+    width = w;
+    height = h;
+    return true;
+}
+
+void SpriteObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
+    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING) {
+        const SQChar *s = "";
+        sq_getstring(v, firstArg, &s);
+        loadImage(s);
+    }
+}
+
+void SpriteObj::update(double dtMs) {
+    Renderable::update(dtMs);
+    if (disused) return;
+    if (transitionTw.active) {
+        transitionTw.step(dtMs);
+        float v[1];
+        transitionTw.value(v);
+        transitionProgress = v[0];
+    }
+    if (splitElapsed >= 0) splitElapsed += dtMs;
+}
+
+void SpriteObj::reflect(Reflector &r) {
+    Renderable::reflect(r);
+    r.integer("kind", kind);
+    r.str("texture", texture);
+    r.num("srcX", srcX);
+    r.num("srcY", srcY);
+    r.num("srcW", srcW);
+    r.num("srcH", srcH);
+    r.num("fillR", fillR);
+    r.num("fillG", fillG);
+    r.num("fillB", fillB);
+    r.num("fillA", fillA);
+    r.str("maskTexture", maskTexture);
+    r.str("displacementMap", displacementMap);
+    r.flag("diffuseOnly", diffuseOnly);
+    r.flag("delayRendering", delayRendering);
+    r.str("rule", rule);
+    r.num("ruleVague", ruleVague);
+    r.flag("ruleReverse", ruleReverse);
+    r.num("transitionProgress", transitionProgress);
+    r.integer("splitCols", splitCols);
+    r.integer("splitRows", splitRows);
+    r.flag("movieLoop", movieLoop);
+    r.num("movieVolume", movieVolume);
+    r.flag("moviePlaying", moviePlaying);
+}
+
+void SpriteObj::afterDeserialize() {
+    if (kind == Movie && moviePlaying && vm) {
+        MediaCommand load;
+        load.op = MediaCommand::Load;
+        load.movie = true;
+        load.id = id;
+        load.path = texture;
+        vm->queueMedia(load);
+        MediaCommand play = load;
+        play.op = MediaCommand::Play;
+        vm->queueMedia(play);
+    }
+}
+
+void SpriteObj::emit(std::vector<DrawItem> &out) const {
+    if (kind == Empty || kind == Mask) return;
+    DrawItem item;
+    fillTransform(item);
+    item.texture = texture;
+    item.srcX = srcX;
+    item.srcY = srcY;
+    item.srcW = srcW > 0 ? srcW : width;
+    item.srcH = srcH > 0 ? srcH : height;
+    item.mask = maskTexture;
+    if (maskSprite && vm) {
+        if (auto *m = dynamic_cast<SpriteObj *>(vm->object(maskSprite))) item.mask = m->texture;
+    }
+    item.displacementMap = displacementMap;
+    item.rule = rule;
+    item.ruleVague = ruleVague;
+    item.ruleReverse = ruleReverse;
+    item.ruleProgress = transitionProgress;
+    switch (kind) {
+        case ColorFill:
+            item.kind = DrawItem::Color;
+            item.r *= fillR;
+            item.g *= fillG;
+            item.b *= fillB;
+            item.a *= fillA;
+            break;
+        case Screen:
+            item.kind = DrawItem::Screen;
+            item.mediaId = screenVersion;
+            break;
+        case Movie:
+            item.kind = DrawItem::Movie;
+            item.mediaId = id;
+            break;
+        case RenderTarget:
+            item.kind = DrawItem::Group;
+            break;
+        default:
+            item.kind = DrawItem::Image;
+    }
+    if (!rule.empty() || transitionProgress < 1) {
+        if (rule.empty()) item.a *= ruleReverse ? (1 - transitionProgress) : transitionProgress;
+    }
+    if (splitCols > 0 && splitRows > 0 && kind == Image && item.srcW > 0 && item.srcH > 0) {
+        float pw = item.srcW / splitCols, ph = item.srcH / splitRows;
+        float dw = width / splitCols, dh = height / splitRows;
+        for (int row = 0; row < splitRows; ++row) {
+            for (int col = 0; col < splitCols; ++col) {
+                int index = row * splitCols + col;
+                DrawItem piece = item;
+                piece.subId = static_cast<uint32_t>(index + 1);
+                piece.srcX = item.srcX + pw * col;
+                piece.srcY = item.srcY + ph * row;
+                piece.srcW = pw;
+                piece.srcH = ph;
+                piece.x = item.x + dw * col;
+                piece.y = item.y + dh * row;
+                piece.w = dw;
+                piece.h = dh;
+                piece.pivotX = piece.x + dw / 2;
+                piece.pivotY = piece.y + dh / 2;
+                if (!splitActions.empty() && splitElapsed >= 0) {
+                    const SplitAction &a = splitActions.size() == 1 ? splitActions[0]
+                                                                    : splitActions[static_cast<size_t>(index) % splitActions.size()];
+                    double t = splitElapsed - a.delayMs * (splitActions.size() == 1 ? index : 0);
+                    float p = a.timeMs > 0 ? easeAccel(static_cast<float>(std::max(0.0, std::min(1.0, t / a.timeMs))), a.accel)
+                                           : 1.0f;
+                    piece.x += a.dx * p;
+                    piece.y += a.dy * p;
+                    piece.pivotX += a.dx * p;
+                    piece.pivotY += a.dy * p;
+                    piece.a *= lerp(1.0f, a.alpha, p);
+                    piece.scaleX *= lerp(1.0f, a.scale, p);
+                    piece.scaleY *= lerp(1.0f, a.scale, p);
+                    piece.rotation += a.rotation * p;
+                }
+                out.push_back(piece);
+            }
+        }
+        return;
+    }
+    out.push_back(item);
+}
+
+// ---------------------------------------------------------------- TextObj
+
+TextObj::TextObj(DieselVM *owner) : Renderable(owner, "SQText") {}
+
+void TextObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
+    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING) {
+        const SQChar *s = "";
+        sq_getstring(v, firstArg, &s);
+        fontName = s;
+    }
+    if (firstArg + 1 <= top) fontSize = toNumber(v, firstArg + 1, fontSize);
+}
+
+void TextObj::print(const std::string &text, bool append) {
+    if (append) markup += text;
+    else markup = text;
+    dirty = true;
+}
+
+void TextObj::clear() {
+    markup.clear();
+    glyphs.clear();
+    glyphCount = 0;
+    typing = false;
+    typeElapsed = 0;
+    dirty = true;
+}
+
+static bool parseColorValue(const std::string &v, float rgba[4]) {
+    std::string s = v;
+    if (s.empty()) return false;
+    if (s[0] == '#') s = s.substr(1);
+    else if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s = s.substr(2);
+    char *end = nullptr;
+    unsigned long c = std::strtoul(s.c_str(), &end, 16);
+    if (end == s.c_str()) return false;
+    if (s.size() > 6) {
+        rgba[3] = ((c >> 24) & 0xFF) / 255.0f;
+    } else {
+        rgba[3] = 1;
+    }
+    rgba[0] = ((c >> 16) & 0xFF) / 255.0f;
+    rgba[1] = ((c >> 8) & 0xFF) / 255.0f;
+    rgba[2] = (c & 0xFF) / 255.0f;
+    return true;
+}
+
+void TextObj::layout() {
+    dirty = false;
+    glyphs.clear();
+    glyphCount = 0;
+    if (!vm) return;
+    DieselHost *host = vm->host();
+    std::string font = vm->resolveFont(fontName);
+    std::string rfont = vm->resolveFont(rubyFontName.empty() ? fontName : rubyFontName);
+    float lineAdvance = host->lineHeight(font, fontSize) + rowSpace;
+    std::string text = host->toUTF8(markup, vm->settings().codePage);
+    std::vector<TextToken> tokens = tokenizeText(text);
+    float cx = 0, cy = 0;
+    float color[4] = {fontR, fontG, fontB, fontA};
+    bool custom = false;
+    KinsokuRules &kin = vm->kinsoku();
+    auto newline = [&]() {
+        cx = 0;
+        cy += lineAdvance;
+    };
+    for (const auto &t : tokens) {
+        switch (t.kind) {
+            case TextToken::NewLine: newline(); break;
+            case TextToken::Tag:
+                if (t.tagName == "COLOR" || t.tagName == "FONTCOLOR") {
+                    custom = parseColorValue(t.tagValue, color);
+                } else if (t.tagName == "/COLOR" || t.tagName == "/FONTCOLOR") {
+                    color[0] = fontR;
+                    color[1] = fontG;
+                    color[2] = fontB;
+                    color[3] = fontA;
+                    custom = false;
+                }
+                break;
+            case TextToken::Char: {
+                std::vector<uint32_t> cps = utf8Decode(t.text);
+                uint32_t cp = cps.empty() ? 0x20 : cps[0];
+                float adv = host->glyphAdvance(font, fontSize, cp);
+                if (fieldW > 0 && cx > 0 && cx + adv > fieldW + 0.01f && !kin.forbiddenAtHead(cp)) {
+                    // Keep a character that may not end a line together with this one.
+                    if (!glyphs.empty()) {
+                        Glyph &prev = glyphs.back();
+                        std::vector<uint32_t> pc = utf8Decode(prev.ch);
+                        if (!prev.ruby && !pc.empty() && kin.forbiddenAtEnd(pc[0]) && prev.x > 0) {
+                            float shift = prev.x;
+                            prev.x = 0;
+                            prev.y += lineAdvance;
+                            cx = prev.w + pitch;
+                            cy += lineAdvance;
+                            (void)shift;
+                        } else {
+                            newline();
+                        }
+                    } else {
+                        newline();
+                    }
+                }
+                Glyph g;
+                g.ch = t.text;
+                g.x = cx;
+                g.y = cy;
+                g.w = adv;
+                g.h = fontSize;
+                g.order = glyphCount++;
+                g.r = color[0];
+                g.g = color[1];
+                g.b = color[2];
+                g.a = color[3];
+                g.customColor = custom;
+                glyphs.push_back(g);
+                cx += adv + pitch;
+                break;
+            }
+            case TextToken::Ruby: {
+                std::vector<uint32_t> base = utf8Decode(t.text);
+                float width = 0;
+                std::vector<float> adv;
+                for (uint32_t cp : base) {
+                    float a = host->glyphAdvance(font, fontSize, cp);
+                    adv.push_back(a);
+                    width += a + pitch;
+                }
+                if (fieldW > 0 && cx > 0 && cx + width > fieldW + 0.01f) newline();
+                float startX = cx;
+                int firstOrder = glyphCount;
+                for (size_t k = 0; k < base.size(); ++k) {
+                    Glyph g;
+                    g.ch = utf8Encode(base[k]);
+                    g.x = cx;
+                    g.y = cy;
+                    g.w = adv[k];
+                    g.h = fontSize;
+                    g.order = glyphCount++;
+                    g.r = color[0];
+                    g.g = color[1];
+                    g.b = color[2];
+                    g.a = color[3];
+                    g.customColor = custom;
+                    glyphs.push_back(g);
+                    cx += adv[k] + pitch;
+                }
+                std::vector<uint32_t> ruby = utf8Decode(t.ruby);
+                if (!ruby.empty()) {
+                    float rubyWidth = 0;
+                    std::vector<float> radv;
+                    for (uint32_t cp : ruby) {
+                        float a = host->glyphAdvance(rfont, rubyFontSize, cp);
+                        radv.push_back(a);
+                        rubyWidth += a;
+                    }
+                    float baseWidth = std::max(0.0f, width - pitch);
+                    float margin = rubyFontSize * rubyMarginRate;
+                    float spacing = ruby.size() > 1 ? std::max(margin, (baseWidth - rubyWidth) / (ruby.size())) : 0;
+                    float total = rubyWidth + spacing * (ruby.size() > 1 ? ruby.size() - 1 : 0);
+                    float rx = startX + (baseWidth - total) / 2;
+                    for (size_t k = 0; k < ruby.size(); ++k) {
+                        Glyph g;
+                        g.ch = utf8Encode(ruby[k]);
+                        g.x = rx;
+                        g.y = cy - rubyFontSize - rubyOffset;
+                        g.w = radv[k];
+                        g.h = rubyFontSize;
+                        g.ruby = true;
+                        g.order = firstOrder;
+                        g.r = rubyR;
+                        g.g = rubyG;
+                        g.b = rubyB;
+                        g.a = rubyA;
+                        glyphs.push_back(g);
+                        rx += radv[k] + spacing;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    for (const auto &kv : charColors) {
+        int idx = kv.first;
+        for (auto &g : glyphs) {
+            if (!g.ruby && g.order == idx && kv.second.size() >= 4) {
+                g.r = kv.second[0];
+                g.g = kv.second[1];
+                g.b = kv.second[2];
+                g.a = kv.second[3];
+                g.customColor = true;
+            }
+        }
+    }
+    // Content size (used by hit tests and getSize)
+    float w = 0, h = 0;
+    for (const auto &g : glyphs) {
+        w = std::max(w, g.x + g.w);
+        h = std::max(h, g.y + g.h);
+    }
+    width = fieldW > 0 ? fieldW : w;
+    height = fieldH > 0 ? fieldH : h;
+}
+
+std::string TextObj::plainString() const {
+    std::string out;
+    std::string text = vm ? vm->host()->toUTF8(markup, vm->settings().codePage) : markup;
+    for (const auto &t : tokenizeText(text)) {
+        if (t.kind == TextToken::Char || t.kind == TextToken::Ruby) out += t.text;
+        else if (t.kind == TextToken::NewLine) out += "\n";
+    }
+    return out;
+}
+
+double TextObj::totalTypeTime() const {
+    double total = static_cast<double>(glyphCount) * typingSpeed;
+    if (maxTypingTime > 0) total = std::min(total, static_cast<double>(maxTypingTime));
+    if (minTypingTime > 0) total = std::max(total, static_cast<double>(minTypingTime));
+    return total;
+}
+
+int TextObj::visibleCount() const {
+    if (typeAll || !typing) return typeAll ? glyphCount : 0;
+    double total = totalTypeTime();
+    if (total <= 0 || glyphCount == 0) return glyphCount;
+    double perChar = total / glyphCount;
+    int n = static_cast<int>(typeElapsed / perChar) + 1;
+    return std::min(glyphCount, std::max(0, n));
+}
+
+bool TextObj::isTyping() const {
+    if (!typing || typeAll) return false;
+    double effect = std::max(charFx.enabled ? charFx.timeMs : 0.0, rubyFx.enabled ? rubyFx.timeMs : 0.0);
+    return typeElapsed < totalTypeTime() + effect;
+}
+
+void TextObj::update(double dtMs) {
+    Renderable::update(dtMs);
+    if (dirty) layout();
+    if (typing && !typeAll) {
+        typeElapsed += dtMs;
+        if (!isTyping()) {
+            typing = false;
+            typeAll = true;
+        }
+    }
+}
+
+void TextObj::reflect(Reflector &r) {
+    Renderable::reflect(r);
+    r.str("markup", markup);
+    r.str("fontName", fontName);
+    r.num("fontSize", fontSize);
+    r.str("rubyFontName", rubyFontName);
+    r.num("rubyFontSize", rubyFontSize);
+    r.num("fieldW", fieldW);
+    r.num("fieldH", fieldH);
+    r.integer("fieldType", fieldType);
+    r.num("pitch", pitch);
+    r.num("rowSpace", rowSpace);
+    r.num("rubyOffset", rubyOffset);
+    r.num("rubyMarginRate", rubyMarginRate);
+    r.num("fontR", fontR);
+    r.num("fontG", fontG);
+    r.num("fontB", fontB);
+    r.num("fontA", fontA);
+    r.num("rubyR", rubyR);
+    r.num("rubyG", rubyG);
+    r.num("rubyB", rubyB);
+    r.num("rubyA", rubyA);
+    r.flag("shadow", shadow);
+    r.num("shadowDX", shadowDX);
+    r.num("shadowDY", shadowDY);
+    r.num("shadowR", shadowR);
+    r.num("shadowG", shadowG);
+    r.num("shadowB", shadowB);
+    r.num("shadowA", shadowA);
+    r.num("typingSpeed", typingSpeed);
+    r.num("minTypingTime", minTypingTime);
+    r.num("maxTypingTime", maxTypingTime);
+    r.flag("typeAll", typeAll);
+}
+
+void TextObj::emit(std::vector<DrawItem> &out) {
+    if (dirty) layout();
+    int visible = visibleCount();
+    std::string font = vm ? vm->resolveFont(fontName) : fontName;
+    std::string rfont = vm ? vm->resolveFont(rubyFontName.empty() ? fontName : rubyFontName) : font;
+    double total = totalTypeTime();
+    double perChar = glyphCount > 0 && total > 0 ? total / glyphCount : 0;
+    DrawItem base;
+    fillTransform(base);
+    base.kind = DrawItem::Glyph;
+    uint32_t sub = 1;
+    for (const auto &g : glyphs) {
+        if (g.order >= visible) continue;
+        const CharEffect &fxc = g.ruby ? rubyFx : charFx;
+        float p = 1;
+        if (fxc.enabled && typing && !typeAll && fxc.timeMs > 0) {
+            double start = g.order * perChar;
+            p = static_cast<float>(std::max(0.0, std::min(1.0, (typeElapsed - start) / fxc.timeMs)));
+            p = easeAccel(p, fxc.accel);
+        }
+        DrawItem item = base;
+        item.subId = sub++;
+        item.text = g.ch;
+        item.texture = g.ruby ? rfont : font;
+        item.fontSize = g.ruby ? rubyFontSize : fontSize;
+        item.x = base.x + g.x + fxc.dx * (1 - p);
+        item.y = base.y + g.y + fxc.dy * (1 - p);
+        item.w = g.w;
+        item.h = g.h;
+        if (fxc.shake > 0 && p < 1 && vm) {
+            std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+            item.x += fxc.shake * (1 - p) * d(vm->rng());
+            item.y += fxc.shake * (1 - p) * d(vm->rng());
+        }
+        // Glyphs inherit the text object's transform around its pivot; per-glyph scale and
+        // rotation from the appearance effect are applied around the glyph centre by the renderer.
+        float glyphScale = fxc.enabled ? lerp(fxc.fromScale, 1.0f, p) : 1.0f;
+        item.scaleX = base.scaleX * glyphScale;
+        item.scaleY = base.scaleY * glyphScale;
+        item.rotation = base.rotation + (fxc.enabled ? fxc.fromRotation * (1 - p) : 0.0f);
+        item.r = base.r * g.r;
+        item.g = base.g * g.g;
+        item.b = base.b * g.b;
+        item.a = base.a * g.a * (fxc.enabled ? lerp(fxc.fromAlpha, 1.0f, p) : 1.0f);
+        if (shadow) {
+            DrawItem s = item;
+            s.shadow = true;
+            s.x += shadowDX;
+            s.y += shadowDY;
+            s.r = shadowR;
+            s.g = shadowG;
+            s.b = shadowB;
+            s.a = item.a * shadowA;
+            out.push_back(s);
+        }
+        out.push_back(item);
+    }
+}
+
+// ---------------------------------------------------------------- SoundObj
+
+SoundObj::SoundObj(DieselVM *owner, const char *cls) : DObject(owner, cls) {}
+
+SoundObj::~SoundObj() {
+    if (vm && !vm->closing() && !path.empty()) {
+        MediaCommand c;
+        c.op = MediaCommand::Unload;
+        c.id = id;
+        vm->queueMedia(c);
+    }
+}
+
+void SoundObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
+    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING) {
+        const SQChar *s = "";
+        sq_getstring(v, firstArg, &s);
+        load(s);
+    }
+}
+
+bool SoundObj::load(const std::string &p) {
+    if (!vm) return false;
+    const SQPakEntry *e = vm->archive().find(p);
+    if (!e) {
+        static const char *const exts[] = {".ogg", ".m4a", ".wav"};
+        std::string base = p;
+        size_t dot = base.find_last_of('.');
+        size_t slash = base.find_last_of('/');
+        if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) base = base.substr(0, dot);
+        for (const char *ext : exts) {
+            e = vm->archive().find(base + ext);
+            if (e) break;
+        }
+    }
+    path = e ? e->key : SQPakArchive::normalize(p);
+    if (!e) vm->log(LogWarning, "sonido no encontrado: " + p);
+    playing = paused = finished = false;
+    posMs = durMs = 0;
+    MediaCommand c;
+    c.op = MediaCommand::Load;
+    c.id = id;
+    c.path = path;
+    vm->queueMedia(c);
+    return e != nullptr;
+}
+
+void SoundObj::play(double fadeMs) {
+    if (!vm || path.empty()) return;
+    playing = true;
+    paused = false;
+    finished = false;
+    stopAfterFade = false;
+    if (fadeMs > 0) {
+        float a = 0, b = volume;
+        volumeTw.start(1, &a, &b, fadeMs, 0);
+    }
+    MediaCommand c;
+    c.op = MediaCommand::Play;
+    c.id = id;
+    c.path = path;
+    c.valueMs = fadeMs;
+    vm->queueMedia(c);
+}
+
+void SoundObj::stop(double fadeMs) {
+    if (!vm) return;
+    if (fadeMs > 0 && playing) {
+        float a = volumeTw.active ? volumeTw.to[0] : volume, b = 0;
+        volumeTw.start(1, &a, &b, fadeMs, 0);
+        stopAfterFade = true;
+        return;
+    }
+    playing = false;
+    paused = false;
+    MediaCommand c;
+    c.op = MediaCommand::Stop;
+    c.id = id;
+    vm->queueMedia(c);
+}
+
+void SoundObj::update(double dtMs) {
+    if (volumeTw.active) {
+        volumeTw.step(dtMs);
+        if (!volumeTw.active && stopAfterFade) {
+            stopAfterFade = false;
+            playing = false;
+            MediaCommand c;
+            c.op = MediaCommand::Stop;
+            c.id = id;
+            vm->queueMedia(c);
+        }
+    }
+}
+
+void SoundObj::reflect(Reflector &r) {
+    DObject::reflect(r);
+    r.str("path", path);
+    r.integer("type", type);
+    r.num("volume", volume);
+    r.num("pan", pan);
+    r.num("frequency", frequency);
+    r.flag("loop", loop);
+    r.flag("playing", playing);
+    r.integer("reverbPreset", reverbPreset);
+    r.num("echoDelay", echoDelay);
+    r.num("echoFeedback", echoFeedback);
+    r.num("echoMix", echoMix);
+}
+
+void SoundObj::afterDeserialize() {
+    if (!path.empty() && vm) {
+        MediaCommand c;
+        c.op = MediaCommand::Load;
+        c.id = id;
+        c.path = path;
+        vm->queueMedia(c);
+        if (playing && loop) play(0);
+        else playing = false;
+    }
+}
+
+// ---------------------------------------------------------------- ActionObj (SQAction1D)
+
+ActionObj::ActionObj(DieselVM *owner) : DObject(owner, "SQAction1D") {}
+
+void ActionObj::setRange(float from, float to, double timeMs, float accel) {
+    keys.clear();
+    keys.push_back(Key{0, from, 0});
+    keys.push_back(Key{std::max(0.0, timeMs), to, accel});
+    elapsed = 0;
+    current = from;
+}
+
+double ActionObj::totalTime() const { return keys.empty() ? 0 : keys.back().timeMs; }
+
+float ActionObj::evaluate(double t) const {
+    if (keys.empty()) return current;
+    if (t <= keys.front().timeMs) return keys.front().value;
+    if (t >= keys.back().timeMs) return keys.back().value;
+    for (size_t i = 1; i < keys.size(); ++i) {
+        if (t <= keys[i].timeMs) {
+            const Key &a = keys[i - 1], &b = keys[i];
+            double span = b.timeMs - a.timeMs;
+            float p = span > 0 ? static_cast<float>((t - a.timeMs) / span) : 1.0f;
+            if (bezier && keys.size() > 2) {
+                // Cubic Hermite (Catmull-Rom tangents) through the keys.
+                float p0 = i >= 2 ? keys[i - 2].value : a.value;
+                float p3 = i + 1 < keys.size() ? keys[i + 1].value : b.value;
+                float m1 = (b.value - p0) / 2, m2 = (p3 - a.value) / 2;
+                float u = p, u2 = u * u, u3 = u2 * u;
+                return (2 * u3 - 3 * u2 + 1) * a.value + (u3 - 2 * u2 + u) * m1 + (-2 * u3 + 3 * u2) * b.value +
+                       (u3 - u2) * m2;
+            }
+            return lerp(a.value, b.value, easeAccel(p, b.accel));
+        }
+    }
+    return keys.back().value;
+}
+
+void ActionObj::update(double dtMs) {
+    if (!running || paused) return;
+    elapsed += dtMs;
+    double total = totalTime();
+    if (elapsed >= total) {
+        if (loop && total > 0) {
+            elapsed = std::fmod(elapsed, total);
+        } else {
+            elapsed = total;
+            running = false;
+        }
+    }
+    current = evaluate(elapsed);
+}
+
+void ActionObj::reflect(Reflector &r) {
+    DObject::reflect(r);
+    r.dbl("elapsed", elapsed);
+    r.flag("running", running);
+    r.flag("paused", paused);
+    r.flag("loop", loop);
+    r.num("current", current);
+    r.integer("bezier", bezier);
+    int n = static_cast<int>(keys.size());
+    r.integer("keyCount", n);
+    if (n >= 0 && n < 4096) keys.resize(static_cast<size_t>(n));
+    for (int i = 0; i < static_cast<int>(keys.size()); ++i) {
+        std::string k = "key" + std::to_string(i);
+        r.dbl((k + ".t").c_str(), keys[static_cast<size_t>(i)].timeMs);
+        r.num((k + ".v").c_str(), keys[static_cast<size_t>(i)].value);
+        r.num((k + ".a").c_str(), keys[static_cast<size_t>(i)].accel);
+    }
+}
+
+// ---------------------------------------------------------------- FileObj (SQFile)
+
+FileObj::FileObj(DieselVM *owner) : DObject(owner, "SQFile") {}
+
+FileObj::~FileObj() { close(); }
+
+bool FileObj::open(const std::string &path, const std::string &mode) {
+    close();
+    if (!vm) return false;
+    bool write = mode.find('w') != std::string::npos || mode.find('a') != std::string::npos ||
+                 mode.find('+') != std::string::npos;
+    std::string real = vm->sandboxPath(path);
+    data.clear();
+    pos = 0;
+    if (!real.empty()) {
+        FILE *f = std::fopen(real.c_str(), "rb");
+        if (f) {
+            std::fseek(f, 0, SEEK_END);
+            long n = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            if (n > 0) {
+                data.resize(static_cast<size_t>(n));
+                if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
+            }
+            std::fclose(f);
+            if (mode.find('w') != std::string::npos) data.clear();
+            if (mode.find('a') != std::string::npos) pos = data.size();
+            opened = true;
+            writable = write;
+            realPath = real;
+            return true;
+        }
+        if (write) {
+            size_t slash = real.find_last_of('/');
+            if (slash != std::string::npos) vm->ensureDirectory(real.substr(0, slash));
+            opened = true;
+            writable = true;
+            dirty = true;
+            realPath = real;
+            return true;
+        }
+    }
+    if (write) return false;
+    // Read-only game data from the archive.
+    if (vm->archive().readPath(path, data)) {
+        opened = true;
+        writable = false;
+        realPath.clear();
+        return true;
+    }
+    return false;
+}
+
+void FileObj::close() {
+    if (opened && writable && !realPath.empty() && (dirty || !data.empty())) {
+        std::string tmp = realPath + ".tmp";
+        FILE *f = std::fopen(tmp.c_str(), "wb");
+        if (f) {
+            bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
+            std::fclose(f);
+            if (ok) {
+                std::remove(realPath.c_str());
+                std::rename(tmp.c_str(), realPath.c_str());
+            }
+        }
+    }
+    opened = false;
+    writable = false;
+    dirty = false;
+}
+
+void FileObj::reflect(Reflector &r) {
+    DObject::reflect(r);
+    r.integer("codePage", codePage);
+}
+
+// ---------------------------------------------------------------- ParticleObj
+
+ParticleObj::ParticleObj(DieselVM *owner) : Renderable(owner, "SQParticle") {}
+
+void ParticleObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
+    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING) {
+        const SQChar *s = "";
+        sq_getstring(v, firstArg, &s);
+        texture = SQPakArchive::normalize(s);
+    }
+}
+
+void ParticleObj::update(double dtMs) {
+    Renderable::update(dtMs);
+    if (disused) return;
+    float dt = static_cast<float>(dtMs) / 1000.0f;
+    for (auto &p : parts) {
+        p.age += static_cast<float>(dtMs);
+        p.vy += gravity * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+    }
+    parts.erase(std::remove_if(parts.begin(), parts.end(), [](const P &p) { return p.age >= p.life; }), parts.end());
+    if (!active) return;
+    emitAcc += emitRate * dtMs / 1000.0;
+    while (emitAcc >= 1 && parts.size() < 2000) {
+        emitAcc -= 1;
+        float r1 = (xorshift(seed) % 10000) / 10000.0f;
+        float r2 = (xorshift(seed) % 10000) / 10000.0f;
+        float a = (angle + (r1 - 0.5f) * spread) * kPi / 180.0f;
+        float sp = speed * (0.5f + r2);
+        parts.push_back(P{x + centerX, y + centerY, std::cos(a) * sp, std::sin(a) * sp, 0, life});
+    }
+}
+
+void ParticleObj::emit(std::vector<DrawItem> &out) const {
+    uint32_t sub = 1;
+    for (const auto &p : parts) {
+        float t = p.life > 0 ? p.age / p.life : 1;
+        float s = lerp(startScale, endScale, t);
+        DrawItem item;
+        fillTransform(item);
+        item.kind = texture.empty() ? DrawItem::Color : DrawItem::Particle;
+        item.subId = sub++;
+        item.texture = texture;
+        item.w = item.h = 8;
+        if (vm && !texture.empty()) {
+            if (const SQPakEntry *e = vm->archive().find(texture)) {
+                item.w = static_cast<float>(e->origW);
+                item.h = static_cast<float>(e->origH);
+            }
+        }
+        item.srcW = item.w;
+        item.srcH = item.h;
+        item.x = p.x - item.w / 2;
+        item.y = p.y - item.h / 2;
+        item.pivotX = p.x;
+        item.pivotY = p.y;
+        item.scaleX = item.scaleY = s;
+        item.rotation = 0;
+        item.a *= 1 - t;
+        out.push_back(item);
+    }
+}
+
+void ParticleObj::reflect(Reflector &r) {
+    Renderable::reflect(r);
+    r.str("texture", texture);
+    r.num("emitRate", emitRate);
+    r.num("life", life);
+    r.num("speed", speed);
+    r.num("spread", spread);
+    r.num("gravity", gravity);
+    r.num("angle", angle);
+    r.num("startScale", startScale);
+    r.num("endScale", endScale);
+    r.flag("active", active);
+}
+
+// ---------------------------------------------------------------- CameraObj
+
+CameraObj::CameraObj(DieselVM *owner) : DObject(owner, "SQCamera") {}
+
+void CameraObj::update(double dtMs) {
+    float v[4];
+    if (moveTw.active) {
+        moveTw.step(dtMs);
+        moveTw.value(v);
+        x = v[0];
+        y = v[1];
+    }
+    if (zoomTw.active) {
+        zoomTw.step(dtMs);
+        zoomTw.value(v);
+        zoom = v[0];
+    }
+}
+
+void CameraObj::reflect(Reflector &r) {
+    DObject::reflect(r);
+    r.num("x", x);
+    r.num("y", y);
+    r.num("zoom", zoom);
+    r.num("rotation", rotation);
+}
+
+// ---------------------------------------------------------------- GenericObj
+
+GenericObj::GenericObj(DieselVM *owner, const char *cls) : DObject(owner, cls) { sq_resetobject(&callback); }
+
+GenericObj::~GenericObj() {
+    if (vm && !vm->closing() && callback._type != OT_NULL) sq_release(vm->vm(), &callback);
+}
+
+void GenericObj::reflect(Reflector &r) {
+    DObject::reflect(r);
+    for (auto &kv : props) r.str(("p." + kv.first).c_str(), kv.second);
+}
+
+}  // namespace diesel

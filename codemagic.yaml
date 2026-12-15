@@ -20,6 +20,18 @@ workflows:
             --patch-zip fixtures/demo-spanish-patch.zip \
             --output /tmp/demo_assets.pak
           ls -lh /tmp/demo_assets.pak
+      - name: Verify Diesel Packer on Demo Fixture
+        script: |
+          python3 -m unittest discover -s tools/tests
+          python3 tools/pack_diesel_assets.py \
+            --loose-dir fixtures/demo-diesel \
+            --trim \
+            -o /tmp/demo_diesel.pak
+          python3 tools/verify_sqpak.py /tmp/demo_diesel.pak
+          ls -lh /tmp/demo_diesel.pak
+      - name: Run DieselCore C++ Tests (Squirrel 2.2.4, SCRP, serializer)
+        script: |
+          CXX=clang++ CC=clang DIESEL_TEST_PAK=/tmp/demo_diesel.pak python3 tools/run_dieselcore_tests.py
       - name: Run Swift Core Unit Tests
         script: |
           if [ -f Package.swift ]; then

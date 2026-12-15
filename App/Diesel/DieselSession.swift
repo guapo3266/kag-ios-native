@@ -1,0 +1,328 @@
+import QuartzCore
+import SpriteKit
+import SwiftUI
+
+/// Text metrics and logs from DieselCore, answered synchronously during a tick (main thread).
+private final class DieselHostAdapter: NSObject, DSLEngineHost {
+    let fonts: DieselFontRegistry
+    var onLog: ((Int, String) -> Void)?
+
+    init(fonts: DieselFontRegistry) {
+        self.fonts = fonts
+    }
+
+    func glyphAdvance(forFont font: String, size: Float, codepoint: UInt32) -> Float {
+        fonts.advance(font: font, size: size, codepoint: codepoint)
+    }
+
+    func lineHeight(forFont font: String, size: Float) -> Float {
+        fonts.lineHeight(font: font, size: size)
+    }
+
+    func engineLogLevel(_ level: Int, text: String) {
+        onLog?(level, text)
+    }
+}
+
+/// A running Diesel (Squirrel 2.2.4) game: owns DieselCore through the ObjC++ bridge, the
+/// SpriteKit stage, audio and movies. Saves live in Application Support/DieselSaves/<gameHash>/.
+final class DieselSession: ObservableObject {
+    let archive: DSLArchive
+    let scene: DieselScene
+    @Published var showMenu = false
+    @Published var showPerformance = false
+    @Published var muted = false {
+        didSet {
+            audio.muted = muted
+            movies.setMuted(muted)
+        }
+    }
+    @Published private(set) var messageBox: DSLMessageBox?
+    @Published private(set) var startupError: String?
+    @Published var toast: String?
+    @Published private(set) var title: String
+
+    var onExit: (() -> Void)?
+
+    private var engine: DSLEngine?
+    private let fonts: DieselFontRegistry
+    private let host: DieselHostAdapter
+    private let textures: DieselTextureCache
+    private let glyphs: DieselGlyphCache
+    private let audio: DieselAudioManager
+    private let movies: DieselMovieManager
+    private var renderer: DieselRenderer!
+    private weak var view: SKView?
+    private var started = false
+    private var toastTask: DispatchWorkItem?
+    private var recentErrors: [String] = []
+    private var errorCount = 0
+    private var frameCount = 0
+    private var frameSeconds = 0.0
+    private var lastReportTime = CACurrentMediaTime()
+    private var fps = 0.0
+    private var engineSeconds = 0.0
+    private var renderSeconds = 0.0
+
+    static var savesRoot: URL? {
+        try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("DieselSaves", isDirectory: true)
+    }
+
+    init(archive: DSLArchive) {
+        self.archive = archive
+        let width = (archive.gameInfo["width"] as? NSNumber)?.intValue ?? 1024
+        let height = (archive.gameInfo["height"] as? NSNumber)?.intValue ?? 576
+        let stage = DieselScene(size: CGSize(width: max(16, width), height: max(16, height)))
+        stage.scaleMode = .aspectFit
+        stage.backgroundColor = .black
+        stage.anchorPoint = .zero
+        let fontRegistry = DieselFontRegistry(archive: archive)
+        let textureCache = DieselTextureCache(archive: archive)
+        let glyphCache = DieselGlyphCache(fonts: fontRegistry)
+        let movieManager = DieselMovieManager(archive: archive)
+        scene = stage
+        fonts = fontRegistry
+        host = DieselHostAdapter(fonts: fontRegistry)
+        textures = textureCache
+        glyphs = glyphCache
+        audio = DieselAudioManager(archive: archive)
+        movies = movieManager
+        let name = archive.windowName.isEmpty ? (archive.gameInfo["name"] as? String ?? "") : archive.windowName
+        title = name.isEmpty ? (archive.path as NSString).lastPathComponent : name
+        renderer = DieselRenderer(scene: stage, textures: textureCache, glyphs: glyphCache, movies: movieManager)
+        stage.session = self
+        host.onLog = { [weak self] level, text in
+            self?.received(level: level, text: text)
+        }
+        renderer.log = { [weak self] text in
+            self?.received(level: 1, text: text)
+        }
+        movies.log = { [weak self] text in
+            self?.received(level: 1, text: text)
+        }
+    }
+
+    deinit {
+        audio.shutdown()
+        movies.shutdown()
+    }
+
+    // MARK: lifecycle
+
+    func attach(view: SKView) {
+        self.view = view
+        glyphs.renderScale = max(1, view.contentScaleFactor * 1.5)
+        view.presentScene(scene)
+    }
+
+    /// Boots DieselCore and runs media/script/main.nut (the first frames continue from the scene).
+    func start() {
+        guard !started else { return }
+        started = true
+        let begin = CACurrentMediaTime()
+        guard let saves = DieselSession.savesRoot?.appendingPathComponent(archive.gameHash, isDirectory: true) else {
+            startupError = "No se pudo preparar la carpeta de partidas."
+            return
+        }
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        let temp = caches.appendingPathComponent("DieselTemp", isDirectory: true).appendingPathComponent(archive.gameHash, isDirectory: true)
+        try? FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        var excluded = URLResourceValues()
+        excluded.isExcludedFromBackup = true
+        var tempURL = temp
+        try? tempURL.setResourceValues(excluded)
+
+        let engine = DSLEngine(archive: archive, host: host)
+        do {
+            try engine.boot(withSaveRoot: saves.path, tempRoot: temp.path)
+        } catch {
+            startupError = "DieselCore no pudo arrancar: \(error.localizedDescription)"
+            return
+        }
+        self.engine = engine
+        fonts.aliases = engine.fonts
+        if !engine.windowTitle.isEmpty { title = engine.windowTitle }
+        let ok = engine.start()
+        PerformanceMonitor.shared.addStartup("arrancar Diesel", seconds: CACurrentMediaTime() - begin)
+        if !ok, !engine.lastError.isEmpty {
+            showToast("Error de script: \(engine.lastError)")
+        }
+        scene.resetClock()
+        pollEngine()
+        if !UserDefaults.standard.bool(forKey: "DieselMenuHintShown") {
+            UserDefaults.standard.set(true, forKey: "DieselMenuHintShown")
+            showToast("Desliza hacia abajo con dos dedos para abrir el menú.")
+        }
+    }
+
+    /// Called by the scene once per frame.
+    func frame(seconds: Double) {
+        guard let engine = engine, startupError == nil else { return }
+        if messageBox != nil || showMenu {
+            renderer.apply(engine: engine, view: view)
+            return  // the game waits while a native overlay is up (time does not advance)
+        }
+        let t0 = CACurrentMediaTime()
+        engine.tick(seconds)
+        let t1 = CACurrentMediaTime()
+        pollEngine()
+        renderer.apply(engine: engine, view: view)
+        let t2 = CACurrentMediaTime()
+        engineSeconds += t1 - t0
+        renderSeconds += t2 - t1
+        frameCount += 1
+        frameSeconds += seconds
+        if engine.rebootRequested {
+            restart()
+        } else if engine.exitRequested {
+            exitGame()
+        }
+    }
+
+    private func pollEngine() {
+        guard let engine = engine else { return }
+        for command in engine.takeMediaCommands() {
+            if command.movie {
+                movies.handle(command)
+            } else {
+                audio.handle(command)
+            }
+        }
+        audio.update(engine: engine)
+        movies.update(engine: engine)
+        if messageBox == nil, let box = engine.takeMessageBox() {
+            HapticsManager.shared.buttonPress()
+            messageBox = box
+        }
+        PerformanceMonitor.shared.frame(at: CACurrentMediaTime())
+    }
+
+    private func received(level: Int, text: String) {
+        #if DEBUG
+        print("[Diesel] \(text)")
+        #endif
+        guard level >= 2 else { return }
+        errorCount += 1
+        recentErrors.append(text)
+        if recentErrors.count > 5 { recentErrors.removeFirst() }
+        if errorCount == 1 {
+            showToast(text.components(separatedBy: "\n").first ?? text)
+        }
+    }
+
+    func showToast(_ text: String) {
+        toast = text
+        toastTask?.cancel()
+        let task = DispatchWorkItem { [weak self] in self?.toast = nil }
+        toastTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: task)
+    }
+
+    // MARK: input
+
+    func setTouches(_ touches: UnsafePointer<DSLTouch>?, count: Int) {
+        guard let engine = engine else { return }
+        if showMenu || messageBox != nil {
+            engine.setTouches(nil, count: 0)  // overlays own the touches: end the game's ones
+            return
+        }
+        engine.setTouches(touches, count: count)
+    }
+
+    func cancelPointer() {
+        engine?.cancelPointer()
+    }
+
+    func rightClick(at point: CGPoint) {
+        guard !showMenu, messageBox == nil else { return }
+        engine?.rightClick(atX: Float(point.x), y: Float(point.y))
+    }
+
+    func openMenu() {
+        HapticsManager.shared.gestureToggle()
+        showMenu = true
+    }
+
+    /// Native dialog answer: Win32 IDOK 1, IDCANCEL 2, IDYES 6, IDNO 7.
+    func answer(_ result: Int) {
+        guard let box = messageBox else { return }
+        engine?.answerMessageBox(box.token, result: result)
+        messageBox = nil
+    }
+
+    // MARK: menu actions
+
+    /// Restarts the game from main.nut (saves are kept).
+    func restart() {
+        audio.shutdown()
+        movies.shutdown()
+        renderer.removeAll()
+        textures.removeAll()
+        glyphs.removeAll()
+        engine = nil
+        messageBox = nil
+        startupError = nil
+        errorCount = 0
+        recentErrors.removeAll()
+        started = false
+        showMenu = false
+        start()
+    }
+
+    func exitGame() {
+        if let engine = engine {
+            _ = engine.invokeCloseCallback()
+        }
+        audio.shutdown()
+        movies.shutdown()
+        renderer.removeAll()
+        engine = nil
+        scene.isPaused = true
+        onExit?()
+    }
+
+    func enterBackground() {
+        scene.isPaused = true
+        audio.pauseAll()
+        movies.pauseAll()
+    }
+
+    func enterForeground() {
+        scene.resetClock()
+        scene.isPaused = false
+        audio.resumeAll()
+        movies.resumeAll()
+    }
+
+    // MARK: diagnostics
+
+    func performanceReport() -> String {
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastReportTime
+        if elapsed >= 0.5 {
+            fps = Double(frameCount) / elapsed
+            lastReportTime = now
+            frameCount = 0
+        }
+        let monitor = PerformanceMonitor.shared
+        var lines: [String] = []
+        lines.append("Diesel · compilación \(BuildInfo.label)")
+        lines.append(String(format: "FPS: %.0f · script %.1f ms (máx %.1f ms) · total motor %.1f s · dibujo %.1f s",
+                            fps, engine?.scriptMs ?? 0, engine?.maxScriptMs ?? 0, engineSeconds, renderSeconds))
+        lines.append("Objetos \(engine?.objectCount ?? 0) · tareas \(engine?.taskCount ?? 0) · nodos \(renderer.lastNodeCount)")
+        lines.append(String(format: "Texturas: %ld (%.0f MB) · decodificadas %ld en %.2f s",
+                            textures.count, Double(textures.bytes) / 1_048_576, textures.decodeCount, textures.decodeSeconds))
+        lines.append(String(format: "Hilo principal bloqueado: %.2f s · frame más largo %.2f s",
+                            monitor.blockedSeconds, monitor.longestFrameGap))
+        if !monitor.startup.isEmpty {
+            lines.append("Arranque: " + monitor.startup.map { "\($0.name) " + String(format: "%.2f s", $0.seconds) }.joined(separator: " · "))
+        }
+        if errorCount > 0 {
+            lines.append("Errores de script: \(errorCount)")
+            if let last = recentErrors.last { lines.append(String(last.prefix(160))) }
+        }
+        return lines.joined(separator: "\n")
+    }
+}

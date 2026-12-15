@@ -1,0 +1,170 @@
+# Diesel engine (Squirrel 2.2.4) — DieselCore
+
+The app runs two engines. The first 8 bytes of a `.pak` choose the engine:
+
+| Magic | Engine | Runtime |
+| --- | --- | --- |
+| `KAGPAK01` | KAG | `Sources/KAGCore` (Swift) + `App/*.swift` |
+| `SQPAK01\0` | Diesel | `Sources/DieselCore` (C++17 static library) + `App/Diesel/` |
+
+Neither engine's code nor its saves touch the other's. KAG keeps `SaveStore` as it was. Diesel
+saves go to `Application Support/DieselSaves/<gameHash>/`, where `gameHash` is derived from
+`WINDOW_NAME` + `SAVE_PATH` in `setting.ini`.
+
+## Packing a Diesel game (`SQPAK01`)
+
+```
+python3 tools/pack_diesel_assets.py --game-dir <game folder> --npk-key <64 hex chars> -o game.pak --trim
+python3 tools/pack_diesel_assets.py --loose-dir <unpacked folder> -o game.pak --trim
+python3 tools/verify_sqpak.py game.pak
+```
+
+* **NPK3 archives** (`--game-dir`): AES-256-CBC (the IV is in each archive header), segments that
+  are stored, zstd, zlib or raw deflate, and a per-file SHA-256 check. The key is only accepted
+  through `--npk-key` or the `DIESEL_NPK_KEY` environment variable and is never stored anywhere.
+  Mount order: unknown top-level archives in alphabetical order, then the known base order,
+  then `patch/*.npk` in alphabetical order. Later archives override earlier ones.
+* **AES backends**, fastest first: `cryptography`, `pycryptodome`, Windows `bcrypt.dll`, macOS
+  CommonCrypto, then pure Python. Each backend is checked against a probe before it is used.
+  `--aes-backend` forces one.
+* **Images**: the real format is sniffed from the magic bytes (PNG, WebP, JPEG, BMP, DDS), whatever
+  the extension says, and stored as `realFormat`. `--trim` crops transparent borders from PNG and
+  lossless WebP and records `origW/origH/cropX/cropY/cropW/cropH`, so the engine still sees the
+  original size. Identical payloads are stored once (SHA-256).
+* **Scripts**: `.nut` files are copied byte for byte. That covers source text and `SCRP` bytecode.
+* **Video**: transcoded to H.264/AAC MP4 with faststart through ffmpeg (`DIESEL_FFMPEG`,
+  `KAG_FFMPEG`, `PATH` or `imageio-ffmpeg`). The original name stays as an alias of the `.mp4`
+  entry. `--no-video-transcode` keeps the originals.
+* **Audio**: `.ogg` is copied byte for byte, since iOS decodes it with stb_vorbis.
+  `--transcode-audio` turns other formats into AAC.
+* **Shaders**: compiled Direct3D shaders (`.cso`) are left out. The iOS renderer implements its
+  effects natively.
+* **Container**: header `<8sIIQQ>` (`SQPAK01\0`, version, flags, TOC offset, TOC length),
+  payloads aligned to 64 bytes, JSON TOC. The TOC has one entry per normalised key (lower case,
+  `/` separators), plus a `game` block taken from `setting.ini`.
+
+## Runtime
+
+`DieselVM` owns one Squirrel 2.2.4 VM. Integers and floats are 32-bit, even on arm64, because of
+the bytecode (see `ThirdParty/squirrel/DIESEL_PATCHES.md`). On boot it:
+
+1. reads `setting.ini` (`[Init] SCREEN_WIDTH/SCREEN_HEIGHT/WINDOW_NAME/CODE_PAGE`,
+   `[App] VERSION/SAVE_PATH`, fonts),
+2. registers the globals and the `SQ*` classes, and runs the script prelude,
+3. runs `media/script/main.nut`, as source or as `SCRP` bytecode.
+
+Each frame, `tick(seconds)` does the following:
+
+* It wakes the cooperative tasks: threads created by `SQApp.callTask`/`SQProcess`, which give
+  way with `Suspend()`.
+* It advances actions, fades and typing.
+* It builds the display list.
+* It queues media commands for the iOS layer.
+
+`dt` is capped at `maxFrameMs` (100 ms) so that a stall does not make everything jump.
+
+### Globals
+
+`Import`, `IncludeFile`, `PreCompile`, `Suspend`, `CountTextLength` (RUBY markup aware),
+`TokenizeText`, `CompareSqObject`, `RandomI`, `RandomF`, `GetScreenWidth`, `GetScreenHeight`,
+`GetSavePathRoot`, `SetSavePathRoot`, `GetTempPathRoot`, `FileCopy`, `FileMove`, `FileDelete`,
+`SystemCall` (passed to the host and logged; iOS runs nothing), `RebootRequest`, `IsEcoMode`, `GetClearFlag`, `SetClearTrue`,
+`ResetNGCode`, plus the serializer below.
+
+Every path a script uses resolves inside the archive (read-only), or inside the game's save or
+temporary folder (read-write). Paths that try to climb out (`..`, absolute paths) are rejected.
+
+### Classes
+
+| Class | Highlights |
+| --- | --- |
+| `SQObjectBase` | lock, disused, priority, erase, hidable, time scale, object id |
+| `SQRendererBase` | position/size/pivot, `move`/`fade`/`scale`/`rotate` with easing, Bézier and spline paths, `shake`, `scroll`, colour and blend mode, blur (box, radial, directional), colour balance, hue, saturation, brightness, glow, level, negative, monochrome, sepia, shading, ripple, raster, lens, clickable areas (`isOver`/`isDown`/`isUp`/`hitTest`) |
+| `SQSprite` | `create`, `createSubresource`, `createColor`, `createScreen` (snapshot), `createMovie`, rule transitions (`transition`, vague, reverse), masks, displacement maps, split-face actions, movie playback |
+| `SQSpriteMask`, `SQSpriteRenderTarget` | sprite variants |
+| `SQText` | fields, fonts and sizes, ruby text (`[base|ruby]` markup), shadows, typing (speed, min/max time, threshold), per-character and per-ruby actions, character rectangles |
+| `SQSound`, `SQSound3D` | load, play, stop, pause, volume with fades, pan, frequency, loop (`LOOPSTART`/`LOOPLENGTH` tags), echo, reverb presets, amplitude and pulse, groups and types |
+| `SQSoundDevice` | master volume, type volume and group volume |
+| `SQFile` | sandboxed reads and writes of strings, integers and floats, with code-page conversion |
+| `SQAction1D` | key-framed value animation (ranges, Bézier, loop) |
+| `SQApp` | time, frame rate, touches, mouse, keys, gamepad count, textures, fonts, mounts, sound groups, files, window title, cursor, screen fades, tasks (`callTask`, `isTaskAlive`, `killTask`), close callback, `exit`, `showMessageBox` (shown as a native dialog; the script waits for the answer), system configuration |
+| `SQProcess` | runs a function as a task |
+| `SQDisplacementMap`, `SQShadeMask` | texture holders with strength and threshold |
+| `SQParticle` | simple emitter (`isActive`, plus its legacy spelling `isActivle`) |
+| `SQCamera`, `SQScene` | 2D camera (position, zoom, rotation) |
+| `SQDes` | pass-through: returns the data unchanged and logs a warning |
+| `SQSprite3D`, `SQModel`, `SQModelCharacter`, `SQBone`, `SQPhysics`, `SQRigidBody`, `SQJoint`, `SQPointLight`, `SQNull3D`, `SQLine` | stubs: every method returns null, and each one is logged once |
+
+An unknown method on any of these classes logs a warning once and returns null, so scripts keep
+running.
+
+### Serializer (`SerializeRootTable` / `DeserializeRootTable`)
+
+`SerializeRootTable(fileKey, table, filter1, filter2)` writes a binary file into the save folder,
+through a temporary `.tmp` file that is then renamed. `DeserializeRootTable` reads it back into a
+table. `CreateReferenceTable` and `ClearReferenceTable` keep object identity across several files.
+The binary format has four sections. Each one starts with a 4-byte tag, a NUL and a `u32` length:
+
+| Section | Contents |
+| --- | --- |
+| `ROOT` | magic `DSV1`, version, object count, root value |
+| `INSC` | classes used by instances, by path from the root table |
+| `REFT` | the object table: one tagged record per object, as listed below |
+| `INSR` | results of the instances' `serialize()` hooks |
+
+The tags in `REFT` are:
+
+* `STRI`: strings.
+* `TABL`, and `TABI` (a table reached by a path from the root).
+* `ARRY`: arrays.
+* `NTCI`: native closures, matched by their C function.
+* `CLSI`: classes.
+* `INST` and `INSI`: instances.
+* `INRE`: instance references.
+* `WEKI`: weak references.
+* `FUNC` and `FNCI`: function prototypes, the second for nested ones.
+* `CLOS` and `CLOI`: closures and their free variables.
+* `THRD` and `THRI`: threads, including suspended ones with their stack, call frames and traps.
+
+Values are written as a `u8` kind (null, i32, f32, bool, ref) followed by the payload. On load,
+threads are created first. Native closures are matched by their C function, because Squirrel
+re-registers its base library every time a thread is created.
+
+## iOS layer (`App/Diesel/`)
+
+| File | Role |
+| --- | --- |
+| `DieselBridge.h/.mm` | Objective-C++ face of DieselCore: archive, engine, display list as C structs, media commands, message boxes, Vorbis decoder |
+| `DieselStageView.swift` | `DieselScene` (fixed canvas, aspect-fit, 60 FPS), `DieselRenderer` (one reused `SKSpriteNode` per drawable), texture cache (ImageIO, trimmed images, LRU of about 192 MB, large images decoded in the background), effects shader, touch input |
+| `DieselText.swift` | fonts from the archive (CoreText), glyph metrics for the engine, glyph textures |
+| `DieselAudioManager.swift` | `AVAudioEngine`. Each sound runs player → varispeed (pitch) → delay (echo) → reverb → mixer. Ogg is streamed through stb_vorbis with seamless loop points, and the RMS level is reported back to the engine. |
+| `DieselMovieManager.swift` | `AVPlayer` + `AVAssetResourceLoaderDelegate` (scheme `sqpak://`) reading byte ranges straight from the archive, drawn with `SKVideoNode` |
+| `DieselSession.swift` | owns the engine and the managers, pumps one frame per scene update, reports performance |
+| `DieselContainerView.swift` | SwiftUI screen: native menu, script message boxes, performance overlay |
+
+Gestures:
+
+* One finger is the mouse: it moves the cursor and holds the left button.
+* A two-finger tap is a right click.
+* Swiping down with two fingers, or with one finger from the top edge, opens the native menu: Reiniciar, Cambiar juego, Silencio/Activar audio, Medidor de rendimiento.
+
+The `PAKBootstrapView` library looks for `.pak` files in these places:
+
+* the app bundle;
+* `Documents/` (File Sharing);
+* `Application Support/KAGGame/`;
+* files linked from the Files app.
+
+If it finds a single game, it starts that game at once. If it finds several, it lists them with name, engine, size and date, and offers import and "Continuar". "Cambiar juego" in either engine returns to this list.
+
+## Tests
+
+```
+python3 -m unittest discover -s tools/tests          # packers, AES, NPK3, SQPAK01 verifier
+python3 tools/pack_diesel_assets.py --loose-dir fixtures/demo-diesel -o /tmp/demo-diesel.pak --trim
+DIESEL_TEST_PAK=/tmp/demo-diesel.pak python3 tools/run_dieselcore_tests.py   # g++ or clang++ (CXX=...)
+```
+
+`fixtures/demo-diesel/` is a small original game that exercises `Import`, `IncludeFile`, `SCRP`
+bytecode (built from `fixtures/demo-diesel-src/`), trimmed PNG, WebP disguised as PNG, ruby text,
+`SQAction1D`, `SQFile`, message boxes and a save/load round trip.

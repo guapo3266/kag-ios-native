@@ -1,0 +1,933 @@
+// DieselCore C++ test suite (Squirrel 2.2.4 + DieselCore). Built and run by
+// tools/run_dieselcore_tests.py with g++ (Windows/Linux) or clang++ (macOS / Codemagic).
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "DieselConfig.h"
+#include "DieselVM.h"
+#include "DieselVorbis.h"
+#include "SQPakArchive.h"
+#include "SettingIni.h"
+#include "TextUtil.h"
+
+#include "sqpcheader.h"
+#include "sqopcodes.h"
+
+using namespace diesel;
+namespace fs = std::filesystem;
+
+// ------------------------------------------------------------------ mini framework
+
+namespace {
+
+struct TestCase {
+    const char *name;
+    void (*fn)();
+};
+
+std::vector<TestCase> &registry() {
+    static std::vector<TestCase> r;
+    return r;
+}
+
+struct Registrar {
+    Registrar(const char *name, void (*fn)()) { registry().push_back({name, fn}); }
+};
+
+int gFailures = 0;
+int gChecks = 0;
+std::string gCurrent;
+
+#define TEST(name)                                       \
+    static void test_##name();                           \
+    static Registrar registrar_##name(#name, test_##name); \
+    static void test_##name()
+
+#define CHECK(cond)                                                                                  \
+    do {                                                                                             \
+        ++gChecks;                                                                                   \
+        if (!(cond)) {                                                                               \
+            ++gFailures;                                                                             \
+            std::printf("    FALLO %s:%d: %s\n", __FILE__, __LINE__, #cond);                         \
+        }                                                                                            \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                                               \
+    do {                                                                                             \
+        ++gChecks;                                                                                   \
+        auto _va = (a);                                                                              \
+        auto _vb = (b);                                                                              \
+        if (!(_va == _vb)) {                                                                         \
+            ++gFailures;                                                                             \
+            std::printf("    FALLO %s:%d: %s == %s\n      obtenido: %s\n      esperado: %s\n", __FILE__, __LINE__, #a, #b, \
+                        toText(_va).c_str(), toText(_vb).c_str());                                   \
+        }                                                                                            \
+    } while (0)
+
+std::string toText(const std::string &s) { return "\"" + s + "\""; }
+std::string toText(const char *s) { return toText(std::string(s)); }
+template <typename T>
+std::string toText(const T &v) {
+    return std::to_string(v);
+}
+
+// ------------------------------------------------------------------ helpers
+
+struct TestHost : DieselHost {
+    std::vector<LogLine> lines;
+    void log(int level, const std::string &text) override {
+        lines.push_back(LogLine{level, text});
+        if (std::getenv("DIESEL_TEST_VERBOSE")) std::printf("      [log %d] %s\n", level, text.c_str());
+    }
+    bool contains(const std::string &needle) const {
+        for (const auto &l : lines) {
+            if (l.text.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    }
+    int errors() const {
+        int n = 0;
+        for (const auto &l : lines) n += l.level == LogError ? 1 : 0;
+        return n;
+    }
+};
+
+std::vector<uint8_t> bytes(const std::string &s) { return std::vector<uint8_t>(s.begin(), s.end()); }
+
+std::vector<uint8_t> scrp(const std::string &source, const std::string &name) {
+    std::vector<uint8_t> out;
+    std::string error;
+    if (!DieselVM::compileToScrp(source, name, out, &error)) {
+        std::printf("    compile error: %s\n", error.c_str());
+        ++gFailures;
+    }
+    return out;
+}
+
+fs::path testDir(const std::string &name) {
+    fs::path p = fs::path(".build") / "dieselcore" / "testdata" / name;
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    fs::create_directories(p, ec);
+    return p;
+}
+
+const char *kSetting =
+    "; DieselCore test\n"
+    "[Init]\nSCREEN_WIDTH=1280\nSCREEN_HEIGHT=720\nWINDOW_NAME=Demo Diesel\nCODE_PAGE=65001\n"
+    "[App]\nVERSION=1.0.0\nSAVE_PATH=DemoDiesel\n"
+    "[Font]\nMAIN=media/font/demo.ttf\n";
+
+struct Env {
+    TestHost host;
+    std::shared_ptr<SQPakArchive> pak = std::make_shared<SQPakArchive>();
+    std::unique_ptr<DieselVM> vm;
+    fs::path dir;
+    bool booted = false;
+
+    Env(SQPakWriter &w, const std::string &name) {
+        dir = testDir(name);
+        std::string err;
+        if (!pak->openMemory(w.finish(), &err)) {
+            std::printf("    pak error: %s\n", err.c_str());
+            ++gFailures;
+            return;
+        }
+        vm.reset(new DieselVM(pak, &host));
+        booted = vm->boot((dir / "save").generic_string(), (dir / "tmp").generic_string(), &err);
+        if (!booted) {
+            std::printf("    boot error: %s\n", err.c_str());
+            ++gFailures;
+        }
+    }
+
+    bool run(const std::string &code) {
+        HSQUIRRELVM v = vm->vm();
+        SQInteger top = sq_gettop(v);
+        bool ok = SQ_SUCCEEDED(sq_compilebuffer(v, code.c_str(), static_cast<SQInteger>(code.size()), "test.nut", SQTrue));
+        if (ok) {
+            sq_pushroottable(v);
+            ok = SQ_SUCCEEDED(sq_call(v, 1, SQFalse, SQTrue));
+        }
+        if (!ok) {
+            std::printf("    script error: %s\n", vm->lastError().c_str());
+            for (const auto &l : host.lines) {
+                if (l.level == LogError) std::printf("      %s\n", l.text.c_str());
+            }
+        }
+        sq_settop(v, top);
+        return ok;
+    }
+
+    /// Value of a Squirrel expression as text ("null", "true", "42", "1.5", "abc").
+    std::string eval(const std::string &expr) {
+        std::string code = "::__out <- (function(x) { if (x == null) return \"null\"; return x.tostring(); })(" + expr + ");";
+        if (!run(code)) return "<error>";
+        HSQUIRRELVM v = vm->vm();
+        SQInteger top = sq_gettop(v);
+        sq_pushroottable(v);
+        sq_pushstring(v, "__out", -1);
+        std::string out = "<missing>";
+        if (SQ_SUCCEEDED(sq_get(v, -2))) {
+            const SQChar *s = nullptr;
+            if (SQ_SUCCEEDED(sq_getstring(v, -1, &s))) out = s;
+        }
+        sq_settop(v, top);
+        return out;
+    }
+};
+
+std::string readFile(const fs::path &p) {
+    FILE *f = std::fopen(p.string().c_str(), "rb");
+    if (!f) return std::string();
+    std::string s;
+    char buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, n);
+    std::fclose(f);
+    return s;
+}
+
+// Independent reader of the Squirrel 2.2.4 closure stream with 4-byte SQInteger / 8-byte
+// SQInstruction / 8-byte SQLineInfo: if the build used _SQ64 layouts the PART tags would not line up.
+struct BytecodeWalker {
+    const uint8_t *p;
+    size_t n;
+    size_t pos = 0;
+    int functions = 0;
+    std::vector<std::string> names;
+
+    static constexpr uint32_t kPart = 0x50415254;  // 'PART'
+    bool need(size_t k) const { return pos + k <= n; }
+    uint32_t u32() {
+        if (!need(4)) {
+            pos = n + 1;
+            return 0;
+        }
+        uint32_t v;
+        std::memcpy(&v, p + pos, 4);
+        pos += 4;
+        return v;
+    }
+    bool skip(size_t k) {
+        if (!need(k)) return false;
+        pos += k;
+        return true;
+    }
+    bool object(std::string *text = nullptr) {
+        uint32_t t = u32();
+        switch (t) {
+            case 0x08000010: {  // OT_STRING
+                uint32_t len = u32();
+                if (!need(len)) return false;
+                if (text) text->assign(reinterpret_cast<const char *>(p + pos), len);
+                pos += len;
+                return true;
+            }
+            case 0x05000002:  // OT_INTEGER (4 bytes)
+            case 0x05000004:  // OT_FLOAT (4 bytes)
+                return skip(4);
+            case 0x01000001:  // OT_NULL
+                return true;
+            default: return false;
+        }
+    }
+    bool proto() {
+        ++functions;
+        std::string source, name;
+        if (u32() != kPart || !object(&source) || !object(&name)) return false;
+        names.push_back(name);
+        if (u32() != kPart) return false;
+        uint32_t c[8];
+        for (uint32_t &x : c) x = u32();
+        if (pos > n) return false;
+        uint32_t nlit = c[0], npar = c[1], nout = c[2], nloc = c[3], nline = c[4], ndef = c[5], ninst = c[6], nfun = c[7];
+        if (u32() != kPart) return false;
+        for (uint32_t i = 0; i < nlit; ++i) if (!object()) return false;
+        if (u32() != kPart) return false;
+        for (uint32_t i = 0; i < npar; ++i) if (!object()) return false;
+        if (u32() != kPart) return false;
+        for (uint32_t i = 0; i < nout; ++i) if (!skip(4) || !object() || !object()) return false;
+        if (u32() != kPart) return false;
+        for (uint32_t i = 0; i < nloc; ++i) if (!object() || !skip(12)) return false;
+        if (u32() != kPart || !skip(nline * 8u)) return false;
+        if (u32() != kPart || !skip(ndef * 4u)) return false;
+        if (u32() != kPart || !skip(ninst * 8u)) return false;
+        if (u32() != kPart) return false;
+        for (uint32_t i = 0; i < nfun; ++i) if (!proto()) return false;
+        return skip(4 + 1 + 1);  // stacksize (SQInteger), bgenerator (bool), varparams (bool)
+    }
+};
+
+}  // namespace
+
+// ------------------------------------------------------------------ tests
+
+TEST(type_sizes_are_32bit_squirrel) {
+    CHECK_EQ(sizeof(SQInteger), size_t(4));
+    CHECK_EQ(sizeof(SQUnsignedInteger), size_t(4));
+    CHECK_EQ(sizeof(SQFloat), size_t(4));
+    CHECK_EQ(sizeof(SQChar), size_t(1));
+    CHECK_EQ(sizeof(SQInstruction), size_t(8));
+    CHECK(sizeof(SQRawObjectVal) >= sizeof(void *));
+    CHECK_EQ(sizeof(void *) == 8 ? 1 : 0, 1);  // the suite is meant to run on 64-bit hosts
+}
+
+TEST(scrp_bytecode_header_and_layout) {
+    const std::string src =
+        "function Twice(x) { return x * 2; }\n"
+        "function Mix(a, b = 3) { local s = \"k\" + a; return s.len() + b + 0.5; }\n"
+        "Result <- Twice(21);\n";
+    std::vector<uint8_t> out = scrp(src, "media/script/sample.nut");
+    CHECK(out.size() > 40);
+    if (out.size() <= 40) return;
+    CHECK(std::memcmp(out.data(), "SCRP", 4) == 0);
+    uint32_t off, body, total;
+    std::memcpy(&off, out.data() + 4, 4);
+    std::memcpy(&body, out.data() + 8, 4);
+    std::memcpy(&total, out.data() + 12, 4);
+    CHECK_EQ(off, 16u);
+    CHECK_EQ(total, static_cast<uint32_t>(out.size()));
+    CHECK_EQ(body, static_cast<uint32_t>(out.size() - 16));
+    const uint8_t *b = out.data() + 16;
+    // FA FA | "RIQS" | sizeof(SQChar)=1 as a 4-byte SQInteger | "TRAP" (first PART tag)
+    const uint8_t expect[] = {0xFA, 0xFA, 'R', 'I', 'Q', 'S', 0x01, 0x00, 0x00, 0x00, 'T', 'R', 'A', 'P'};
+    CHECK(std::memcmp(b, expect, sizeof(expect)) == 0);
+    BytecodeWalker w{b + 10, body - 10};
+    bool ok = w.proto();
+    CHECK(ok);
+    CHECK_EQ(w.functions, 3);  // main + Twice + Mix
+    CHECK_EQ(w.u32(), 0x5441494Cu);  // 'TAIL'
+    CHECK_EQ(w.pos, static_cast<size_t>(body - 10));
+}
+
+TEST(scrp_bytecode_runs_on_64bit_host) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/script/main.nut", scrp("Answer <- 0; for (local i = 0; i < 6; i++) Answer += 7;\n"
+                                        "Name <- \"diesel\" + Answer; Half <- 2.5 * 2;\n"
+                                        "Nested <- (function() { local t = {v = [1, 2, 3]}; return t.v[2] * 100; })();\n",
+                                        "media/script/main.nut"),
+          "script", "scrp");
+    Env env(w, "scrp_run");
+    CHECK(env.booted);
+    CHECK(env.vm->start());
+    CHECK_EQ(env.eval("Answer"), std::string("42"));
+    CHECK_EQ(env.eval("Name"), std::string("diesel42"));
+    CHECK_EQ(env.eval("Half"), std::string("5"));
+    CHECK_EQ(env.eval("Nested"), std::string("300"));
+    // Plain FAFA bytecode without the SCRP header loads too.
+    std::vector<uint8_t> raw = scrp("RawOk <- true;", "raw.nut");
+    raw.erase(raw.begin(), raw.begin() + 16);
+    SQPakWriter w2;
+    w2.add("media/script/main.nut", raw, "script", "bytecode");
+    Env env2(w2, "scrp_raw");
+    CHECK(env2.vm->start());
+    CHECK_EQ(env2.eval("RawOk"), std::string("true"));
+}
+
+TEST(setting_ini_defaults_and_values) {
+    DieselSettings s;
+    s.load("");
+    CHECK_EQ(s.screenWidth, 1024);
+    CHECK_EQ(s.screenHeight, 576);
+    DieselSettings t;
+    t.load(std::string("\xEF\xBB\xBF") + kSetting);
+    CHECK_EQ(t.screenWidth, 1280);
+    CHECK_EQ(t.screenHeight, 720);
+    CHECK_EQ(t.windowName, std::string("Demo Diesel"));
+    CHECK_EQ(t.version, std::string("1.0.0"));
+    CHECK_EQ(t.savePath, std::string("DemoDiesel"));
+    CHECK_EQ(t.codePage, 65001);
+    CHECK(t.fonts.count("MAIN") == 1 || t.fonts.count("main") == 1);
+    std::string h1 = DieselVM::gameHash(t, "a.pak"), h2 = DieselVM::gameHash(t, "b.pak");
+    CHECK_EQ(h1, h2);
+    CHECK_EQ(h1.size(), size_t(16));
+}
+
+TEST(sqpak_reader_case_and_paths) {
+    SQPakWriter w;
+    w.addText("Media/Script/Main.nut", "x <- 1;", "script", "nut");
+    w.add("media/image/bg.png", bytes("\x89PNG...."), "image", "png", 640, 360);
+    std::vector<uint8_t> img = w.finish();
+    CHECK(SQPakArchive::sniff(img.data(), img.size()));
+    SQPakArchive a;
+    std::string err;
+    CHECK(a.openMemory(img, &err));
+    CHECK(a.contains("MEDIA/SCRIPT/MAIN.NUT"));
+    CHECK(a.contains("media\\script\\main.nut"));
+    CHECK(a.contains("media/image/../script/./main.nut"));
+    const SQPakEntry *e = a.find("media/image/BG.png");
+    CHECK(e != nullptr);
+    if (e) {
+        CHECK_EQ(e->origW, 640);
+        CHECK_EQ(e->origH, 360);
+    }
+    std::string text;
+    CHECK(a.readText("media/script/main.nut", text));
+    CHECK_EQ(text, std::string("x <- 1;"));
+    CHECK(a.hasPrefix("media/image"));
+    std::vector<uint8_t> part;
+    CHECK(a.readRange(*a.find("media/script/main.nut"), 2, 3, part));
+    CHECK_EQ(std::string(part.begin(), part.end()), std::string("<- "));
+    CHECK(a.readRange(*a.find("media/script/main.nut"), 5, 100, part));
+    CHECK_EQ(std::string(part.begin(), part.end()), std::string("1;"));
+    CHECK(!a.hasPrefix("media/sound"));
+    std::vector<uint8_t> broken = img;
+    broken[0] = 'X';
+    SQPakArchive b;
+    CHECK(!b.openMemory(broken, &err));
+}
+
+TEST(import_and_includefile) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.addText("media/script/main.nut",
+              "Count <- 0; Incl <- 0;\n"
+              "Import(\"System/Util.nut\");\n"
+              "Import(\"system/util\");\n"           // already imported: ignored, extension optional
+              "IncludeFile(\"Inc.nut\");\n"
+              "IncludeFile(\"media/script/INC.nut\");\n"  // IncludeFile runs every time
+              "Import(\"Compiled\");\n"
+              "FromBytecode <- Compiled(7);\n"
+              "UtilName <- Util();\n",
+              "script", "nut");
+    w.addText("media/script/System/Util.nut", "\xEF\xBB\xBF" "Count += 1; function Util() { return \"util\"; }\n", "script", "nut");
+    w.addText("media/script/inc.nut", "Incl += 1;\n", "script", "nut");
+    w.add("media/script/compiled.nut", scrp("function Compiled(x) { return x * 6; }", "media/script/compiled.nut"), "script",
+          "scrp");
+    Env env(w, "import");
+    CHECK(env.vm->start());
+    CHECK_EQ(env.eval("Count"), std::string("1"));
+    CHECK_EQ(env.eval("Incl"), std::string("2"));
+    CHECK_EQ(env.eval("FromBytecode"), std::string("42"));
+    CHECK_EQ(env.eval("UtilName"), std::string("util"));
+    CHECK_EQ(env.vm->resolveScriptPath("System/Util"), std::string("media/script/system/util.nut"));
+    CHECK_EQ(env.vm->resolveScriptPath("media/script/inc.nut"), std::string("media/script/inc.nut"));
+    // A missing import is reported, not fatal for the engine.
+    CHECK(!env.run("Import(\"no/such/file.nut\");") || env.host.contains("no/such/file"));
+}
+
+TEST(sqfile_sandbox_and_archive) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.addText("media/data/info.txt", "primera linea\r\nsegunda\r\n", "data", "txt");
+    Env env(w, "sqfile");
+    CHECK(env.run(
+        "local f = SQFile();\n"
+        "OkW <- f.open(\"data/test.bin\", \"w\");\n"
+        "f.writeInteger(1234); f.writeFloat(2.5); f.writeString(\"hola\\nmundo\\n\");\n"
+        "f.close();\n"
+        "local g = SQFile();\n"
+        "OkR <- g.open(\"data/test.bin\", \"r\");\n"
+        "RI <- g.readInteger(); RF <- g.readFloat(); L1 <- g.readString(); L2 <- g.readString();\n"
+        "Eof <- g.isEOF(); Size <- g.getFileSize(); g.close();\n"
+        "local h = SQFile();\n"
+        "Arch <- h.open(\"media/data/info.txt\", \"r\"); Line <- h.readString(); Line2 <- h.readString();\n"
+        "ArchWrite <- h.writeString(\"x\"); h.close();\n"
+        "local bad = SQFile();\n"
+        "Escape <- bad.open(\"../outside.txt\", \"w\");\n"
+        "local ap = SQFile(); ap.open(\"data/test.bin\", \"a\"); ap.writeString(\"!\"); ap.close();\n"
+        "FileCopy(\"media/data/info.txt\", \"copy/info.txt\");\n"
+        "CopyExists <- SQApp().isExistFile(\"copy/info.txt\");\n"));
+    CHECK_EQ(env.eval("OkW"), std::string("true"));
+    CHECK_EQ(env.eval("OkR"), std::string("true"));
+    CHECK_EQ(env.eval("RI"), std::string("1234"));
+    CHECK_EQ(env.eval("RF"), std::string("2.5"));
+    CHECK_EQ(env.eval("L1"), std::string("hola"));
+    CHECK_EQ(env.eval("L2"), std::string("mundo"));
+    CHECK_EQ(env.eval("Eof"), std::string("true"));
+    CHECK_EQ(env.eval("Size"), std::string("19"));
+    CHECK_EQ(env.eval("Arch"), std::string("true"));
+    CHECK_EQ(env.eval("Line"), std::string("primera linea"));
+    CHECK_EQ(env.eval("Line2"), std::string("segunda"));
+    CHECK_EQ(env.eval("ArchWrite"), std::string("false"));
+    CHECK_EQ(env.eval("Escape"), std::string("false"));
+    CHECK_EQ(env.eval("CopyExists"), std::string("true"));
+    std::string disk = readFile(env.dir / "save" / "data" / "test.bin");
+    CHECK_EQ(disk.size(), size_t(20));
+    CHECK(disk.size() == 20 && disk.substr(8) == "hola\nmundo\n!");
+    CHECK(!fs::exists(env.dir / "outside.txt"));
+    CHECK(!fs::exists(env.dir / "save" / "data" / "test.bin.tmp"));
+}
+
+TEST(serializer_graph_cycles_closures_threads) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "serializer");
+    CHECK(env.run(
+        "class Item {\n"
+        "  name = null; count = 0; hooked = null;\n"
+        "  constructor(n) { name = n; }\n"
+        "  function serialize() { return { extra = \"hook-\" + name }; }\n"
+        "  function deserialize(d) { hooked = d.extra; }\n"
+        "}\n"
+        "function counter(n) { local acc = n; while (true) { local add = ::suspend(acc); acc += add; } }\n"
+        "function makeAdder(k) { return function(x):(k) { return x + k; } }\n"
+        "save <- {};\n"
+        "save.num <- 42; save.f <- 1.5; save.s <- \"hola\"; save.b <- true; save.n <- null;\n"
+        "save.self <- save;\n"
+        "save.list <- [1, \"dos\", save, [3, [4]]];\n"
+        "save.item <- Item(\"espada\"); save.item.count = 3;\n"
+        "save.item2 <- save.item;\n"
+        "save.adder <- makeAdder(5);\n"
+        "save.fn <- counter;\n"
+        "save.cls <- Item;\n"
+        "save.native <- print;\n"
+        "save.native2 <- CountTextLength;\n"
+
+        "save.co <- ::newthread(counter);\n"
+        "save.first <- save.co.call(10);\n"
+        "save.idle <- ::newthread(makeAdder);\n"
+        "save.wk <- save.item.weakref();\n"
+        "save.dyn <- compilestring(\"return 7;\");\n"
+        "save.skip <- \"no\";\n"
+        "save.nested <- { deep = { deeper = save.list } };\n"
+        "Saved <- SerializeRootTable(\"save/slot1.dat\", save, [\"skip\"], null);\n"));
+    CHECK_EQ(env.eval("Saved"), std::string("true"));
+    std::string file = readFile(env.dir / "save" / "save" / "slot1.dat");
+    CHECK(file.size() > 64);
+    // Four sections in order, each tag + NUL.
+    size_t pr = file.find(std::string("ROOT\0", 5)), pc = file.find(std::string("INSC\0", 5)),
+           pt = file.find(std::string("REFT\0", 5)), ps = file.find(std::string("INSR\0", 5));
+    CHECK_EQ(pr, size_t(0));
+    CHECK(pc != std::string::npos && pt != std::string::npos && ps != std::string::npos);
+    CHECK(pr < pc && pc < pt && pt < ps);
+    for (const char *tag : {"STRI", "TABL", "TABI", "ARRY", "INST", "CLOS", "CLOI", "THRD", "WEKI", "CLSI", "NTCI", "FUNC",
+                            "FNCI"}) {
+        bool found = file.find(tag) != std::string::npos;
+        if (!found) std::printf("    falta la etiqueta %s\n", tag);
+        CHECK(found);
+    }
+
+    CHECK(env.run(
+        "loaded <- {};\n"
+        "Loaded <- DeserializeRootTable(\"save/slot1.dat\", loaded, [\"skip\"], null);\n"));
+    CHECK_EQ(env.eval("Loaded"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.num"), std::string("42"));
+    CHECK_EQ(env.eval("loaded.f"), std::string("1.5"));
+    CHECK_EQ(env.eval("loaded.s"), std::string("hola"));
+    CHECK_EQ(env.eval("loaded.b"), std::string("true"));
+    CHECK_EQ(env.eval("(\"n\" in loaded) && loaded.n == null"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.self == loaded"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.list[2] == loaded"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.list[3][1][0]"), std::string("4"));
+    CHECK_EQ(env.eval("loaded.nested.deep.deeper == loaded.list"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.item instanceof Item"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.item.name + loaded.item.count"), std::string("espada3"));
+    CHECK_EQ(env.eval("loaded.item.hooked"), std::string("hook-espada"));
+    CHECK_EQ(env.eval("loaded.item2 == loaded.item"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.item != save.item"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.adder(1)"), std::string("6"));
+    CHECK_EQ(env.eval("loaded.fn == counter"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.cls == Item"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.native == print"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.native2 == CountTextLength"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.first"), std::string("10"));
+    CHECK_EQ(env.eval("loaded.co.getstatus()"), std::string("suspended"));
+    CHECK_EQ(env.eval("loaded.co.wakeup(5)"), std::string("15"));
+    CHECK_EQ(env.eval("loaded.co.wakeup(1)"), std::string("16"));
+    CHECK_EQ(env.eval("save.co.wakeup(100)"), std::string("110"));  // the original keeps its own state
+    CHECK_EQ(env.eval("loaded.idle.getstatus()"), std::string("idle"));
+    CHECK_EQ(env.eval("loaded.idle.call(4)(1)"), std::string("5"));
+    // Weak references are transparent when read from a table; identity must survive.
+    CHECK_EQ(env.eval("loaded.wk == loaded.item"), std::string("true"));
+    CHECK_EQ(env.eval("loaded.dyn()"), std::string("7"));  // FUNC: bytecode of an anonymous prototype
+    CHECK_EQ(env.eval("\"skip\" in loaded"), std::string("false"));
+
+    // Closure filter + deserialize callback.
+    CHECK(env.run(
+        "Saved2 <- SerializeRootTable(\"save/slot2.dat\", save, function(k, v) { return k != \"num\"; }, null);\n"
+        "seen <- [];\n"
+        "loaded2 <- {};\n"
+        "Loaded2 <- DeserializeRootTable(\"save/slot2.dat\", loaded2, null, null, function(k, v) { seen.append(k); return k != \"s\"; });\n"));
+    CHECK_EQ(env.eval("Saved2 && Loaded2"), std::string("true"));
+    CHECK_EQ(env.eval("\"num\" in loaded2"), std::string("false"));
+    CHECK_EQ(env.eval("\"s\" in loaded2"), std::string("false"));
+    CHECK_EQ(env.eval("loaded2.f"), std::string("1.5"));
+    CHECK_EQ(env.eval("seen.len() > 5"), std::string("true"));
+
+    // Corrupted files are rejected without touching the target.
+    std::string bad = file;
+    bad[0] = 'X';
+    FILE *f = std::fopen((env.dir / "save" / "save" / "bad.dat").string().c_str(), "wb");
+    std::fwrite(bad.data(), 1, bad.size(), f);
+    std::fclose(f);
+    CHECK(env.run("target <- {keep = 1}\nBadLoad <- DeserializeRootTable(\"save/bad.dat\", target, null, null);"));
+    CHECK_EQ(env.eval("BadLoad"), std::string("false"));
+    CHECK_EQ(env.eval("target.keep"), std::string("1"));
+    // Paths outside the save sandbox are refused.
+    CHECK(env.run("Outside <- SerializeRootTable(\"../escape.dat\", save, null, null);"));
+    CHECK_EQ(env.eval("Outside"), std::string("false"));
+}
+
+TEST(serializer_root_table_and_reference_table) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "serializer_root");
+    CHECK(env.run(
+        "class Player { hp = 10; function heal() { hp += 5; } }\n"
+        "gPlayer <- Player();\n"
+        "gFlags <- { opened = false };\n"
+        "gHistory <- [];\n"
+        "Refs <- CreateReferenceTable();\n"
+        "gPlayer.hp = 3; gFlags.opened = true; gHistory.append(\"c1\"); gScore <- 99;\n"
+        "flagsAlias <- gFlags;\n"
+        "SavedRoot <- SerializeRootTable(\"root.dat\", getroottable(), [\"Refs\", \"SavedRoot\"], null);\n"
+        "gPlayer.hp = 0; gFlags.opened = false; gScore = 0; gHistory = [];\n"));
+    CHECK_EQ(env.eval("Refs > 10"), std::string("true"));
+    CHECK_EQ(env.eval("SavedRoot"), std::string("true"));
+    CHECK(env.run("LoadedRoot <- DeserializeRootTable(\"root.dat\", getroottable(), null, null);"));
+    CHECK_EQ(env.eval("LoadedRoot"), std::string("true"));
+    CHECK_EQ(env.eval("gScore"), std::string("99"));
+    CHECK_EQ(env.eval("gFlags.opened"), std::string("true"));
+    CHECK_EQ(env.eval("flagsAlias == gFlags"), std::string("true"));  // restored in place
+    CHECK_EQ(env.eval("gPlayer.hp"), std::string("3"));
+    CHECK(env.run("gPlayer.heal();"));  // methods of the restored instance still work
+    CHECK_EQ(env.eval("gPlayer.hp"), std::string("8"));
+    CHECK_EQ(env.eval("gHistory.len() == 1 && gHistory[0] == \"c1\""), std::string("true"));
+    CHECK_EQ(env.eval("typeof SQSprite"), std::string("class"));  // natives survive
+    CHECK(env.run("ClearReferenceTable();"));
+}
+
+TEST(native_object_state_roundtrip) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/bg.png", bytes("\x89PNG"), "image", "png", 640, 360);
+    Env env(w, "native_state");
+    CHECK(env.run(
+        "local s = SQSprite(); s.create(\"media/image/bg\"); s.setPosition(Vector2D(10, 20)); s.setAlpha(0.5); s.setPriority(7);\n"
+        "data <- { spr = s };\n"
+        "Ok <- SerializeRootTable(\"n.dat\", data, null, null);\n"
+        "back <- {};\n"
+        "Ok2 <- DeserializeRootTable(\"n.dat\", back, null, null);\n"));
+    CHECK_EQ(env.eval("Ok && Ok2"), std::string("true"));
+    CHECK_EQ(env.eval("back.spr.getPosition().x"), std::string("10"));
+    CHECK_EQ(env.eval("back.spr.getPosition().y"), std::string("20"));
+    CHECK_EQ(env.eval("back.spr.getAlpha()"), std::string("0.5"));
+    CHECK_EQ(env.eval("back.spr.getPriority()"), std::string("7"));
+    CHECK_EQ(env.eval("back.spr.getTexturePath()"), std::string("media/image/bg.png"));
+}
+
+TEST(action1d_keys_and_timing) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "action1d");
+    CHECK(env.run(
+        "a <- SQAction1D();\n"
+        "a.push(0, 0); a.push(1000, 100); a.push(2000, 50);\n"
+        "a.begin(false);\n"
+        "V0 <- a.getValue(); a.update(500); V1 <- a.getValue(); a.update(1000); V2 <- a.getValue();\n"
+        "Active <- a.isActive(); a.update(1000); V3 <- a.getValue(); Done <- !a.isActive();\n"
+        "Total <- a.getTotalTime();\n"
+        "b <- SQAction1D(); b.set(10, 20, 100); b.begin(true); b.update(150); Loop <- b.getValue();\n"
+        "c <- SQAction1D(); c.push(0, 0); c.push(100, 10); c.push(200, 0); c.setBezier(true); Smooth <- c.getValueAt(50);\n"));
+    CHECK_EQ(env.eval("V0"), std::string("0"));
+    CHECK_EQ(env.eval("V1"), std::string("50"));
+    CHECK_EQ(env.eval("V2"), std::string("75"));
+    CHECK_EQ(env.eval("Active"), std::string("true"));
+    CHECK_EQ(env.eval("V3"), std::string("50"));
+    CHECK_EQ(env.eval("Done"), std::string("true"));
+    CHECK_EQ(env.eval("Total"), std::string("2000"));
+    CHECK_EQ(env.eval("Loop"), std::string("15"));
+    CHECK_EQ(env.eval("Smooth > 5"), std::string("true"));  // Hermite overshoots the linear 5
+}
+
+TEST(count_text_length_with_ruby) {
+    TextLength n = countTextLength("ab<RUBY text=\"かな\">漢字</RUBY>c");
+    CHECK_EQ(n.text, 5);
+    CHECK_EQ(n.ruby, 2);
+    TextLength m = countTextLength("<ruby text='よ'>読</ruby>み<BR>次\n行");
+    CHECK_EQ(m.text, 4);
+    CHECK_EQ(m.ruby, 1);
+    TextLength tags = countTextLength("<COLOR=0xFF00FF00>色</COLOR><WAIT=10>");
+    CHECK_EQ(tags.text, 1);
+    std::vector<TextToken> toks = tokenizeText("a<RUBY text=\"b\">c</RUBY><BR>");
+    CHECK_EQ(toks.size(), size_t(3));
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "textlen");
+    CHECK_EQ(env.eval("CountTextLength(\"ab<RUBY text=\\\"かな\\\">漢字</RUBY>c\").text"), std::string("5"));
+    CHECK_EQ(env.eval("CountTextLength(\"ab<RUBY text=\\\"かな\\\">漢字</RUBY>c\").ruby"), std::string("2"));
+    CHECK_EQ(env.eval("TokenizeText(\"x<RUBY text=\\\"y\\\">z</RUBY>\").len()"), std::string("2"));
+    CHECK_EQ(env.eval("ConvertToUTF16(\"aé漢\").len()"), std::string("3"));
+}
+
+TEST(tasks_suspend_and_kill) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.addText("media/script/main.nut",
+              "Frames <- 0; Waited <- 0; Side <- 0;\n"
+              "local app = SQApp();\n"
+              "SideTask <- app.callTask(function(step) { while (true) { Side += step; Suspend(); } }, 2);\n"
+              "while (Frames < 5) { Frames++; Suspend(); }\n"
+              "Suspend(3); Waited = 1;\n"
+              "app.killTask(SideTask);\n"
+              "SideAlive <- app.isTaskAlive(SideTask);\n",
+              "script", "nut");
+    Env env(w, "tasks");
+    CHECK(env.vm->start());
+    CHECK_EQ(env.eval("Frames"), std::string("1"));  // main.nut runs until the first Suspend
+    for (int i = 0; i < 4; ++i) env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("Frames"), std::string("5"));
+    CHECK_EQ(env.eval("Waited"), std::string("0"));
+    for (int i = 0; i < 6; ++i) env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("Waited"), std::string("1"));
+    CHECK_EQ(env.eval("SideAlive"), std::string("false"));
+    std::string side = env.eval("Side");
+    env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("Side"), side);  // killed task no longer runs
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(message_box_suspends_until_answer) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.addText("media/script/main.nut",
+              "Answer <- -1;\n"
+              "function ask() { return SQApp().showMessageBox(\"¿Guardar?\", \"Demo\", MB_YESNO); }\n"
+              "Answer = ask();\n"
+              "After <- true;\n",
+              "script", "nut");
+    Env env(w, "msgbox");
+    CHECK(env.vm->start());
+    MessageBoxRequest req;
+    CHECK(env.vm->takeMessageBox(req));
+    CHECK_EQ(req.text, std::string("¿Guardar?"));
+    CHECK_EQ(req.buttons, 4);
+    env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("Answer"), std::string("-1"));  // still waiting
+    env.vm->answerMessageBox(req.token, 6);
+    env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("Answer"), std::string("6"));
+    CHECK_EQ(env.eval("After"), std::string("true"));
+}
+
+TEST(display_list_sprites_text_and_fade) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/bg.png", bytes("\x89PNG"), "image", "png", 1280, 720);
+    w.add("media/image/chara.webp", bytes("RIFF\0\0\0\0WEBP"), "image", "webp", 300, 600);
+    w.addText("media/script/main.nut",
+              "bg <- SQSprite(); bg.create(\"media/image/bg.png\"); bg.setPriority(0);\n"
+              "ch <- SQSprite(); ch.create(\"media/image/chara.png\"); ch.setPriority(5); ch.setPosition(Vector2D(100, 50));\n"
+              "ch.move(1000, 200, 50, 0);\n"
+              "tx <- SQText(); tx.create(\"MAIN\", 24); tx.setPriority(9); tx.print(\"Hi<RUBY text=\\\"r\\\">漢</RUBY>\");\n"
+              "while (true) Suspend();\n",
+              "script", "nut");
+    Env env(w, "display");
+    CHECK(env.vm->start());
+    for (int i = 0; i < 30; ++i) env.vm->tick(1.0 / 60);  // 500 ms (dt is clamped per frame)
+    const auto &items = env.vm->drawItems();
+    int images = 0, glyphs = 0;
+    const DrawItem *chara = nullptr;
+    for (const auto &it : items) {
+        if (it.kind == DrawItem::Image) {
+            ++images;
+            if (it.texture == "media/image/chara.webp") chara = &it;
+        }
+        if (it.kind == DrawItem::Glyph) ++glyphs;
+    }
+    CHECK_EQ(images, 2);
+    CHECK(glyphs >= 4);  // H, i, 漢 + ruby r
+    CHECK(chara != nullptr);
+    if (chara) {
+        CHECK(std::fabs(chara->x - 150) < 1.0f);  // halfway through move(1000ms) from 100 to 200
+        CHECK(std::fabs(chara->w - 300) < 0.5f);
+    }
+    // Sorted by priority: background first, text last.
+    CHECK(!items.empty() && items.front().texture == "media/image/bg.png");
+    CHECK(!items.empty() && items.back().kind == DrawItem::Glyph);
+    CHECK_EQ(env.vm->screenWidth(), 1280);
+}
+
+TEST(unknown_methods_are_safe_and_3d_stubs) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "fallback");
+    CHECK(env.run(
+        "local s = SQSprite();\n"
+        "Unknown <- s.getSomethingNew();\n"
+        "s.setSomethingNew(3);\n"
+        "local m = SQModel(); m.load(\"x\"); m.setPosition(Vector3D(1, 2, 3));\n"
+        "local p = SQParticle(); p.create(\"media/image/spark.png\"); p.start(); Particle <- p.isActivle();\n"
+        "local d = SQDes(); Des <- d.encrypt(\"abc\");\n"
+        "Rand <- RandomI(3, 3); Rf <- RandomF(); W <- GetScreenWidth();\n"));
+    CHECK_EQ(env.eval("Unknown"), std::string("0"));
+    CHECK_EQ(env.eval("Particle"), std::string("true"));
+    CHECK_EQ(env.eval("Des"), std::string("abc"));
+    CHECK_EQ(env.eval("Rand"), std::string("3"));
+    CHECK_EQ(env.eval("Rf >= 0 && Rf < 1"), std::string("true"));
+    CHECK_EQ(env.eval("W"), std::string("1280"));
+    CHECK(env.host.contains("getSomethingNew"));
+}
+
+TEST(sound_commands_and_volumes) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/sound/bgm/title.ogg", bytes("OggS"), "sound", "ogg");
+    Env env(w, "sound");
+    CHECK(env.run(
+        "snd <- SQSound(); snd.create(\"media/sound/bgm/title.ogg\"); snd.setType(1); snd.addSoundGroup(2);\n"
+        "snd.setVolume(80); snd.play(true, 500);\n"
+        "snd2 <- SQSound(); snd2.create(\"media/sound/bgm/title.ogg\"); snd2.setVolume(1.0); snd2.play(false);\n"
+        "SQSoundDevice().setMasterVolume(0.5);\n"));
+    std::vector<MediaCommand> cmds = env.vm->takeMediaCommands();
+    bool load = false, play = false;
+    for (const auto &c : cmds) {
+        load |= c.op == MediaCommand::Load && c.path == "media/sound/bgm/title.ogg";
+        play |= c.op == MediaCommand::Play;
+    }
+    CHECK(load);
+    CHECK(play);
+    env.vm->tick(1.0 / 60);
+    std::vector<MediaState> early = env.vm->mediaStates();
+    for (int i = 0; i < 40; ++i) env.vm->tick(1.0 / 60);  // the 500 ms fade-in is over
+    const auto &states = env.vm->mediaStates();
+    CHECK_EQ(states.size(), size_t(2));
+    if (states.size() == 2 && early.size() == 2) {
+        const MediaState &bgm = states[0].id < states[1].id ? states[0] : states[1];
+        const MediaState &se = states[0].id < states[1].id ? states[1] : states[0];
+        const MediaState &bgmEarly = early[0].id < early[1].id ? early[0] : early[1];
+        CHECK(bgmEarly.volume < 0.1f);                 // fading in
+        CHECK(std::fabs(bgm.volume - 0.4f) < 0.01f);   // 0.8 x master 0.5
+        CHECK(std::fabs(se.volume - 0.5f) < 0.01f);    // 1.0 x master 0.5
+    }
+}
+
+TEST(touch_drives_mouse_and_right_click) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/btn.png", bytes("\x89PNG"), "image", "png", 100, 50);
+    w.addText("media/script/main.nut",
+              "Clicks <- 0; RightPush <- 0; RightRelease <- 0;\n"
+              "local app = SQApp();\n"
+              "b <- SQSprite(); b.create(\"media/image/btn.png\"); b.setPosition(Vector2D(100, 100)); b.setClickable(true);\n"
+              "while (true) {\n"
+              "  if (b.isUp()) Clicks++;\n"
+              "  local r = app.getMouseButtonStateR();\n"
+              "  if (r == MOUSE_PUSH) RightPush++;\n"
+              "  if (r == MOUSE_RELEASE) RightRelease++;\n"
+              "  Suspend();\n"
+              "}\n",
+              "script", "nut");
+    Env env(w, "touch");
+    CHECK(env.vm->start());
+    auto touch = [](int id, float x, float y, int phase) {
+        TouchPoint t;
+        t.id = id;
+        t.x = x;
+        t.y = y;
+        t.phase = phase;
+        return t;
+    };
+    env.vm->setTouches({touch(1, 150, 120, 0)});
+    env.vm->tick(1.0 / 60);
+    env.vm->setTouches({touch(1, 151, 121, 1)});
+    env.vm->tick(1.0 / 60);
+    env.vm->setTouches({touch(1, 151, 121, 3)});
+    env.vm->tick(1.0 / 60);
+    env.vm->setTouches({});
+    env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("Clicks"), std::string("1"));
+    // Two-finger gesture: the primary touch is cancelled (no click) and a right click is pulsed.
+    env.vm->setTouches({touch(2, 150, 120, 0)});
+    env.vm->tick(1.0 / 60);
+    env.vm->setTouches({touch(2, 150, 120, 2), touch(3, 300, 300, 0)});
+    env.vm->cancelPointer();
+    env.vm->tick(1.0 / 60);
+    env.vm->setTouches({touch(2, 150, 120, 3), touch(3, 300, 300, 3)});
+    env.vm->rightClick(150, 120);
+    env.vm->tick(1.0 / 60);
+    env.vm->setTouches({});
+    for (int i = 0; i < 3; ++i) env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("Clicks"), std::string("1"));
+    CHECK_EQ(env.eval("RightPush"), std::string("1"));
+    CHECK_EQ(env.eval("RightRelease"), std::string("1"));
+    CHECK_EQ(env.eval("SQApp().getTouchContactNum()"), std::string("0"));
+}
+
+TEST(vorbis_wrapper_rejects_garbage) {
+    const unsigned char junk[] = "OggS this is not vorbis";
+    CHECK(dv_open_memory(junk, sizeof(junk)) == nullptr);
+    CHECK(dv_open_memory(nullptr, 0) == nullptr);
+    CHECK_EQ(dv_channels(nullptr), 0);
+}
+
+TEST(save_sandbox_and_config) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "sandbox");
+    CHECK(env.vm->sandboxPath("../x").empty());
+    CHECK(env.vm->sandboxPath("/etc/passwd").empty());
+    CHECK(env.vm->sandboxPath("C:/Windows/x").empty());
+    CHECK(!env.vm->sandboxPath("slot/01.dat").empty());
+    CHECK(env.run("SetClearTrue(); Clear <- GetClearFlag(); SQApp().saveSystemConfig();"));
+    CHECK_EQ(env.eval("Clear"), std::string("true"));
+    CHECK(fs::exists(env.dir / "save" / "system_config.json"));
+}
+
+TEST(fixture_pak_end_to_end) {
+    const char *path = std::getenv("DIESEL_TEST_PAK");
+    if (!path || !*path) {
+        std::printf("    (omitido: define DIESEL_TEST_PAK con un SQPAK01 de fixtures/demo-diesel)\n");
+        return;
+    }
+    auto pak = std::make_shared<SQPakArchive>();
+    std::string err;
+    CHECK(pak->open(path, &err));
+    TestHost host;
+    fs::path dir = testDir("fixture");
+    DieselVM vm(pak, &host);
+    CHECK(vm.boot((dir / "save").generic_string(), (dir / "tmp").generic_string(), &err));
+    CHECK(vm.start());
+    for (int i = 0; i < 240; ++i) {
+        vm.tick(1.0 / 60);
+        MessageBoxRequest req;
+        if (vm.takeMessageBox(req)) vm.answerMessageBox(req.token, 6);
+        TouchPoint t;
+        t.x = 512;
+        t.y = 400;
+        t.phase = (i % 30 == 10) ? 0 : (i % 30 == 12 ? 3 : 2);
+        if (i % 30 >= 10 && i % 30 <= 12) vm.setTouches({t});
+        else vm.setTouches({});
+    }
+    for (const auto &l : host.lines) {
+        if (l.level == LogError) std::printf("    error del fixture: %s\n", l.text.c_str());
+    }
+    CHECK_EQ(host.errors(), 0);
+    CHECK(!vm.drawItems().empty());
+    CHECK(host.contains("demo-diesel: ok"));
+}
+
+// ------------------------------------------------------------------ runner
+
+int main(int argc, char **argv) {
+    std::string filter = argc > 1 ? argv[1] : "";
+    int ran = 0;
+    int failedTests = 0;
+    for (const auto &t : registry()) {
+        if (!filter.empty() && std::string(t.name).find(filter) == std::string::npos) continue;
+        int before = gFailures;
+        std::printf("[ RUN  ] %s\n", t.name);
+        std::fflush(stdout);
+        t.fn();
+        ++ran;
+        if (gFailures != before) {
+            ++failedTests;
+            std::printf("[ FAIL ] %s\n", t.name);
+        } else {
+            std::printf("[  OK  ] %s\n", t.name);
+        }
+        std::fflush(stdout);
+    }
+    std::printf("\nDieselCore: %d pruebas, %d comprobaciones, %d pruebas fallidas\n", ran, gChecks, failedTests);
+    return failedTests == 0 && ran > 0 ? 0 : 1;
+}

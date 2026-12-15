@@ -1,0 +1,816 @@
+// Native classes of the Diesel script API. Argument conventions (documented in
+// docs/DIESEL_ENGINE_API.md): times are milliseconds, positions canvas pixels, angles degrees,
+// colours ColorF (0..1) or 0xAARRGGBB, timed calls take the time first: move(time, x, y, accel).
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+
+#include "DieselBind.h"
+#include "DieselVM.h"
+
+namespace diesel {
+
+namespace {
+
+#define METHOD(name, ...) \
+    MethodDef { name, +[](HSQUIRRELVM v) -> SQInteger { __VA_ARGS__ } }
+#define SELF(T)          \
+    T *s = self<T>(v);   \
+    if (!s) return 0;    \
+    Args a(v);           \
+    (void)a
+
+DieselVM *D(HSQUIRRELVM v) { return DieselVM::from(v); }
+
+float normVolume(float v) {
+    if (v > 1.0f) v = v <= 100.0f ? v / 100.0f : v / 255.0f;
+    return std::max(0.0f, std::min(1.0f, v));
+}
+
+float normAlpha(float v) {
+    if (v > 1.0f) v /= 255.0f;
+    return std::max(0.0f, std::min(1.0f, v));
+}
+
+// ------------------------------------------------------------ SQObjectBase
+
+std::vector<MethodDef> objectBaseMethods() {
+    return {
+        METHOD("setLock", SELF(DObject); s->lock = a.flag(0, true); return 0;),
+        METHOD("getLock", SELF(DObject); return retBool(v, s->lock);),
+        METHOD("setDisused", SELF(DObject); s->disused = a.flag(0, true); return 0;),
+        METHOD("getDisused", SELF(DObject); return retBool(v, s->disused);),
+        METHOD("setPriority", SELF(DObject); s->priority = a.integer(0); return 0;),
+        METHOD("getPriority", SELF(DObject); return retInt(v, s->priority);),
+        METHOD("setErase", SELF(DObject); s->erase = a.flag(0, true); return 0;),
+        METHOD("getErase", SELF(DObject); return retBool(v, s->erase);),
+        METHOD("setHidable", SELF(DObject); s->hidable = a.flag(0, true); return 0;),
+        METHOD("getHidable", SELF(DObject); return retBool(v, s->hidable);),
+        METHOD("setTimeScale", SELF(DObject); s->timeScale = std::max(0.0f, a.num(0, 1)); return 0;),
+        METHOD("getTimeScale", SELF(DObject); return retFloat(v, s->timeScale);),
+        METHOD("getObjectId", SELF(DObject); return retInt(v, static_cast<int>(s->id));),
+    };
+}
+
+// ------------------------------------------------------------ SQRendererBase
+
+// Timed call with time first; also accepts (vector, time, accel) and (x, y, time) when the last
+// number is clearly a duration (> 10 and the call has exactly three numbers).
+void timedPair(const Args &a, double &time, float &x, float &y, float &accel) {
+    if (a.kind(0) == OT_INSTANCE || a.kind(0) == OT_TABLE || a.kind(0) == OT_ARRAY) {
+        a.vec2(0, x, y);
+        time = a.num(1);
+        accel = a.num(2);
+        return;
+    }
+    time = a.num(0);
+    x = a.num(1, x);
+    y = a.num(2, y);
+    accel = a.num(3);
+}
+
+void effect(Renderable *s, const Args &a, int index, float scale = 1.0f) {
+    s->setEffect(index, a.num(0) * scale, a.num(1), a.num(2));
+}
+
+std::vector<MethodDef> rendererMethods() {
+    return {
+        METHOD("setPosition", SELF(Renderable); float x = s->x, y = s->y; a.vec2(0, x, y); s->moveTw.active = false;
+               s->x = x; s->y = y; return 0;),
+        METHOD("getPosition", SELF(Renderable); return retVec2(v, s->x, s->y);),
+        METHOD("setX", SELF(Renderable); s->x = a.num(0); return 0;),
+        METHOD("setY", SELF(Renderable); s->y = a.num(0); return 0;),
+        METHOD("getX", SELF(Renderable); return retFloat(v, s->x);),
+        METHOD("getY", SELF(Renderable); return retFloat(v, s->y);),
+        METHOD("setZ", SELF(Renderable); s->z = a.num(0); return 0;),
+        METHOD("getZ", SELF(Renderable); return retFloat(v, s->z);),
+        METHOD("move", SELF(Renderable); double t; float x = s->x, y = s->y, acc; timedPair(a, t, x, y, acc);
+               float from[2] = {s->x, s->y}, to[2] = {x, y}; s->pathTw.active = false;
+               if (t <= 0) { s->moveTw.active = false; s->x = x; s->y = y; } else s->moveTw.start(2, from, to, t, acc);
+               return 0;),
+        METHOD("move3D", SELF(Renderable); double t = a.num(0); float to[3] = {a.num(1, s->x), a.num(2, s->y), a.num(3, s->z)};
+               float from[3] = {s->x, s->y, s->z}; s->z = to[2]; (void)from;
+               float f2[2] = {s->x, s->y}, t2[2] = {to[0], to[1]};
+               if (t <= 0) { s->x = to[0]; s->y = to[1]; } else s->moveTw.start(2, f2, t2, t, a.num(4)); return 0;),
+        METHOD("moveVertex", SELF(Renderable); (void)s; return 0;),
+        METHOD("fade", SELF(Renderable); double t = a.num(0); float to = normAlpha(a.num(1, 1)); float from = s->alpha;
+               if (t <= 0) { s->fadeTw.active = false; s->alpha = to; } else s->fadeTw.start(1, &from, &to, t, a.num(2));
+               return 0;),
+        METHOD("setAlpha", SELF(Renderable); s->fadeTw.active = false; s->alpha = normAlpha(a.num(0, 1)); return 0;),
+        METHOD("getAlpha", SELF(Renderable); return retFloat(v, s->alpha);),
+        METHOD("scale", SELF(Renderable); double t = a.num(0); float sx = a.num(1, 1); float sy = a.has(2) ? a.num(2) : sx;
+               float from[2] = {s->scaleX, s->scaleY}, to[2] = {sx, sy};
+               if (t <= 0) { s->scaleTw.active = false; s->scaleX = sx; s->scaleY = sy; } else s->scaleTw.start(2, from, to, t, a.num(3));
+               return 0;),
+        METHOD("setScale", SELF(Renderable); float sx = a.num(0, 1); float sy = a.has(1) ? a.num(1) : sx;
+               if (a.kind(0) == OT_INSTANCE || a.kind(0) == OT_TABLE) a.vec2(0, sx, sy);
+               s->scaleTw.active = false; s->scaleX = sx; s->scaleY = sy; return 0;),
+        METHOD("getScale", SELF(Renderable); return retVec2(v, s->scaleX, s->scaleY);),
+        METHOD("rotate", SELF(Renderable); double t = a.num(0); float to = a.num(1), from = s->rotation;
+               if (t <= 0) { s->rotateTw.active = false; s->rotation = to; } else s->rotateTw.start(1, &from, &to, t, a.num(2));
+               return 0;),
+        METHOD("setRotation", SELF(Renderable); s->rotateTw.active = false; s->rotation = a.num(0); return 0;),
+        METHOD("getRotation", SELF(Renderable); return retFloat(v, s->rotation);),
+        METHOD("shake", SELF(Renderable); float z = 0, o = 1; s->shakeAmpX = a.num(1, 8); s->shakeAmpY = a.num(2, s->shakeAmpX);
+               s->shakeRandom = false; s->shakeTw.start(1, &z, &o, a.num(0, 500), 0, a.flag(3) ? 1 : 0); return 0;),
+        METHOD("randomShake", SELF(Renderable); float z = 0, o = 1; s->shakeAmpX = a.num(1, 8); s->shakeAmpY = a.num(2, s->shakeAmpX);
+               s->shakeRandom = true; s->shakeTw.start(1, &z, &o, a.num(0, 500), 0, a.flag(3) ? 1 : 0); return 0;),
+        METHOD("stopShake", SELF(Renderable); s->shakeTw.active = false; s->shakeOffX = s->shakeOffY = 0; return 0;),
+        METHOD("scroll", SELF(Renderable); double t; float u = s->uvX, w = s->uvY, acc; timedPair(a, t, u, w, acc);
+               float from[2] = {s->uvX, s->uvY}, to[2] = {u, w};
+               if (t <= 0) { s->uvX = u; s->uvY = w; } else s->scrollTw.start(2, from, to, t, acc, a.flag(4) ? 1 : 0); return 0;),
+        METHOD("setUVOffset", SELF(Renderable); float u = s->uvX, w = s->uvY; a.vec2(0, u, w); s->scrollTw.active = false;
+               s->uvX = u; s->uvY = w; return 0;),
+        METHOD("getUVOffset", SELF(Renderable); return retVec2(v, s->uvX, s->uvY);),
+        METHOD("setCenter", SELF(Renderable); float x = s->centerX, y = s->centerY; a.vec2(0, x, y); s->centerX = x; s->centerY = y; return 0;),
+        METHOD("getCenter", SELF(Renderable); return retVec2(v, s->centerX, s->centerY);),
+        METHOD("setPivot", SELF(Renderable); float x = s->centerX, y = s->centerY; a.vec2(0, x, y); s->centerX = x; s->centerY = y; return 0;),
+        METHOD("getPivot", SELF(Renderable); return retVec2(v, s->centerX, s->centerY);),
+        METHOD("getSize", SELF(Renderable); if (auto *t = dynamic_cast<TextObj *>(s)) { if (t->dirty) t->layout(); }
+               return retVec2(v, s->width, s->height);),
+        METHOD("getWidth", SELF(Renderable); return retFloat(v, s->width);),
+        METHOD("getHeight", SELF(Renderable); return retFloat(v, s->height);),
+        METHOD("setSize", SELF(Renderable); float w = s->width, h = s->height; a.vec2(0, w, h); s->width = w; s->height = h; return 0;),
+        METHOD("setBlendMode", SELF(Renderable); s->blend = std::max(0, std::min(4, a.integer(0))); return 0;),
+        METHOD("getBlendMode", SELF(Renderable); return retInt(v, s->blend);),
+        METHOD("setColor", SELF(Renderable); float c[4] = {s->colorR, s->colorG, s->colorB, s->alpha};
+               if (!a.color(0, c)) return 0; double t = a.num(1);
+               if (t > 0) { float from[3] = {s->colorR, s->colorG, s->colorB}; s->colorTw.start(3, from, c, t, a.num(2)); }
+               else { s->colorTw.active = false; s->colorR = c[0]; s->colorG = c[1]; s->colorB = c[2]; }
+               if (a.kind(0) != OT_INTEGER || static_cast<unsigned>(a.integer(0)) > 0xFFFFFFu) s->alpha = c[3];
+               return 0;),
+        METHOD("getColor", SELF(Renderable); return retColor(v, s->colorR, s->colorG, s->colorB, s->alpha);),
+        METHOD("setVisible", SELF(Renderable); s->visible = a.flag(0, true); return 0;),
+        METHOD("getVisible", SELF(Renderable); return retBool(v, s->visible);),
+        METHOD("isVisible", SELF(Renderable); return retBool(v, s->visible);),
+        METHOD("resetBezier", SELF(Renderable); s->pathPoints.clear(); s->pathMode = 0; s->pathTw.active = false; return 0;),
+        METHOD("setBezier", SELF(Renderable); float x = 0, y = 0; a.vec2(a.count() >= 3 ? 1 : 0, x, y);
+               s->pathPoints.push_back(x); s->pathPoints.push_back(y); s->pathMode = 0; return 0;),
+        METHOD("beginBezier", SELF(Renderable); s->pathPoints.insert(s->pathPoints.begin(), {s->x, s->y}); s->pathMode = 0;
+               float z = 0, o = 1; s->moveTw.active = false; s->pathTw.start(1, &z, &o, a.num(0, 1000), a.num(1)); return 0;),
+        METHOD("resetSpline", SELF(Renderable); s->pathPoints.clear(); s->pathMode = 1; s->pathTw.active = false; return 0;),
+        METHOD("setSpline", SELF(Renderable); float x = 0, y = 0; a.vec2(a.count() >= 3 ? 1 : 0, x, y);
+               s->pathPoints.push_back(x); s->pathPoints.push_back(y); s->pathMode = 1; return 0;),
+        METHOD("beginSpline", SELF(Renderable); s->pathPoints.insert(s->pathPoints.begin(), {s->x, s->y}); s->pathMode = 1;
+               float z = 0, o = 1; s->moveTw.active = false; s->pathTw.start(1, &z, &o, a.num(0, 1000), a.num(1)); return 0;),
+        METHOD("setActionCompatibleMode", SELF(Renderable); s->actionCompatible = a.flag(0, true); return 0;),
+        // 2D effects: value first, optional time and acceleration.
+        METHOD("setBlur", SELF(Renderable); effect(s, a, FX_BLUR); return 0;),
+        METHOD("setBlurMode", SELF(Renderable); (void)s; return 0;),
+        METHOD("setRadialBlur", SELF(Renderable); effect(s, a, FX_RADIAL_BLUR); return 0;),
+        METHOD("setDirectionalBlur", SELF(Renderable); s->setEffect(FX_DIR_BLUR, a.num(0), a.num(2), a.num(3));
+               s->fx[FX_DIR_ANGLE] = a.num(1); return 0;),
+        METHOD("setColorBalance", SELF(Renderable); float c[4] = {0, 0, 0, 1};
+               if (a.kind(0) == OT_INSTANCE || a.kind(0) == OT_TABLE) { a.color(0, c); double t = a.num(1);
+                   s->setEffect(FX_BALANCE_R, c[0], t); s->setEffect(FX_BALANCE_G, c[1], t); s->setEffect(FX_BALANCE_B, c[2], t); }
+               else { double t = a.num(3); s->setEffect(FX_BALANCE_R, a.num(0), t); s->setEffect(FX_BALANCE_G, a.num(1), t);
+                   s->setEffect(FX_BALANCE_B, a.num(2), t); }
+               return 0;),
+        METHOD("setHue", SELF(Renderable); effect(s, a, FX_HUE); return 0;),
+        METHOD("setSaturation", SELF(Renderable); effect(s, a, FX_SATURATION); return 0;),
+        METHOD("setBrightness", SELF(Renderable); effect(s, a, FX_BRIGHTNESS); return 0;),
+        METHOD("setGlow", SELF(Renderable); effect(s, a, FX_GLOW); return 0;),
+        METHOD("setLevel", SELF(Renderable); double t = a.num(3); s->setEffect(FX_LEVEL_LOW, a.num(0), t);
+               s->setEffect(FX_LEVEL_HIGH, a.num(1, 1), t); s->setEffect(FX_LEVEL_GAMMA, a.num(2, 1), t); return 0;),
+        METHOD("setNegaposiPower", SELF(Renderable); effect(s, a, FX_NEGAPOSI); return 0;),
+        METHOD("setMonochromePower", SELF(Renderable); effect(s, a, FX_MONOCHROME); return 0;),
+        METHOD("setSepiaPower", SELF(Renderable); effect(s, a, FX_SEPIA); return 0;),
+        METHOD("setShadingParameter", SELF(Renderable); float c[4] = {0, 0, 0, 1}; a.color(0, c);
+               s->fx[FX_SHADE_R] = c[0]; s->fx[FX_SHADE_G] = c[1]; s->fx[FX_SHADE_B] = c[2]; return 0;),
+        METHOD("setShadingPower", SELF(Renderable); effect(s, a, FX_SHADING); return 0;),
+        METHOD("setRipple", SELF(Renderable); s->fx[FX_RIPPLE_AMP] = a.num(0); s->fx[FX_RIPPLE_FREQ] = a.num(1, 4);
+               s->rippleSpeed = a.num(2, 3.0f); return 0;),
+        METHOD("setRaster", SELF(Renderable); s->fx[FX_RASTER_AMP] = a.num(0); s->fx[FX_RASTER_FREQ] = a.num(1, 4);
+               s->rasterSpeed = a.num(2, 3.0f); return 0;),
+        METHOD("setLens", SELF(Renderable); effect(s, a, FX_LENS); return 0;),
+        METHOD("setTextureFiltering", SELF(Renderable); s->filtering = a.integer(0, 1) ? 1 : 0; return 0;),
+        // Interaction
+        METHOD("setClickable", SELF(Renderable); s->clickable = a.flag(0, true); return 0;),
+        METHOD("getClickable", SELF(Renderable); return retBool(v, s->clickable);),
+        METHOD("setChangeCursor", SELF(Renderable); s->changeCursor = a.flag(0, true); return 0;),
+        METHOD("isOver", SELF(Renderable); return retBool(v, s->over);),
+        METHOD("isDown", SELF(Renderable); return retBool(v, s->down);),
+        METHOD("isUp", SELF(Renderable); return retBool(v, s->up);),
+        METHOD("hitTest", SELF(Renderable); float x = 0, y = 0; a.vec2(0, x, y); return retBool(v, s->hitTest(x, y));),
+        METHOD("isMoving", SELF(Renderable); return retBool(v, s->moveTw.active || s->pathTw.active);),
+        METHOD("isFading", SELF(Renderable); return retBool(v, s->fadeTw.active);),
+        METHOD("isScaling", SELF(Renderable); return retBool(v, s->scaleTw.active);),
+        METHOD("isRotating", SELF(Renderable); return retBool(v, s->rotateTw.active);),
+        METHOD("isShaking", SELF(Renderable); return retBool(v, s->shakeTw.active);),
+        METHOD("isScrolling", SELF(Renderable); return retBool(v, s->scrollTw.active);),
+        METHOD("isAction", SELF(Renderable); return retBool(v, s->moveTw.active || s->fadeTw.active || s->scaleTw.active ||
+                                                                 s->rotateTw.active || s->shakeTw.active || s->pathTw.active ||
+                                                                 s->colorTw.active || s->scrollTw.active);),
+        METHOD("stopAction", SELF(Renderable); for (Tween *t : {&s->moveTw, &s->fadeTw, &s->scaleTw, &s->rotateTw, &s->colorTw,
+                                                                 &s->scrollTw, &s->pathTw}) { if (t->active) { float val[4]; t->finish();
+                                                                 (void)val; } } s->shakeTw.active = false; s->shakeOffX = s->shakeOffY = 0;
+               return 0;),
+    };
+}
+
+// ------------------------------------------------------------ SQSprite
+
+SpriteObj *spriteArg(HSQUIRRELVM v, SQInteger idx) { return dynamic_cast<SpriteObj *>(objectAt(v, idx)); }
+
+std::vector<MethodDef> spriteMethods() {
+    return {
+        METHOD("create", SELF(SpriteObj); if (a.kind(0) != OT_STRING) { s->kind = SpriteObj::Empty; float w = a.num(0), h = a.num(1);
+                   s->width = w; s->height = h; return retBool(v, true); }
+               return retBool(v, s->loadImage(a.str(0)));),
+        METHOD("createSubresource", SELF(SpriteObj); bool ok = s->loadImage(a.str(0)); float x = 0, y = 0, w = s->width, h = s->height;
+               a.rect(1, x, y, w, h); s->srcX = x; s->srcY = y; s->srcW = w; s->srcH = h; s->width = w; s->height = h;
+               return retBool(v, ok);),
+        METHOD("createColor", SELF(SpriteObj); s->kind = SpriteObj::ColorFill; float w = static_cast<float>(D(v)->screenWidth()),
+               h = static_cast<float>(D(v)->screenHeight()); int ci = 2;
+               if (a.kind(0) == OT_INSTANCE || a.kind(0) == OT_TABLE) { a.vec2(0, w, h); ci = 1; } else if (a.has(0)) { w = a.num(0); h = a.num(1, h); }
+               float c[4] = {1, 1, 1, 1}; a.color(ci, c); s->fillR = c[0]; s->fillG = c[1]; s->fillB = c[2]; s->fillA = c[3];
+               s->width = w; s->height = h; return retBool(v, true);),
+        METHOD("createScreen", SELF(SpriteObj); s->kind = SpriteObj::Screen; s->width = static_cast<float>(D(v)->screenWidth());
+               s->height = static_cast<float>(D(v)->screenHeight()); s->srcW = s->width; s->srcH = s->height;
+               s->screenVersion = D(v)->nextScreenVersion(); return retBool(v, true);),
+        METHOD("createScene", SELF(SpriteObj); s->kind = SpriteObj::Scene; s->width = a.num(1, static_cast<float>(D(v)->screenWidth()));
+               s->height = a.num(2, static_cast<float>(D(v)->screenHeight())); if (DObject *o = objectAt(v, 2)) s->sceneId = o->id;
+               return retBool(v, true);),
+        METHOD("createMovie", SELF(SpriteObj); const SQPakEntry *e = D(v)->archive().find(a.str(0)); s->kind = SpriteObj::Movie;
+               s->texture = e ? e->key : SQPakArchive::normalize(a.str(0)); s->movieLoop = a.flag(1, false);
+               s->width = static_cast<float>(D(v)->screenWidth()); s->height = static_cast<float>(D(v)->screenHeight());
+               s->srcW = s->width; s->srcH = s->height;
+               MediaCommand c; c.op = MediaCommand::Load; c.movie = true; c.id = s->id; c.path = s->texture; D(v)->queueMedia(c);
+               if (!e) D(v)->log(LogWarning, "vídeo no encontrado: " + a.str(0));
+               return retBool(v, e != nullptr);),
+        METHOD("setMask", SELF(SpriteObj); s->maskTexture.clear(); s->maskSprite = 0;
+               if (a.kind(0) == OT_STRING) s->maskTexture = SQPakArchive::normalize(a.str(0));
+               else if (DObject *o = objectAt(v, 2)) { if (auto *g = dynamic_cast<GenericObj *>(o)) s->maskTexture = g->props["texture"];
+                   else s->maskSprite = o->id; }
+               return 0;),
+        METHOD("setSurface", SELF(SpriteObj); if (a.kind(0) == OT_STRING) return retBool(v, s->loadImage(a.str(0)));
+               if (auto *o = spriteArg(v, 2)) { s->texture = o->texture; s->kind = o->kind; s->srcX = o->srcX; s->srcY = o->srcY;
+                   s->srcW = o->srcW; s->srcH = o->srcH; s->width = o->width; s->height = o->height; }
+               return retBool(v, true);),
+        METHOD("setDisplacementMap", SELF(SpriteObj); s->displacementMap.clear();
+               if (a.kind(0) == OT_STRING) { s->displacementMap = SQPakArchive::normalize(a.str(0)); s->fx[FX_DISPLACEMENT] = a.num(1, 8); }
+               else if (auto *g = dynamic_cast<GenericObj *>(objectAt(v, 2))) { s->displacementMap = g->props["texture"];
+                   s->fx[FX_DISPLACEMENT] = static_cast<float>(std::atof(g->props["strength"].c_str())); if (a.has(1)) s->fx[FX_DISPLACEMENT] = a.num(1); }
+               return 0;),
+        METHOD("setDiffuseOnly", SELF(SpriteObj); s->diffuseOnly = a.flag(0, true); return 0;),
+        METHOD("setCapture", SELF(SpriteObj); s->capture = a.flag(0, true); return 0;),
+        METHOD("setCopyTarget", SELF(SpriteObj); DObject *o = objectAt(v, 2); s->copyTarget = o ? o->id : 0; return 0;),
+        METHOD("setCaptureTarget", SELF(SpriteObj); DObject *o = objectAt(v, 2); s->captureTarget = o ? o->id : 0; return 0;),
+        METHOD("setDelayRendering", SELF(SpriteObj); s->delayRendering = a.flag(0, true); return 0;),
+        METHOD("isDelayedRendering", SELF(SpriteObj); return retBool(v, s->delayRendering);),
+        METHOD("clear", SELF(SpriteObj); if (s->kind == SpriteObj::Movie) { MediaCommand c; c.op = MediaCommand::Unload; c.movie = true;
+                   c.id = s->id; D(v)->queueMedia(c); }
+               s->kind = SpriteObj::Empty; s->texture.clear(); s->width = s->height = 0; s->maskTexture.clear(); s->rule.clear();
+               s->splitCols = s->splitRows = 0; s->splitActions.clear(); return 0;),
+        METHOD("transition", SELF(SpriteObj); int t0 = a.kind(0) == OT_STRING ? 1 : 0; int r0 = t0 ? 0 : 1;
+               s->rule = a.kind(r0) == OT_STRING ? SQPakArchive::normalize(a.str(r0)) : std::string();
+               if (!s->rule.empty() && !D(v)->archive().contains(s->rule)) { const SQPakEntry *e = nullptr;
+                   for (const char *ext : {".png", ".webp", ".bmp", ".jpg"}) { e = D(v)->archive().find(s->rule + ext); if (e) break; }
+                   if (e) s->rule = e->key; }
+               s->ruleVague = std::max(0.0f, std::min(1.0f, a.num(2) > 1 ? a.num(2) / 255.0f : a.num(2)));
+               s->ruleReverse = a.flag(3, false); float z = 0, o = 1; double time = a.num(t0, 500);
+               s->transitionProgress = 0; s->transitionTw.start(1, &z, &o, time, a.num(4));
+               if (time <= 0) s->transitionProgress = 1; return 0;),
+        METHOD("isTransition", SELF(SpriteObj); return retBool(v, s->transitionTw.active);),
+        METHOD("splitFace", SELF(SpriteObj); s->splitCols = std::max(0, a.integer(0)); s->splitRows = std::max(0, a.integer(1, s->splitCols));
+               s->splitActions.clear(); s->splitElapsed = -1; return 0;),
+        METHOD("clearSplitAction", SELF(SpriteObj); s->splitActions.clear(); s->splitElapsed = -1; return 0;),
+        METHOD("pushSplitAction", SELF(SpriteObj); SpriteObj::SplitAction act; act.delayMs = a.num(0); act.timeMs = a.num(1, 500);
+               act.dx = a.num(2); act.dy = a.num(3); act.alpha = normAlpha(a.num(4, 0)); act.scale = a.num(5, 1);
+               act.rotation = a.num(6); act.accel = a.num(7); s->splitActions.push_back(act); return 0;),
+        METHOD("beginSplitAction", SELF(SpriteObj); s->splitElapsed = 0; return 0;),
+        METHOD("isSplitAction", SELF(SpriteObj); if (s->splitElapsed < 0) return retBool(v, false);
+               double end = 0; size_t n = static_cast<size_t>(std::max(1, s->splitCols * s->splitRows));
+               for (auto &act : s->splitActions) end = std::max(end, act.delayMs * (s->splitActions.size() == 1 ? n : 1) + act.timeMs);
+               return retBool(v, s->splitElapsed < end);),
+        // Movie playback (createMovie)
+        METHOD("play", SELF(SpriteObj); if (s->kind != SpriteObj::Movie) return 0; if (a.has(0)) s->movieLoop = a.flag(0);
+               s->moviePlaying = true; s->moviePaused = false; s->movieFinished = false;
+               MediaCommand c; c.op = MediaCommand::Play; c.movie = true; c.id = s->id; c.path = s->texture; D(v)->queueMedia(c); return 0;),
+        METHOD("stop", SELF(SpriteObj); if (s->kind != SpriteObj::Movie) return 0; s->moviePlaying = false; s->moviePaused = false;
+               MediaCommand c; c.op = MediaCommand::Stop; c.movie = true; c.id = s->id; D(v)->queueMedia(c); return 0;),
+        METHOD("pause", SELF(SpriteObj); if (s->kind != SpriteObj::Movie || !s->moviePlaying) return 0; s->moviePaused = true;
+               MediaCommand c; c.op = MediaCommand::Pause; c.movie = true; c.id = s->id; D(v)->queueMedia(c); return 0;),
+        METHOD("onResume", SELF(SpriteObj); if (s->kind != SpriteObj::Movie || !s->moviePaused) return 0; s->moviePaused = false;
+               MediaCommand c; c.op = MediaCommand::Resume; c.movie = true; c.id = s->id; D(v)->queueMedia(c); return 0;),
+        METHOD("setVolume", SELF(SpriteObj); s->movieVolume = normVolume(a.num(0, 1)); return 0;),
+        METHOD("getVolume", SELF(SpriteObj); return retFloat(v, s->movieVolume);),
+        METHOD("setLoop", SELF(SpriteObj); s->movieLoop = a.flag(0, true); return 0;),
+        METHOD("isPlaying", SELF(SpriteObj); return retBool(v, s->moviePlaying && !s->moviePaused);),
+        METHOD("isPaused", SELF(SpriteObj); return retBool(v, s->moviePaused);),
+        METHOD("getDurationTime", SELF(SpriteObj); return retInt(v, static_cast<int>(s->moviePosMs));),
+        METHOD("getRemainTime", SELF(SpriteObj); return retInt(v, static_cast<int>(std::max(0.0, s->movieDurMs - s->moviePosMs)));),
+        METHOD("getTotalTime", SELF(SpriteObj); return retInt(v, static_cast<int>(s->movieDurMs));),
+        METHOD("addSoundGroup", SELF(SpriteObj); (void)s; return 0;),
+        METHOD("getTexturePath", SELF(SpriteObj); return retString(v, s->texture);),
+    };
+}
+
+std::vector<MethodDef> renderTargetMethods() {
+    return {
+        METHOD("create", SELF(SpriteObj); s->kind = SpriteObj::RenderTarget; float w = static_cast<float>(D(v)->screenWidth()),
+               h = static_cast<float>(D(v)->screenHeight()); if (a.has(0)) a.vec2(0, w, h); s->width = w; s->height = h; return retBool(v, true);),
+    };
+}
+
+// ------------------------------------------------------------ SQText
+
+int glyphIndexByOrder(TextObj *t, int index, bool ruby) {
+    if (t->dirty) t->layout();
+    int n = 0;
+    for (size_t i = 0; i < t->glyphs.size(); ++i) {
+        if (t->glyphs[i].ruby != ruby) continue;
+        if (n == index) return static_cast<int>(i);
+        ++n;
+    }
+    return -1;
+}
+
+void charEffect(CharEffect &fx, const Args &a, int kindOf) {
+    fx.enabled = true;
+    fx.timeMs = a.num(0, 300);
+    switch (kindOf) {
+        case 0: fx.fromAlpha = normAlpha(a.num(1, 0)); fx.accel = a.num(2); break;
+        case 1: fx.dx = a.num(1); fx.dy = a.num(2); fx.accel = a.num(3); break;
+        case 2: fx.fromScale = a.num(1, 0); fx.accel = a.num(2); break;
+        case 3: fx.fromRotation = a.num(1); fx.accel = a.num(2); break;
+        case 4: fx.shake = a.num(1, 4); fx.random = false; break;
+        case 5: fx.shake = a.num(1, 4); fx.random = true; break;
+    }
+}
+
+std::vector<MethodDef> textMethods() {
+    return {
+        METHOD("create", SELF(TextObj); if (a.kind(0) == OT_STRING) s->fontName = a.str(0); if (a.has(1)) s->fontSize = a.num(1);
+               if (a.has(2)) s->fieldW = a.num(2); if (a.has(3)) s->fieldH = a.num(3); s->dirty = true; return retBool(v, true);),
+        METHOD("initialize", SELF(TextObj); s->clear(); if (a.kind(0) == OT_STRING) s->fontName = a.str(0); if (a.has(1)) s->fontSize = a.num(1);
+               return retBool(v, true);),
+        METHOD("print", SELF(TextObj); s->print(a.str(0), a.flag(1, false)); s->typeAll = true; s->typing = false; return 0;),
+        METHOD("clear", SELF(TextObj); s->clear(); return 0;),
+        METHOD("setField", SELF(TextObj); float w = s->fieldW, h = s->fieldH; a.vec2(0, w, h); s->fieldW = w; s->fieldH = h;
+               if (a.count() >= 3) s->fieldType = a.integer(2); s->dirty = true; return 0;),
+        METHOD("getFieldSize", SELF(TextObj); return retVec2(v, s->fieldW, s->fieldH);),
+        METHOD("getFieldType", SELF(TextObj); return retInt(v, s->fieldType);),
+        METHOD("setPitchSpace", SELF(TextObj); s->pitch = a.num(0); s->dirty = true; return 0;),
+        METHOD("setRowSpace", SELF(TextObj); s->rowSpace = a.num(0); s->dirty = true; return 0;),
+        METHOD("setRubyOffset", SELF(TextObj); s->rubyOffset = a.num(0); s->dirty = true; return 0;),
+        METHOD("setRubyMarginRate", SELF(TextObj); s->rubyMarginRate = a.num(0); s->dirty = true; return 0;),
+        METHOD("setFont", SELF(TextObj); s->fontName = a.str(0); if (a.has(1)) s->fontSize = a.num(1); s->dirty = true; return 0;),
+        METHOD("setFontSize", SELF(TextObj); s->fontSize = a.num(0, s->fontSize); s->dirty = true; return 0;),
+        METHOD("setRubyFont", SELF(TextObj); s->rubyFontName = a.str(0); if (a.has(1)) s->rubyFontSize = a.num(1); s->dirty = true; return 0;),
+        METHOD("setShadow", SELF(TextObj); s->shadow = a.flag(0, true); if (a.has(1)) s->shadowDX = a.num(1); if (a.has(2)) s->shadowDY = a.num(2);
+               return 0;),
+        METHOD("setShadowShadingParameter", SELF(TextObj); s->shadowShading = a.num(0); return 0;),
+        METHOD("setFontColor", SELF(TextObj); float c[4] = {s->fontR, s->fontG, s->fontB, s->fontA}; a.color(0, c);
+               s->fontR = c[0]; s->fontG = c[1]; s->fontB = c[2]; s->fontA = c[3]; s->dirty = true; return 0;),
+        METHOD("setCharacterColor", SELF(TextObj); float c[4] = {s->fontR, s->fontG, s->fontB, s->fontA}; a.color(1, c);
+               s->charColors[a.integer(0)] = std::vector<float>(c, c + 4); s->dirty = true; return 0;),
+        METHOD("setRubyColor", SELF(TextObj); float c[4] = {s->rubyR, s->rubyG, s->rubyB, s->rubyA}; a.color(0, c);
+               s->rubyR = c[0]; s->rubyG = c[1]; s->rubyB = c[2]; s->rubyA = c[3]; s->dirty = true; return 0;),
+        METHOD("setShadowColor", SELF(TextObj); float c[4] = {s->shadowR, s->shadowG, s->shadowB, s->shadowA}; a.color(0, c);
+               s->shadowR = c[0]; s->shadowG = c[1]; s->shadowB = c[2]; s->shadowA = c[3]; return 0;),
+        METHOD("beginType", SELF(TextObj); if (s->dirty) s->layout(); s->typing = true; s->typeAll = false; s->typeElapsed = 0; return 0;),
+        METHOD("resetType", SELF(TextObj); s->typing = false; s->typeAll = false; s->typeElapsed = 0; return 0;),
+        METHOD("pushAll", SELF(TextObj); s->typing = false; s->typeAll = true; return 0;),
+        METHOD("isTyping", SELF(TextObj); return retBool(v, s->isTyping());),
+        METHOD("setTypingSpeed", SELF(TextObj); s->typingSpeed = std::max(0.0f, a.num(0, 40)); return 0;),
+        METHOD("setMinTypingTime", SELF(TextObj); s->minTypingTime = a.num(0); return 0;),
+        METHOD("setMaxTypingTime", SELF(TextObj); s->maxTypingTime = a.num(0); return 0;),
+        METHOD("setTypingThreshold", SELF(TextObj); s->typingThreshold = a.num(0); return 0;),
+        METHOD("getString", SELF(TextObj); return retString(v, s->plainString());),
+        METHOD("getLength", SELF(TextObj); if (s->dirty) s->layout(); return retInt(v, s->glyphCount);),
+        METHOD("getVisibleLength", SELF(TextObj); if (s->dirty) s->layout(); return retInt(v, s->visibleCount());),
+        METHOD("getCharacterRect", SELF(TextObj); int i = glyphIndexByOrder(s, a.integer(0), false);
+               if (i < 0) return retRect(v, 0, 0, 0, 0); const Glyph &g = s->glyphs[static_cast<size_t>(i)];
+               return retRect(v, s->x + g.x, s->y + g.y, g.w, g.h);),
+        METHOD("getRubyRect", SELF(TextObj); int i = glyphIndexByOrder(s, a.integer(0), true);
+               if (i < 0) return retRect(v, 0, 0, 0, 0); const Glyph &g = s->glyphs[static_cast<size_t>(i)];
+               return retRect(v, s->x + g.x, s->y + g.y, g.w, g.h);),
+        METHOD("fadeCharacter", SELF(TextObj); charEffect(s->charFx, a, 0); return 0;),
+        METHOD("moveCharacter", SELF(TextObj); charEffect(s->charFx, a, 1); return 0;),
+        METHOD("scaleCharacter", SELF(TextObj); charEffect(s->charFx, a, 2); return 0;),
+        METHOD("rotateCharacter", SELF(TextObj); charEffect(s->charFx, a, 3); return 0;),
+        METHOD("shakeCharacter", SELF(TextObj); charEffect(s->charFx, a, 4); return 0;),
+        METHOD("randomShakeCharacter", SELF(TextObj); charEffect(s->charFx, a, 5); return 0;),
+        METHOD("fadeRuby", SELF(TextObj); charEffect(s->rubyFx, a, 0); return 0;),
+        METHOD("moveRuby", SELF(TextObj); charEffect(s->rubyFx, a, 1); return 0;),
+        METHOD("scaleRuby", SELF(TextObj); charEffect(s->rubyFx, a, 2); return 0;),
+        METHOD("rotateRuby", SELF(TextObj); charEffect(s->rubyFx, a, 3); return 0;),
+        METHOD("shakeRuby", SELF(TextObj); charEffect(s->rubyFx, a, 4); return 0;),
+        METHOD("randomShakeRuby", SELF(TextObj); charEffect(s->rubyFx, a, 5); return 0;),
+        METHOD("resetCharacterAction", SELF(TextObj); s->charFx = CharEffect(); s->rubyFx = CharEffect(); return 0;),
+        METHOD("getCharacterTimer", SELF(TextObj); double total = s->totalTypeTime() + s->charFx.timeMs;
+               return retInt(v, static_cast<int>(std::max(0.0, total - s->typeElapsed)));),
+        METHOD("setCharacterTimer", SELF(TextObj); s->typeElapsed = a.num(0); return 0;),
+    };
+}
+
+// ------------------------------------------------------------ SQSound / SQSound3D / SQSoundDevice
+
+std::vector<MethodDef> soundMethods() {
+    return {
+        METHOD("create", SELF(SoundObj); if (a.kind(0) == OT_STRING) return retBool(v, s->load(a.str(0))); return retBool(v, true);),
+        METHOD("load", SELF(SoundObj); return retBool(v, s->load(a.str(0)));),
+        METHOD("play", SELF(SoundObj); if (a.kind(0) == OT_BOOL) { s->loop = a.flag(0); s->play(a.num(1)); }
+               else { if (a.has(1)) s->loop = a.flag(1); s->play(a.num(0)); } return 0;),
+        METHOD("stop", SELF(SoundObj); s->stop(a.num(0)); return 0;),
+        METHOD("pause", SELF(SoundObj); if (!s->playing) return 0; s->paused = true; MediaCommand c; c.op = MediaCommand::Pause; c.id = s->id;
+               D(v)->queueMedia(c); return 0;),
+        METHOD("onResume", SELF(SoundObj); if (!s->paused) return 0; s->paused = false; MediaCommand c; c.op = MediaCommand::Resume; c.id = s->id;
+               D(v)->queueMedia(c); return 0;),
+        METHOD("setVolume", SELF(SoundObj); float to = normVolume(a.num(0, 1)); double t = a.num(1);
+               if (t > 0) { float from = s->volume; if (s->volumeTw.active) { float cur[1]; s->volumeTw.value(cur); from = cur[0]; }
+                   s->volumeTw.start(1, &from, &to, t, a.num(2)); s->stopAfterFade = false; }
+               else s->volumeTw.active = false;
+               s->volume = to; return 0;),
+        METHOD("getVolume", SELF(SoundObj); return retFloat(v, s->volume);),
+        METHOD("setPan", SELF(SoundObj); float p = a.num(0); if (p > 1 || p < -1) p /= 100.0f; s->pan = std::max(-1.0f, std::min(1.0f, p)); return 0;),
+        METHOD("getPan", SELF(SoundObj); return retFloat(v, s->pan);),
+        METHOD("setFrequency", SELF(SoundObj); float f = a.num(0, 1); if (f > 8.0f) f /= 44100.0f; s->frequency = std::max(0.05f, std::min(8.0f, f));
+               return 0;),
+        METHOD("getFrequency", SELF(SoundObj); return retFloat(v, s->frequency);),
+        METHOD("setType", SELF(SoundObj); s->type = a.integer(0); return 0;),
+        METHOD("getType", SELF(SoundObj); return retInt(v, s->type);),
+        METHOD("setLoop", SELF(SoundObj); s->loop = a.flag(0, true); return 0;),
+        METHOD("isPlaying", SELF(SoundObj); return retBool(v, s->playing && !s->paused);),
+        METHOD("isPaused", SELF(SoundObj); return retBool(v, s->paused);),
+        METHOD("getDurationTime", SELF(SoundObj); return retInt(v, static_cast<int>(s->posMs));),
+        METHOD("getRemainTime", SELF(SoundObj); return retInt(v, static_cast<int>(std::max(0.0, s->durMs - s->posMs)));),
+        METHOD("getTotalTime", SELF(SoundObj); return retInt(v, static_cast<int>(s->durMs));),
+        METHOD("getPulse", SELF(SoundObj); return retFloat(v, s->pulse);),
+        METHOD("getAmplitude", SELF(SoundObj); return retFloat(v, s->amplitude);),
+        METHOD("setEcho", SELF(SoundObj); if (a.kind(0) == OT_BOOL && !a.flag(0)) { s->echoDelay = s->echoFeedback = s->echoMix = 0; return 0; }
+               s->echoDelay = a.num(0, 250); s->echoFeedback = a.num(1, 0.3f); s->echoMix = a.num(2, 0.3f); return 0;),
+        METHOD("setPresetReverb", SELF(SoundObj); s->reverbPreset = a.integer(0, -1); return 0;),
+        METHOD("addSoundGroup", SELF(SoundObj); int g = a.integer(0); if (std::find(s->groups.begin(), s->groups.end(), g) == s->groups.end())
+                   s->groups.push_back(g); return 0;),
+        METHOD("removeSoundGroup", SELF(SoundObj); s->groups.erase(std::remove(s->groups.begin(), s->groups.end(), a.integer(0)), s->groups.end());
+               return 0;),
+        METHOD("getVolumeTimer", SELF(SoundObj); return retInt(v, static_cast<int>(s->volumeTw.remaining()));),
+        METHOD("setVolumeTimer", SELF(SoundObj); s->volumeTw.setElapsed(a.num(0)); return 0;),
+        METHOD("isFading", SELF(SoundObj); return retBool(v, s->volumeTw.active);),
+    };
+}
+
+std::vector<MethodDef> sound3DMethods() {
+    return {
+        METHOD("setPosition", SELF(SoundObj); a.vec3(0, s->x3, s->y3, s->z3); s->pan = std::max(-1.0f, std::min(1.0f, s->x3 / 100.0f)); return 0;),
+        METHOD("getPosition", SELF(SoundObj); return retVec3(v, s->x3, s->y3, s->z3);),
+        METHOD("setListener", SELF(SoundObj); (void)s; return 0;),
+    };
+}
+
+std::vector<MethodDef> soundDeviceMethods() {
+    return {
+        METHOD("setMasterVolume", Args a(v); D(v)->masterVolume = normVolume(a.num(0, 1)); return 0;),
+        METHOD("getMasterVolume", return retFloat(v, D(v)->masterVolume);),
+        METHOD("setTypeVolume", Args a(v); D(v)->typeVolumes[a.integer(0)] = normVolume(a.num(1, 1)); return 0;),
+        METHOD("getTypeVolume", Args a(v); auto &m = D(v)->typeVolumes; auto it = m.find(a.integer(0));
+               return retFloat(v, it == m.end() ? 1.0f : it->second);),
+        METHOD("setGroupVolume", Args a(v); D(v)->groupVolumes[a.integer(0)] = normVolume(a.num(1, 1)); return 0;),
+        METHOD("getGroupVolume", Args a(v); auto &m = D(v)->groupVolumes; auto it = m.find(a.integer(0));
+               return retFloat(v, it == m.end() ? 1.0f : it->second);),
+        METHOD("isAvailable", return retBool(v, true);),
+        METHOD("stopAll", for (auto &kv : D(v)->objects()) { if (auto *s = dynamic_cast<SoundObj *>(kv.second)) { if (s->playing) s->stop(0); } }
+               return 0;),
+    };
+}
+
+// ------------------------------------------------------------ SQFile
+
+std::vector<MethodDef> fileMethods() {
+    return {
+        METHOD("open", SELF(FileObj); return retBool(v, s->open(a.str(0), a.str(1, "r")));),
+        METHOD("close", SELF(FileObj); s->close(); return 0;),
+        METHOD("isOpened", SELF(FileObj); return retBool(v, s->opened);),
+        METHOD("setStringCodePage", SELF(FileObj); s->codePage = a.integer(0, 65001); return 0;),
+        METHOD("readString", SELF(FileObj); if (!s->opened) return retNull(v); std::string out;
+               if (a.has(0)) { size_t n = static_cast<size_t>(std::max(0, a.integer(0))); n = std::min(n, s->data.size() - s->pos);
+                   out.assign(reinterpret_cast<const char *>(s->data.data()) + s->pos, n); s->pos += n; }
+               else { if (s->pos >= s->data.size()) return retNull(v);
+                   while (s->pos < s->data.size() && s->data[s->pos] != '\n' && s->data[s->pos] != 0) out.push_back(static_cast<char>(s->data[s->pos++]));
+                   if (s->pos < s->data.size()) ++s->pos; if (!out.empty() && out.back() == '\r') out.pop_back(); }
+               if (s->codePage != 65001) out = D(v)->host()->toUTF8(out, s->codePage);
+               return retString(v, out);),
+        METHOD("readInteger", SELF(FileObj); if (!s->opened || s->pos + 4 > s->data.size()) return retInt(v, 0);
+               int32_t n; std::memcpy(&n, s->data.data() + s->pos, 4); s->pos += 4; return retInt(v, n);),
+        METHOD("readFloat", SELF(FileObj); if (!s->opened || s->pos + 4 > s->data.size()) return retFloat(v, 0);
+               float f; std::memcpy(&f, s->data.data() + s->pos, 4); s->pos += 4; return retFloat(v, f);),
+        METHOD("writeString", SELF(FileObj); if (!s->opened || !s->writable) return retBool(v, false); std::string str = a.str(0);
+               if (s->pos + str.size() > s->data.size()) s->data.resize(s->pos + str.size());
+               if (!str.empty()) std::memcpy(s->data.data() + s->pos, str.data(), str.size()); s->pos += str.size(); s->dirty = true;
+               return retBool(v, true);),
+        METHOD("writeInteger", SELF(FileObj); if (!s->opened || !s->writable) return retBool(v, false); int32_t n = a.integer(0);
+               if (s->pos + 4 > s->data.size()) s->data.resize(s->pos + 4); std::memcpy(s->data.data() + s->pos, &n, 4); s->pos += 4;
+               s->dirty = true; return retBool(v, true);),
+        METHOD("writeFloat", SELF(FileObj); if (!s->opened || !s->writable) return retBool(v, false); float f = a.num(0);
+               if (s->pos + 4 > s->data.size()) s->data.resize(s->pos + 4); std::memcpy(s->data.data() + s->pos, &f, 4); s->pos += 4;
+               s->dirty = true; return retBool(v, true);),
+        METHOD("getFileSize", SELF(FileObj); return retInt(v, static_cast<int>(s->data.size()));),
+        METHOD("seekStart", SELF(FileObj); s->pos = std::min(s->data.size(), static_cast<size_t>(std::max(0, a.integer(0)))); return 0;),
+        METHOD("seekEnd", SELF(FileObj); long p = static_cast<long>(s->data.size()) - std::max(0, a.integer(0));
+               s->pos = static_cast<size_t>(std::max(0L, p)); return 0;),
+        METHOD("seek", SELF(FileObj); long base = static_cast<long>(s->pos); int origin = a.integer(1, 1);
+               if (origin == 0) base = 0; else if (origin == 2) base = static_cast<long>(s->data.size());
+               long p = base + a.integer(0); p = std::max(0L, std::min(static_cast<long>(s->data.size()), p));
+               s->pos = static_cast<size_t>(p); return 0;),
+        METHOD("getFilePosition", SELF(FileObj); return retInt(v, static_cast<int>(s->pos));),
+        METHOD("isEOF", SELF(FileObj); return retBool(v, s->pos >= s->data.size());),
+    };
+}
+
+// ------------------------------------------------------------ SQAction1D
+
+std::vector<MethodDef> actionMethods() {
+    return {
+        METHOD("set", SELF(ActionObj); s->setRange(a.num(0), a.num(1), a.num(2), a.num(3)); return 0;),
+        METHOD("setRange", SELF(ActionObj); s->setRange(a.num(0), a.num(1), a.num(2), a.num(3)); return 0;),
+        METHOD("clear", SELF(ActionObj); s->keys.clear(); s->elapsed = 0; s->running = false; return 0;),
+        METHOD("push", SELF(ActionObj); s->keys.push_back(ActionObj::Key{a.num(0), a.num(1), a.num(2)});
+               std::stable_sort(s->keys.begin(), s->keys.end(), [](const ActionObj::Key &x, const ActionObj::Key &y) { return x.timeMs < y.timeMs; });
+               return 0;),
+        METHOD("addKey", SELF(ActionObj); s->keys.push_back(ActionObj::Key{a.num(0), a.num(1), a.num(2)});
+               std::stable_sort(s->keys.begin(), s->keys.end(), [](const ActionObj::Key &x, const ActionObj::Key &y) { return x.timeMs < y.timeMs; });
+               return 0;),
+        METHOD("begin", SELF(ActionObj); if (a.has(0)) s->loop = a.flag(0); s->elapsed = 0; s->running = true; s->paused = false;
+               s->current = s->evaluate(0); return 0;),
+        METHOD("start", SELF(ActionObj); if (a.has(0)) s->loop = a.flag(0); s->elapsed = 0; s->running = true; s->paused = false;
+               s->current = s->evaluate(0); return 0;),
+        METHOD("stop", SELF(ActionObj); s->running = false; return 0;),
+        METHOD("pause", SELF(ActionObj); s->paused = true; return 0;),
+        METHOD("onResume", SELF(ActionObj); s->paused = false; return 0;),
+        METHOD("reset", SELF(ActionObj); s->elapsed = 0; s->current = s->evaluate(0); return 0;),
+        METHOD("finish", SELF(ActionObj); s->elapsed = s->totalTime(); s->current = s->evaluate(s->elapsed); s->running = false; return 0;),
+        METHOD("update", SELF(ActionObj); bool wasRunning = s->running; s->running = true; s->update(a.num(0)); if (!wasRunning && s->elapsed >= s->totalTime()) s->running = false;
+               return retFloat(v, s->current);),
+        METHOD("isActive", SELF(ActionObj); return retBool(v, s->running);),
+        METHOD("isRunning", SELF(ActionObj); return retBool(v, s->running);),
+        METHOD("isMoving", SELF(ActionObj); return retBool(v, s->running);),
+        METHOD("isPaused", SELF(ActionObj); return retBool(v, s->paused);),
+        METHOD("getValue", SELF(ActionObj); return retFloat(v, s->current);),
+        METHOD("setValue", SELF(ActionObj); s->current = a.num(0); return 0;),
+        METHOD("getValueAt", SELF(ActionObj); return retFloat(v, s->evaluate(a.num(0)));),
+        METHOD("getTime", SELF(ActionObj); return retInt(v, static_cast<int>(s->elapsed));),
+        METHOD("setTime", SELF(ActionObj); s->elapsed = std::max(0.0, std::min(static_cast<double>(a.num(0)), s->totalTime()));
+               s->current = s->evaluate(s->elapsed); return 0;),
+        METHOD("getTotalTime", SELF(ActionObj); return retInt(v, static_cast<int>(s->totalTime()));),
+        METHOD("getRemainTime", SELF(ActionObj); return retInt(v, static_cast<int>(std::max(0.0, s->totalTime() - s->elapsed)));),
+        METHOD("setLoop", SELF(ActionObj); s->loop = a.flag(0, true); return 0;),
+        METHOD("setBezier", SELF(ActionObj); s->bezier = a.flag(0, true) ? 1 : 0; return 0;),
+        METHOD("getKeyCount", SELF(ActionObj); return retInt(v, static_cast<int>(s->keys.size()));),
+    };
+}
+
+// ------------------------------------------------------------ SQApp
+
+int buttonState(bool now, bool before) {
+    if (now && !before) return 1;  // MOUSE_PUSH
+    if (now) return 2;             // MOUSE_HOLD
+    if (before) return 3;          // MOUSE_RELEASE
+    return 0;                      // MOUSE_FREE
+}
+
+const InputState::Touch *touchAt(HSQUIRRELVM v, int index) {
+    auto &t = D(v)->input().touches;
+    if (index < 0 || index >= static_cast<int>(t.size())) return nullptr;
+    return &t[static_cast<size_t>(index)];
+}
+
+std::vector<MethodDef> appMethods() {
+    return {
+        // Time
+        METHOD("getFrameSpeed", return retFloat(v, D(v)->frameSpeed);),
+        METHOD("getMilliTime", return retInt(v, static_cast<int>(D(v)->nowMs()));),
+        METHOD("getRealMilliTime", return retInt(v, static_cast<int>(D(v)->realMs()));),
+        METHOD("getSystemTime", std::time_t now = std::time(nullptr); std::tm tmv; std::tm *lt = std::localtime(&now);
+               if (lt) tmv = *lt; else std::memset(&tmv, 0, sizeof(tmv)); sq_newtable(v);
+               setTableInt(v, "year", tmv.tm_year + 1900); setTableInt(v, "month", tmv.tm_mon + 1); setTableInt(v, "day", tmv.tm_mday);
+               setTableInt(v, "hour", tmv.tm_hour); setTableInt(v, "minute", tmv.tm_min); setTableInt(v, "second", tmv.tm_sec);
+               setTableInt(v, "dayOfWeek", tmv.tm_wday); setTableInt(v, "milliseconds", static_cast<int>(static_cast<long long>(D(v)->realMs()) % 1000));
+               setTableInt(v, "time", static_cast<int>(now)); return 1;),
+        METHOD("setFrameRate", Args a(v); D(v)->frameRate = std::max(1, std::min(240, a.integer(0, 60))); return 0;),
+        METHOD("getFrameRate", return retInt(v, D(v)->frameRate);),
+        METHOD("setMaxFrameTime", Args a(v); D(v)->maxFrameMs = std::max(1.0f, a.num(0, 100)); return 0;),
+        // Touch
+        METHOD("getTouchContactNum", int n = 0; for (auto &t : D(v)->input().touches) if (t.state != 3) ++n; return retInt(v, n);),
+        METHOD("getTouchState", Args a(v); const auto *t = touchAt(v, a.integer(0)); return retInt(v, t ? t->state : 0);),
+        METHOD("isTouchMoving", Args a(v); const auto *t = touchAt(v, a.integer(0)); return retBool(v, t && t->moving);),
+        METHOD("getTouchMove", Args a(v); const auto *t = touchAt(v, a.integer(0)); return t ? retVec2(v, t->x - t->prevX, t->y - t->prevY) : retVec2(v, 0, 0);),
+        METHOD("getTouchPosition", Args a(v); const auto *t = touchAt(v, a.integer(0)); return t ? retVec2(v, t->x, t->y) : retVec2(v, 0, 0);),
+        METHOD("getTouchStartPosition", Args a(v); const auto *t = touchAt(v, a.integer(0)); return t ? retVec2(v, t->startX, t->startY) : retVec2(v, 0, 0);),
+        METHOD("getTouchTime", Args a(v); const auto *t = touchAt(v, a.integer(0)); return retInt(v, t ? static_cast<int>(D(v)->nowMs() - t->startMs) : 0);),
+        METHOD("getTouchVelocity", Args a(v); const auto *t = touchAt(v, a.integer(0)); return t ? retVec2(v, t->vx, t->vy) : retVec2(v, 0, 0);),
+        METHOD("clearTouchInput", auto &ts = D(v)->input().touches; for (auto &t : ts) { if (t.state == 1) t.state = 2; t.prevX = t.x; t.prevY = t.y; t.moving = false; }
+               return 0;),
+        // Mouse / keyboard / gamepad
+        METHOD("getCursorPosition", auto &in = D(v)->input(); return retVec2(v, in.cursorX, in.cursorY);),
+        METHOD("setCursorPosition", Args a(v); auto &in = D(v)->input(); a.vec2(0, in.cursorX, in.cursorY); return 0;),
+        METHOD("getMouseButtonStateL", auto &in = D(v)->input(); return retInt(v, buttonState(in.left, in.prevLeft));),
+        METHOD("getMouseButtonStateR", auto &in = D(v)->input(); return retInt(v, buttonState(in.right, in.prevRight));),
+        METHOD("getMouseWheelState", return retInt(v, static_cast<int>(D(v)->input().wheel));),
+        METHOD("getMouseMove", auto &in = D(v)->input(); return retVec2(v, in.cursorX - in.prevCursorX, in.cursorY - in.prevCursorY);),
+        METHOD("clearMouseInput", auto &in = D(v)->input(); in.prevLeft = in.left; in.prevRight = in.right; in.wheel = 0;
+               in.prevCursorX = in.cursorX; in.prevCursorY = in.cursorY; return 0;),
+        METHOD("isKeyDown", Args a(v); auto &in = D(v)->input(); int k = a.integer(0); return retBool(v, in.keys[k] && !in.prevKeys[k]);),
+        METHOD("isKeyUp", Args a(v); auto &in = D(v)->input(); int k = a.integer(0); return retBool(v, !in.keys[k] && in.prevKeys[k]);),
+        METHOD("getKeyState", Args a(v); auto &in = D(v)->input(); int k = a.integer(0); return retInt(v, buttonState(in.keys[k], in.prevKeys[k]));),
+        METHOD("isButtonDown", return retBool(v, false);),
+        METHOD("getGamepadNum", return retInt(v, 0);),
+        // Resources
+        METHOD("loadTexture", Args a(v); return retBool(v, D(v)->archive().contains(a.str(0)));),
+        METHOD("unloadTexture", return 0;),
+        METHOD("loadFont", Args a(v); std::string name = a.str(0), path = a.has(1) ? a.str(1) : a.str(0);
+               D(v)->fonts()[name] = D(v)->archive().contains(path) ? SQPakArchive::normalize(path) : path; return retBool(v, true);),
+        METHOD("loadSystemFont", Args a(v); D(v)->fonts()[a.str(0)] = a.has(1) ? a.str(1) : a.str(0); return retBool(v, true);),
+        METHOD("clearFontCache", return 0;),
+        METHOD("unloadFont", Args a(v); D(v)->fonts().erase(a.str(0)); return 0;),
+        METHOD("mountFile", Args a(v); return retBool(v, D(v)->archive().hasPrefix(a.str(0)) || true);),
+        METHOD("unmountFile", return retBool(v, true);),
+        METHOD("isMounted", Args a(v); return retBool(v, D(v)->archive().hasPrefix(a.str(0)));),
+        METHOD("injectSoundFile", Args a(v); MediaCommand c; c.op = MediaCommand::Preload; c.path = SQPakArchive::normalize(a.str(0));
+               D(v)->queueMedia(c); return retBool(v, D(v)->archive().contains(a.str(0)));),
+        METHOD("ejectSoundFile", return retBool(v, true);),
+        METHOD("defineSoundGroup", Args a(v); int g = a.integer(0); if (!D(v)->groupVolumes.count(g)) D(v)->groupVolumes[g] = 1; return 0;),
+        METHOD("setSoundTypeVolume", Args a(v); D(v)->typeVolumes[a.integer(0)] = normVolume(a.num(1, 1)); return 0;),
+        METHOD("setSoundGroupVolume", Args a(v); D(v)->groupVolumes[a.integer(0)] = normVolume(a.num(1, 1)); return 0;),
+        METHOD("getSoundTypeVolume", Args a(v); auto &m = D(v)->typeVolumes; auto it = m.find(a.integer(0)); return retFloat(v, it == m.end() ? 1.0f : it->second);),
+        METHOD("createDirectory", Args a(v); std::string real = D(v)->sandboxPath(a.str(0)); return retBool(v, !real.empty() && D(v)->ensureDirectory(real));),
+        METHOD("getFileTime", Args a(v); std::string real = D(v)->sandboxPath(a.str(0)); struct stat st;
+               if (real.empty() || stat(real.c_str(), &st) != 0) return retInt(v, 0); return retInt(v, static_cast<int>(st.st_mtime));),
+        METHOD("isExistFile", Args a(v); std::string real = D(v)->sandboxPath(a.str(0)); struct stat st;
+               return retBool(v, (!real.empty() && stat(real.c_str(), &st) == 0) || D(v)->archive().contains(a.str(0)));),
+        METHOD("setWindowTitle", Args a(v); D(v)->windowTitle_ = a.str(0); return 0;),
+        METHOD("showCursor", Args a(v); D(v)->input().cursorVisible = a.flag(0, true); return 0;),
+        METHOD("setCursor", Args a(v); D(v)->cursorShape = a.integer(0); return 0;),
+        METHOD("getCursor", return retInt(v, D(v)->cursorShape);),
+        METHOD("fadeoutScreen", Args a(v); D(v)->startFade(a.has(1) ? normAlpha(a.num(1)) : 1.0f, a.num(0, 500), 0, 0, 0); return 0;),
+        METHOD("fadeinScreen", Args a(v); D(v)->startFade(0, a.num(0, 500), 0, 0, 0); return 0;),
+        METHOD("fadeoutColor", Args a(v); float c[4] = {0, 0, 0, 1}; int ti = 1; if (!a.color(0, c)) ti = 0;
+               D(v)->startFade(c[3], a.num(ti, 500), c[0], c[1], c[2]); return 0;),
+        METHOD("callTask", Args a(v); if (a.count() < 1) return retInt(v, 0); SQObjectType t = a.kind(0);
+               if (t != OT_CLOSURE && t != OT_NATIVECLOSURE) return retInt(v, 0);
+               uint32_t id = D(v)->startTask(v, a.idx(0), a.idx(1), a.count() - 1, "callTask"); return retInt(v, static_cast<int>(id));),
+        METHOD("isTaskAlive", Args a(v); return retBool(v, D(v)->taskAlive(static_cast<uint32_t>(a.integer(0))));),
+        METHOD("killTask", Args a(v); D(v)->killTask(static_cast<uint32_t>(a.integer(0))); return 0;),
+        METHOD("setCloseCallback", Args a(v); D(v)->setCloseCallback(v, a.idx(0)); return 0;),
+        METHOD("exit", D(v)->requestExit(); return 0;),
+        METHOD("showMessageBox", Args a(v); bool suspended = false;
+               D(v)->requestMessageBox(v, a.str(0), a.str(1), a.integer(2), suspended);
+               if (suspended) return -666; return retInt(v, 1);),
+        METHOD("getPlatformName", return retString(v, "iOS");),
+        METHOD("getProductName", return retString(v, D(v)->settings().windowName);),
+        METHOD("getVersion", return retString(v, D(v)->settings().version);),
+        METHOD("saveSystemConfig", return retBool(v, D(v)->saveConfig());),
+        METHOD("loadSystemConfig", return retBool(v, D(v)->loadConfig());),
+        METHOD("applySystemConfig", return retBool(v, true);),
+        METHOD("applyPresetConfig", return retBool(v, true);),
+        METHOD("isExistUserSetting", std::string path = D(v)->saveRoot() + "system_config.json"; struct stat st;
+               return retBool(v, stat(path.c_str(), &st) == 0);),
+        METHOD("getScreenWidth", return retInt(v, D(v)->screenWidth());),
+        METHOD("getScreenHeight", return retInt(v, D(v)->screenHeight());),
+    };
+}
+
+// ------------------------------------------------------------ small classes
+
+DObject *makeObjectBase(DieselVM *vm) { return new GenericObj(vm, "SQObjectBase"); }
+DObject *makeRenderer(DieselVM *vm) { return new SpriteObj(vm, "SQRendererBase"); }
+DObject *makeSprite(DieselVM *vm) { return new SpriteObj(vm, "SQSprite"); }
+DObject *makeSpriteMask(DieselVM *vm) { return new SpriteObj(vm, "SQSpriteMask"); }
+DObject *makeRenderTarget(DieselVM *vm) { return new SpriteObj(vm, "SQSpriteRenderTarget"); }
+DObject *makeText(DieselVM *vm) { return new TextObj(vm); }
+DObject *makeSound(DieselVM *vm) { return new SoundObj(vm, "SQSound"); }
+DObject *makeSound3D(DieselVM *vm) { return new SoundObj(vm, "SQSound3D"); }
+DObject *makeSoundDevice(DieselVM *vm) { return new GenericObj(vm, "SQSoundDevice"); }
+DObject *makeFile(DieselVM *vm) { return new FileObj(vm); }
+DObject *makeAction(DieselVM *vm) { return new ActionObj(vm); }
+DObject *makeApp(DieselVM *vm) { return new GenericObj(vm, "SQApp"); }
+DObject *makeProcess(DieselVM *vm) { return new GenericObj(vm, "SQProcess"); }
+DObject *makeDisplacement(DieselVM *vm) { return new GenericObj(vm, "SQDisplacementMap"); }
+DObject *makeShadeMask(DieselVM *vm) { return new GenericObj(vm, "SQShadeMask"); }
+DObject *makeParticle(DieselVM *vm) { return new ParticleObj(vm); }
+DObject *makeCamera(DieselVM *vm) { return new CameraObj(vm); }
+DObject *makeScene(DieselVM *vm) { return new GenericObj(vm, "SQScene"); }
+DObject *makeDes(DieselVM *vm) { return new GenericObj(vm, "SQDes"); }
+// 3D / physics classes are not used by 2D games: safe no-op stubs (unknown methods are logged
+// once and return null / 0 instead of raising script errors).
+constexpr const char *kStubs[] = {"SQSprite3D", "SQModel", "SQModelCharacter", "SQBone", "SQPhysics",
+                                  "SQRigidBody", "SQJoint", "SQPointLight", "SQNull3D", "SQLine"};
+template <int N>
+DObject *makeStub(DieselVM *vm) {
+    return new GenericObj(vm, kStubs[N]);
+}
+
+std::vector<MethodDef> processMethods() {
+    return {
+        METHOD("start", SELF(GenericObj); int fi = -1; for (int i = 0; i < a.count(); ++i) {
+                   SQObjectType t = a.kind(i); if (t == OT_CLOSURE || t == OT_NATIVECLOSURE) { fi = i; break; } }
+               if (fi < 0 && s->callback._type != OT_NULL) { sq_pushobject(v, s->callback); uint32_t id = D(v)->startTask(v, sq_gettop(v), 0, 0, "SQProcess");
+                   sq_pop(v, 1); s->props["task"] = std::to_string(id); return retBool(v, true); }
+               if (fi < 0) return retBool(v, false);
+               uint32_t id = D(v)->startTask(v, a.idx(fi), a.idx(fi + 1), a.count() - fi - 1, "SQProcess");
+               s->props["task"] = std::to_string(id); return retBool(v, true);),
+        METHOD("setFunction", SELF(GenericObj); if (s->callback._type != OT_NULL) sq_release(v, &s->callback);
+               sq_resetobject(&s->callback); if (a.kind(0) == OT_CLOSURE || a.kind(0) == OT_NATIVECLOSURE) { sq_getstackobj(v, a.idx(0), &s->callback);
+                   sq_addref(v, &s->callback); } return 0;),
+        METHOD("stop", SELF(GenericObj); D(v)->killTask(static_cast<uint32_t>(std::atoi(s->props["task"].c_str()))); return 0;),
+        METHOD("isRunning", SELF(GenericObj); return retBool(v, D(v)->taskAlive(static_cast<uint32_t>(std::atoi(s->props["task"].c_str()))));),
+    };
+}
+
+std::vector<MethodDef> textureHolderMethods() {
+    return {
+        METHOD("create", SELF(GenericObj); s->props["texture"] = SQPakArchive::normalize(a.str(0));
+               if (a.has(1)) s->props["strength"] = std::to_string(a.num(1)); return retBool(v, D(v)->archive().contains(a.str(0)));),
+        METHOD("setStrength", SELF(GenericObj); s->props["strength"] = std::to_string(a.num(0)); return 0;),
+        METHOD("getStrength", SELF(GenericObj); return retFloat(v, static_cast<float>(std::atof(s->props["strength"].c_str())));),
+        METHOD("setThreshold", SELF(GenericObj); s->props["threshold"] = std::to_string(a.num(0)); return 0;),
+    };
+}
+
+std::vector<MethodDef> particleMethods() {
+    return {
+        METHOD("create", SELF(ParticleObj); if (a.kind(0) == OT_STRING) s->texture = SQPakArchive::normalize(a.str(0)); return retBool(v, true);),
+        METHOD("start", SELF(ParticleObj); s->active = true; return 0;),
+        METHOD("stop", SELF(ParticleObj); s->active = false; if (a.flag(0)) s->parts.clear(); return 0;),
+        METHOD("isActivle", SELF(ParticleObj); return retBool(v, s->active || !s->parts.empty());),
+        METHOD("isActive", SELF(ParticleObj); return retBool(v, s->active || !s->parts.empty());),
+        METHOD("setEmitRate", SELF(ParticleObj); s->emitRate = a.num(0, 30); return 0;),
+        METHOD("setLife", SELF(ParticleObj); s->life = a.num(0, 1000); return 0;),
+        METHOD("setSpeed", SELF(ParticleObj); s->speed = a.num(0, 60); return 0;),
+        METHOD("setSpread", SELF(ParticleObj); s->spread = a.num(0, 360); return 0;),
+        METHOD("setGravity", SELF(ParticleObj); s->gravity = a.num(0); return 0;),
+        METHOD("setAngle", SELF(ParticleObj); s->angle = a.num(0, 270); return 0;),
+        METHOD("setParticleScale", SELF(ParticleObj); s->startScale = a.num(0, 1); s->endScale = a.num(1, s->startScale); return 0;),
+        METHOD("getParticleCount", SELF(ParticleObj); return retInt(v, static_cast<int>(s->parts.size()));),
+    };
+}
+
+std::vector<MethodDef> cameraMethods() {
+    return {
+        METHOD("setPosition", SELF(CameraObj); a.vec2(0, s->x, s->y); s->moveTw.active = false; return 0;),
+        METHOD("getPosition", SELF(CameraObj); return retVec2(v, s->x, s->y);),
+        METHOD("move", SELF(CameraObj); double t; float x = s->x, y = s->y, acc; timedPair(a, t, x, y, acc);
+               float from[2] = {s->x, s->y}, to[2] = {x, y}; if (t <= 0) { s->x = x; s->y = y; } else s->moveTw.start(2, from, to, t, acc); return 0;),
+        METHOD("setZoom", SELF(CameraObj); float to = a.num(0, 1), from = s->zoom; double t = a.num(1);
+               if (t <= 0) { s->zoom = to; s->zoomTw.active = false; } else s->zoomTw.start(1, &from, &to, t, a.num(2)); return 0;),
+        METHOD("getZoom", SELF(CameraObj); return retFloat(v, s->zoom);),
+        METHOD("setRotation", SELF(CameraObj); s->rotation = a.num(0); return 0;),
+        METHOD("activate", SELF(CameraObj); D(v)->activeCamera = a.flag(0, true) ? s->id : 0; return 0;),
+    };
+}
+
+std::vector<MethodDef> sceneMethods() {
+    return {
+        METHOD("create", return retBool(v, true);),
+        METHOD("setCamera", Args a(v); DObject *o = objectAt(v, 2); D(v)->activeCamera = o ? o->id : 0; return 0;),
+        METHOD("getCamera", return retInt(v, static_cast<int>(D(v)->activeCamera));),
+    };
+}
+
+std::vector<MethodDef> desMethods() {
+    return {
+        METHOD("setKey", return 0;),
+        METHOD("encrypt", Args a(v); static bool warned = false; if (!warned) { warned = true;
+                   D(v)->log(LogWarning, "SQDes: cifrado no implementado, los datos pasan sin cambios"); }
+               return retString(v, a.str(0));),
+        METHOD("decrypt", Args a(v); return retString(v, a.str(0));),
+    };
+}
+
+}  // namespace
+
+void registerNativeClasses(DieselVM &dvm) {
+    defineClass(dvm, "SQObjectBase", nullptr, makeObjectBase, objectBaseMethods());
+    defineClass(dvm, "SQRendererBase", "SQObjectBase", makeRenderer, rendererMethods());
+    defineClass(dvm, "SQSprite", "SQRendererBase", makeSprite, spriteMethods());
+    defineClass(dvm, "SQSpriteMask", "SQSprite", makeSpriteMask, {});
+    defineClass(dvm, "SQSpriteRenderTarget", "SQSprite", makeRenderTarget, renderTargetMethods());
+    defineClass(dvm, "SQText", "SQRendererBase", makeText, textMethods());
+    defineClass(dvm, "SQSound", "SQObjectBase", makeSound, soundMethods());
+    defineClass(dvm, "SQSound3D", "SQSound", makeSound3D, sound3DMethods());
+    defineClass(dvm, "SQSoundDevice", "SQObjectBase", makeSoundDevice, soundDeviceMethods());
+    defineClass(dvm, "SQFile", "SQObjectBase", makeFile, fileMethods());
+    defineClass(dvm, "SQAction1D", "SQObjectBase", makeAction, actionMethods());
+    defineClass(dvm, "SQApp", "SQObjectBase", makeApp, appMethods());
+    defineClass(dvm, "SQProcess", "SQObjectBase", makeProcess, processMethods());
+    defineClass(dvm, "SQDisplacementMap", "SQObjectBase", makeDisplacement, textureHolderMethods());
+    defineClass(dvm, "SQShadeMask", "SQObjectBase", makeShadeMask, textureHolderMethods());
+    defineClass(dvm, "SQParticle", "SQRendererBase", makeParticle, particleMethods());
+    defineClass(dvm, "SQCamera", "SQObjectBase", makeCamera, cameraMethods());
+    defineClass(dvm, "SQScene", "SQObjectBase", makeScene, sceneMethods());
+    defineClass(dvm, "SQDes", "SQObjectBase", makeDes, desMethods());
+    static DObject *(*const stubFactories[])(DieselVM *) = {makeStub<0>, makeStub<1>, makeStub<2>, makeStub<3>,
+                                                             makeStub<4>, makeStub<5>, makeStub<6>, makeStub<7>,
+                                                             makeStub<8>, makeStub<9>};
+    static_assert(sizeof(stubFactories) / sizeof(stubFactories[0]) == sizeof(kStubs) / sizeof(kStubs[0]), "stub table");
+    for (size_t i = 0; i < sizeof(kStubs) / sizeof(kStubs[0]); ++i) {
+        defineClass(dvm, kStubs[i], "SQObjectBase", stubFactories[i], {});
+    }
+}
+
+}  // namespace diesel

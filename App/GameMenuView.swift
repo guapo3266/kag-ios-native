@@ -87,7 +87,7 @@ struct GameMenuView: View {
             menuButton(session.showPerformance ? "Ocultar medidor" : "Rendimiento", "speedometer",
                        active: session.showPerformance) { session.showPerformance.toggle() }
             menuButton("Cambiar juego", "externaldrive") {
-                session.confirm("¿Cerrar el juego y volver al selector de assets.pak? Se perderá el progreso no guardado.") { ok in
+                session.confirm("¿Cerrar el juego y volver a la biblioteca? Se perderá el progreso no guardado.") { ok in
                     if ok { session.exitGame() }
                 }
             }
