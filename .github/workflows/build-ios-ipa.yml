@@ -1,0 +1,96 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    name: KAG Native iOS (Unsigned IPA arm64)
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    env:
+      SCHEME_NAME: KAGNativeiOS
+      PROJECT_NAME: KAGNativeiOS.xcodeproj
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          if [ -f tools/requirements.txt ]; then
+            python3 -m pip install -r tools/requirements.txt
+          fi
+
+      - name: Verify KAG & Diesel packers and unit tests
+        run: |
+          python3 -m unittest discover -s tools/tests
+          python3 tools/pack_assets.py \
+            --app-dir fixtures/demo-game/resources/app \
+            --patch-zip fixtures/demo-spanish-patch.zip \
+            --output /tmp/demo_assets.pak
+          python3 tools/pack_diesel_assets.py \
+            --loose-dir fixtures/demo-diesel \
+            --trim \
+            -o /tmp/demo_diesel.pak
+          python3 tools/verify_sqpak.py /tmp/demo_diesel.pak
+
+      - name: Run DieselCore C++ tests (clang++)
+        run: |
+          CXX=clang++ CC=clang DIESEL_TEST_PAK=/tmp/demo_diesel.pak python3 tools/run_dieselcore_tests.py
+
+      - name: Run Swift Core unit tests
+        run: |
+          if [ -f Package.swift ]; then
+            swift test
+          fi
+
+      - name: Generate Xcode project via XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          mkdir -p App/Resources
+          xcodegen generate
+
+      - name: Build unsigned Release .app (iOS arm64)
+        run: |
+          xcodebuild build \
+            -project "$PROJECT_NAME" \
+            -scheme "$SCHEME_NAME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package and verify unsigned .ipa
+        run: |
+          APP_PATH=$(find "${RUNNER_TEMP}/DerivedData/Build/Products/Release-iphoneos" -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: Built .app not found"
+            exit 1
+          fi
+          mkdir -p "${RUNNER_TEMP}/ipa/Payload"
+          cp -R "$APP_PATH" "${RUNNER_TEMP}/ipa/Payload/"
+          (cd "${RUNNER_TEMP}/ipa" && zip -qry "KAGNativeiOS-unsigned.ipa" Payload)
+          ls -lh "${RUNNER_TEMP}/ipa/KAGNativeiOS-unsigned.ipa"
+          python3 tools/verify_ipa.py "${RUNNER_TEMP}/ipa/KAGNativeiOS-unsigned.ipa"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KAGNativeiOS-unsigned
+          path: ${{ runner.temp }}/ipa/KAGNativeiOS-unsigned.ipa
+          retention-days: 14
