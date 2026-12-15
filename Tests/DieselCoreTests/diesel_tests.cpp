@@ -392,7 +392,7 @@ TEST(import_and_includefile) {
     w.addText("media/script/main.nut",
               "Count <- 0; Incl <- 0;\n"
               "Import(\"System/Util.nut\");\n"
-              "Import(\"system/util\");\n"           // already imported: ignored, extension optional
+              "Import(\"system/util\");\n"           // runs every time so scene switches redefine ::main
               "IncludeFile(\"Inc.nut\");\n"
               "IncludeFile(\"media/script/INC.nut\");\n"  // IncludeFile runs every time
               "Import(\"Compiled\");\n"
@@ -405,7 +405,7 @@ TEST(import_and_includefile) {
           "scrp");
     Env env(w, "import");
     CHECK(env.vm->start());
-    CHECK_EQ(env.eval("Count"), std::string("1"));
+    CHECK_EQ(env.eval("Count"), std::string("2"));
     CHECK_EQ(env.eval("Incl"), std::string("2"));
     CHECK_EQ(env.eval("FromBytecode"), std::string("42"));
     CHECK_EQ(env.eval("UtilName"), std::string("util"));
@@ -1048,6 +1048,12 @@ TEST(diesel_real_api_conventions) {
     CHECK_EQ(env.eval("SQApp().getKeyState(13)"), std::string("3"));
     // Safe time/clock/date globals (from Squirrel system library subset).
     CHECK_EQ(env.eval("time() > 1700000000 && date().year >= 2024 && clock() >= 0"), std::string("true"));
+    // setMaxFrameTime caps lag spikes for one tick without ever dropping below 1 nominal frame.
+    CHECK(env.run("SQApp().setMaxFrameTime(2.0);"));
+    env.vm->tick(0.05);  // 50 ms lag spike capped to 1 nominal 60Hz frame (~16.67 ms -> frameSpeed ~1.0)
+    CHECK_EQ(env.eval("SQApp().getFrameSpeed() > 0.9 && SQApp().getFrameSpeed() < 1.1"), std::string("true"));
+    env.vm->tick(0.05);  // next tick is uncapped again (~3.0)
+    CHECK_EQ(env.eval("SQApp().getFrameSpeed() > 2.5"), std::string("true"));
 }
 
 // ------------------------------------------------------------------ runner

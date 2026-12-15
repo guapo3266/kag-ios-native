@@ -186,6 +186,7 @@ public:
     bool clearFlag = false;
     int frameRate = 60;
     double maxFrameMs = 100;
+    double nextMaxFrameMs = 0;  // one-frame cap requested by SQApp.setMaxFrameTime()
     float frameSpeed = 1;
     int cursorShape = 0;
     std::string windowTitle_;

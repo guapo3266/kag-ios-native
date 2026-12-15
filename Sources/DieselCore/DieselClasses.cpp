@@ -813,7 +813,17 @@ std::vector<MethodDef> appMethods() {
                setTableInt(v, "time", static_cast<int>(now)); return 1;),
         METHOD("setFrameRate", Args a(v); D(v)->frameRate = std::max(1, std::min(240, a.integer(0, 60))); return 0;),
         METHOD("getFrameRate", return retInt(v, D(v)->frameRate);),
-        METHOD("setMaxFrameTime", Args a(v); D(v)->maxFrameMs = std::max(1.0f, a.num(0, 100)); return 0;),
+        METHOD("setMaxFrameTime", Args a(v); double t = a.num(0, 100);
+               if (t > 0) {
+                   // Never cap below one nominal frame (1000/frameRate ms): CCommandWait feeds
+                   // (1000/60)*frameSpeed back into setMaxFrameTime each tick, so sub-frame caps
+                   // would collapse frameSpeed to 0 permanently.
+                   double floorMs = 1000.0 / std::max(1, D(v)->frameRate);
+                   double capped = std::max(floorMs, t);
+                   double cur = D(v)->nextMaxFrameMs;
+                   D(v)->nextMaxFrameMs = (cur > 0) ? std::min(cur, capped) : capped;
+               }
+               return 0;),
         // Touch
         METHOD("getTouchContactNum", int n = 0; for (auto &t : D(v)->input().touches) if (t.state != 3) ++n; return retInt(v, n);),
         METHOD("getTouchState", Args a(v); const auto *t = touchAt(v, a.integer(0)); return retInt(v, t ? t->state : 0);),

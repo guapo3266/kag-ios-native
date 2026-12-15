@@ -18,7 +18,8 @@ DieselVM *D(HSQUIRRELVM v) { return DieselVM::from(v); }
 SQInteger g_Import(HSQUIRRELVM v) {
     Args a(v);
     std::string err;
-    bool ok = D(v)->runScript(v, a.str(0), true, &err);
+    // Real Diesel's Import always executes the target script so scene switches redefine ::main.
+    bool ok = D(v)->runScript(v, a.str(0), false, &err);
     if (!ok) D(v)->log(LogError, err);
     return retInt(v, ok ? 0 : -1);
 }

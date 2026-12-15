@@ -10,6 +10,7 @@ import UIKit
 final class DieselFontRegistry {
     private let archive: DSLArchive
     private var descriptors: [String: CTFontDescriptor] = [:]
+    private var bundledByName: [String: CTFontDescriptor]?
     private var missing: Set<String> = []
     private var fonts: [FontKey: CTFont] = [:]
     private var advances: [AdvanceKey: Float] = [:]
@@ -36,6 +37,37 @@ final class DieselFontRegistry {
         self.archive = archive
     }
 
+    private static func normalizeFontKey(_ name: String) -> String {
+        name.lowercased().filter { $0 != " " && $0 != "-" && $0 != "_" }
+    }
+
+    private func loadBundledFonts() -> [String: CTFontDescriptor] {
+        if let existing = bundledByName { return existing }
+        var map: [String: CTFontDescriptor] = [:]
+        for entry in archive.entries(ofKind: "font") {
+            guard let data = archive.data(for: entry),
+                  let list = CTFontManagerCreateFontDescriptorsFromData(data as CFData) as? [CTFontDescriptor] else {
+                continue
+            }
+            let stem = ((entry.key as NSString).lastPathComponent as NSString).deletingPathExtension
+            for desc in list {
+                let keys: [String?] = [
+                    stem,
+                    CTFontDescriptorCopyAttribute(desc, kCTFontDisplayNameAttribute) as? String,
+                    CTFontDescriptorCopyAttribute(desc, kCTFontNameAttribute) as? String,
+                    CTFontDescriptorCopyAttribute(desc, kCTFontFamilyNameAttribute) as? String,
+                ]
+                for raw in keys {
+                    guard let raw = raw, !raw.isEmpty else { continue }
+                    let norm = DieselFontRegistry.normalizeFontKey(raw)
+                    if map[norm] == nil { map[norm] = desc }
+                }
+            }
+        }
+        bundledByName = map
+        return map
+    }
+
     private func descriptor(for name: String) -> CTFontDescriptor? {
         let resolved = aliases[name] ?? name
         if let cached = descriptors[resolved] { return cached }
@@ -45,6 +77,9 @@ final class DieselFontRegistry {
            let list = CTFontManagerCreateFontDescriptorsFromData(data as CFData) as? [CTFontDescriptor],
            let first = list.first {
             result = first
+        } else if !resolved.isEmpty,
+                  let bundled = loadBundledFonts()[DieselFontRegistry.normalizeFontKey(resolved)] {
+            result = bundled
         } else if !resolved.isEmpty, !resolved.contains("/") {
             let candidate = CTFontDescriptorCreateWithNameAndSize(resolved as CFString, 12)
             let font = CTFontCreateWithFontDescriptor(candidate, 12, nil)

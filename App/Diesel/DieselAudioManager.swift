@@ -10,6 +10,7 @@ final class DieselAudioManager {
     private let archive: DSLArchive
     private let engine = AVAudioEngine()
     private var voices: [UInt32: Voice] = [:]
+    private var pendingPaths: [UInt32: String] = [:]
     private var engineReady = false
     private var configurationObserver: NSObjectProtocol?
     private let cacheFolder: URL
@@ -179,7 +180,7 @@ final class DieselAudioManager {
                 if ensureEngine() { voice.player.play() }
             }
         case .seek:
-            if let voice = voices[command.mediaId] {
+            if let voice = materialize(id: command.mediaId) {
                 let frame = Int64(command.valueMs / 1000 * voice.format.sampleRate)
                 let wasPlaying = voice.playing
                 stop(id: voice.id)
@@ -224,7 +225,14 @@ final class DieselAudioManager {
 
     private func load(id: UInt32, path: String) {
         unload(id: id)
-        guard let loaded = source(for: path) else { return }
+        // Defer decoding and AVAudioNode attachment until play/seek so bulk boot preloads
+        // (e.g. dozens of full-length BGMs) never stall the main thread or waste memory.
+        pendingPaths[id] = path
+    }
+
+    private func materialize(id: UInt32) -> Voice? {
+        if let existing = voices[id] { return existing }
+        guard let path = pendingPaths[id], let loaded = source(for: path) else { return nil }
         let format = loaded.1
         let voice = Voice(id: id, path: path, source: loaded.0, format: format)
         engine.attach(voice.player)
@@ -238,9 +246,11 @@ final class DieselAudioManager {
         voice.delay.bypass = true
         voice.reverb.bypass = true
         voices[id] = voice
+        return voice
     }
 
     private func unload(id: UInt32) {
+        pendingPaths.removeValue(forKey: id)
         guard let voice = voices.removeValue(forKey: id) else { return }
         voice.generation += 1
         voice.player.stop()
@@ -250,7 +260,7 @@ final class DieselAudioManager {
     }
 
     private func play(id: UInt32) {
-        guard let voice = voices[id] else { return }
+        guard let voice = materialize(id: id) else { return }
         stop(id: id)
         voice.seek(0)
         voice.positionFrames = 0
@@ -356,7 +366,7 @@ final class DieselAudioManager {
                 }
             }
         }
-        for voice in voices.values {
+        for voice in voices.values where voice.playing || voice.finished {
             let rate = voice.format.sampleRate
             let total = Double(voice.totalFrames) / rate * 1000
             let position = Double(voice.positionFrames) / rate * 1000
@@ -379,6 +389,7 @@ final class DieselAudioManager {
     }
 
     func shutdown() {
+        pendingPaths.removeAll()
         for id in Array(voices.keys) { unload(id: id) }
         engine.stop()
         engineReady = false

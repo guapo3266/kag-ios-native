@@ -19,6 +19,7 @@ struct DieselVorbis {
     int rate;
     long long loopStart;
     long long loopLength;
+    long long totalFrames;
     long long position;
 };
 
@@ -61,6 +62,7 @@ DieselVorbis *dv_open_memory(const unsigned char *data, int length) {
     v->rate = (int)info.sample_rate;
     v->loopStart = -1;
     v->loopLength = -1;
+    v->totalFrames = -1;
     comments = stb_vorbis_get_comment(v->decoder);
     for (i = 0; i < comments.comment_list_length; ++i) {
         const char *c = comments.comment_list[i];
@@ -83,7 +85,11 @@ void dv_close(DieselVorbis *v) {
 
 int dv_channels(const DieselVorbis *v) { return v ? v->channels : 0; }
 int dv_sample_rate(const DieselVorbis *v) { return v ? v->rate : 0; }
-long long dv_total_frames(DieselVorbis *v) { return v ? (long long)stb_vorbis_stream_length_in_samples(v->decoder) : 0; }
+long long dv_total_frames(DieselVorbis *v) {
+    if (!v) return 0;
+    if (v->totalFrames < 0) v->totalFrames = (long long)stb_vorbis_stream_length_in_samples(v->decoder);
+    return v->totalFrames;
+}
 long long dv_loop_start(const DieselVorbis *v) { return v ? v->loopStart : -1; }
 long long dv_loop_length(const DieselVorbis *v) { return v ? v->loopLength : -1; }
 

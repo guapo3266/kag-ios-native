@@ -666,7 +666,12 @@ void DieselVM::runTasks() {
 void DieselVM::tick(double dtSeconds) {
     if (!booted_) return;
     double dt = std::max(0.0, dtSeconds * 1000.0);
-    if (maxFrameMs > 0) dt = std::min(dt, maxFrameMs);
+    double cap = maxFrameMs;
+    if (nextMaxFrameMs > 0) {
+        cap = (cap > 0) ? std::min(cap, nextMaxFrameMs) : nextMaxFrameMs;
+        nextMaxFrameMs = 0;
+    }
+    if (cap > 0) dt = std::min(dt, cap);
     frameMs_ = dt;
     nowMs_ += dt;
     if (rightClickFrames_ == 2) {
