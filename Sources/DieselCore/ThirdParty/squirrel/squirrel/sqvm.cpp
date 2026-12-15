@@ -911,6 +911,13 @@ common_call:
 				continue;
 			case _OP_NEG: _GUARD(NEG_OP(TARGET,STK(arg1))); continue;
 			case _OP_NOT: TARGET = (IsFalse(STK(arg1))?_true_:_false_); continue;
+			case _OP_TOSTRING: {
+				SQObjectPtr src = STK(arg1);
+				SQObjectPtr dst;
+				ToString(src, dst);
+				TARGET = dst;
+				continue;
+			}
 			case _OP_BWNOT:
 				if(type(STK(arg1)) == OT_INTEGER) {
 					SQInteger t = _integer(STK(arg1));

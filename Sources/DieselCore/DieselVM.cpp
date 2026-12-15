@@ -847,11 +847,9 @@ void DieselVM::hitTest() {
     std::sort(list.begin(), list.end(), drawOrder);
     bool pushed = input_.left && !input_.prevLeft;
     bool released = !input_.left && input_.prevLeft;
-    bool taken = false;
     for (auto it = list.rbegin(); it != list.rend(); ++it) {
         Renderable *r = *it;
-        bool hit = !taken && r->hitTest(input_.cursorX, input_.cursorY);
-        if (hit) taken = true;
+        bool hit = r->hitTest(input_.cursorX, input_.cursorY);
         r->over = hit;
         if (hit && pushed) r->pressedInside = true;
         r->down = hit && input_.left && r->pressedInside;
@@ -1076,6 +1074,19 @@ std::string DieselVM::sandboxPath(const std::string &path) const {
     std::string p = path;
     for (char &c : p) {
         if (c == '\\') c = '/';
+    }
+    if (p.compare(0, 7, "file://") == 0) {
+        p = p.substr(7);
+        while (p.size() > 1 && p[0] == '/' && p[1] == '/') p.erase(0, 1);
+        if (!p.empty() && p[0] == '/') {
+            std::string tail = p.substr(1);
+            if ((tail.size() > 1 && tail[1] == ':') ||
+                (!saveRoot_.empty() && tail.compare(0, saveRoot_.size(), saveRoot_) == 0) ||
+                (!tempRoot_.empty() && tail.compare(0, tempRoot_.size(), tempRoot_) == 0) ||
+                (!saveBase_.empty() && tail.compare(0, saveBase_.size(), saveBase_) == 0)) {
+                p = tail;
+            }
+        }
     }
     std::string root = saveRoot_;
     std::string rel;

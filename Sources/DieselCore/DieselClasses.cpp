@@ -50,7 +50,7 @@ std::vector<MethodDef> objectBaseMethods() {
         METHOD("getErase", SELF(DObject); return retBool(v, s->erase);),
         METHOD("setHidable", SELF(DObject); s->hidable = a.flag(0, true); return 0;),
         METHOD("getHidable", SELF(DObject); return retBool(v, s->hidable);),
-        METHOD("setTimeScale", SELF(DObject); s->timeScale = std::max(0.0f, a.num(0, 1)); return 0;),
+        METHOD("setTimeScale", SELF(DObject); s->timeScale = std::max(0.0f, a.num(0, 1)); return retInt(v, 0);),
         METHOD("getTimeScale", SELF(DObject); return retFloat(v, s->timeScale);),
         METHOD("getObjectId", SELF(DObject); return retInt(v, static_cast<int>(s->id));),
     };
@@ -673,20 +673,20 @@ std::vector<MethodDef> fileMethods() {
                int32_t n; std::memcpy(&n, s->data.data() + s->pos, 4); s->pos += 4; return retInt(v, n);),
         METHOD("readFloat", SELF(FileObj); if (!s->opened || s->pos + 4 > s->data.size()) return retFloat(v, 0);
                float f; std::memcpy(&f, s->data.data() + s->pos, 4); s->pos += 4; return retFloat(v, f);),
-        METHOD("writeString", SELF(FileObj); if (!s->opened || !s->writable) return retBool(v, false); std::string str = a.str(0);
+        METHOD("writeString", SELF(FileObj); if (!s->opened || !s->writable) return retInt(v, -1); std::string str = a.str(0);
                bool writeNull = a.has(1) && a.flag(1);
                size_t total = str.size() + (writeNull ? 1 : 0);
                if (s->pos + total > s->data.size()) s->data.resize(s->pos + total);
                if (!str.empty()) std::memcpy(s->data.data() + s->pos, str.data(), str.size());
                if (writeNull) s->data[s->pos + str.size()] = 0;
                s->pos += total; s->dirty = true;
-               return retBool(v, true);),
-        METHOD("writeInteger", SELF(FileObj); if (!s->opened || !s->writable) return retBool(v, false); int32_t n = a.integer(0);
+               return retInt(v, 0);),
+        METHOD("writeInteger", SELF(FileObj); if (!s->opened || !s->writable) return retInt(v, -1); int32_t n = a.integer(0);
                if (s->pos + 4 > s->data.size()) s->data.resize(s->pos + 4); std::memcpy(s->data.data() + s->pos, &n, 4); s->pos += 4;
-               s->dirty = true; return retBool(v, true);),
-        METHOD("writeFloat", SELF(FileObj); if (!s->opened || !s->writable) return retBool(v, false); float f = a.num(0);
+               s->dirty = true; return retInt(v, 0);),
+        METHOD("writeFloat", SELF(FileObj); if (!s->opened || !s->writable) return retInt(v, -1); float f = a.num(0);
                if (s->pos + 4 > s->data.size()) s->data.resize(s->pos + 4); std::memcpy(s->data.data() + s->pos, &f, 4); s->pos += 4;
-               s->dirty = true; return retBool(v, true);),
+               s->dirty = true; return retInt(v, 0);),
         METHOD("getFileSize", SELF(FileObj); return retInt(v, static_cast<int>(s->data.size()));),
         METHOD("seekStart", SELF(FileObj); s->pos = std::min(s->data.size(), static_cast<size_t>(std::max(0, a.integer(0)))); return 0;),
         METHOD("seekEnd", SELF(FileObj); long p = static_cast<long>(s->data.size()) - std::max(0, a.integer(0));
@@ -811,7 +811,7 @@ std::vector<MethodDef> appMethods() {
                setTableInt(v, "hour", tmv.tm_hour); setTableInt(v, "minute", tmv.tm_min); setTableInt(v, "second", tmv.tm_sec);
                setTableInt(v, "dayOfWeek", tmv.tm_wday); setTableInt(v, "milliseconds", static_cast<int>(static_cast<long long>(D(v)->realMs()) % 1000));
                setTableInt(v, "time", static_cast<int>(now)); return 1;),
-        METHOD("setFrameRate", Args a(v); D(v)->frameRate = std::max(1, std::min(240, a.integer(0, 60))); return 0;),
+        METHOD("setFrameRate", Args a(v); D(v)->frameRate = std::max(1, std::min(240, a.integer(0, 60))); return retInt(v, 0);),
         METHOD("getFrameRate", return retInt(v, D(v)->frameRate);),
         METHOD("setMaxFrameTime", Args a(v); double t = a.num(0, 100);
                if (t > 0) {
@@ -870,22 +870,22 @@ std::vector<MethodDef> appMethods() {
                return retBool(v, true);),
         METHOD("clearFontCache", return 0;),
         METHOD("unloadFont", Args a(v); D(v)->fonts().erase(a.str(0)); D(v)->fontSizes().erase(a.str(0)); return 0;),
-        METHOD("mountFile", Args a(v); return retBool(v, D(v)->archive().hasPrefix(a.str(0)) || true);),
-        METHOD("unmountFile", return retBool(v, true);),
+        METHOD("mountFile", Args a(v); return retInt(v, (D(v)->archive().hasPrefix(a.str(0)) || true) ? 0 : -1);),
+        METHOD("unmountFile", return retInt(v, 0);),
         METHOD("isMounted", Args a(v); return retBool(v, D(v)->archive().hasPrefix(a.str(0)));),
         METHOD("injectSoundFile", Args a(v); MediaCommand c; c.op = MediaCommand::Preload; c.path = SQPakArchive::normalize(a.str(0));
-               D(v)->queueMedia(c); return retBool(v, D(v)->archive().contains(a.str(0)));),
-        METHOD("ejectSoundFile", return retBool(v, true);),
+               D(v)->queueMedia(c); return retInt(v, D(v)->archive().contains(a.str(0)) ? 0 : -1);),
+        METHOD("ejectSoundFile", return retInt(v, 0);),
         METHOD("defineSoundGroup", Args a(v); std::string g = a.str(0); if (!D(v)->groupVolumes.count(g)) D(v)->groupVolumes[g] = 1; return 0;),
         METHOD("setSoundTypeVolume", Args a(v); D(v)->typeVolumes[a.integer(0)] = normVolume(a.num(1, 1)); return 0;),
         METHOD("setSoundGroupVolume", Args a(v); D(v)->groupVolumes[a.str(0)] = normVolume(a.num(1, 1)); return 0;),
         METHOD("getSoundTypeVolume", Args a(v); auto &m = D(v)->typeVolumes; auto it = m.find(a.integer(0)); return retFloat(v, it == m.end() ? 1.0f : it->second);),
-        METHOD("createDirectory", Args a(v); std::string real = D(v)->sandboxPath(a.str(0)); return retBool(v, !real.empty() && D(v)->ensureDirectory(real));),
+        METHOD("createDirectory", Args a(v); std::string real = D(v)->sandboxPath(a.str(0)); return retInt(v, (!real.empty() && D(v)->ensureDirectory(real)) ? 0 : -1);),
         METHOD("getFileTime", Args a(v); std::string real = D(v)->sandboxPath(a.str(0)); struct stat st;
                if (real.empty() || stat(real.c_str(), &st) != 0) return retInt(v, 0); return retInt(v, static_cast<int>(st.st_mtime));),
         METHOD("isExistFile", Args a(v); std::string real = D(v)->sandboxPath(a.str(0)); struct stat st;
                return retBool(v, (!real.empty() && stat(real.c_str(), &st) == 0) || D(v)->archive().contains(a.str(0)));),
-        METHOD("setWindowTitle", Args a(v); D(v)->windowTitle_ = a.str(0); return 0;),
+        METHOD("setWindowTitle", Args a(v); D(v)->windowTitle_ = a.str(0); return retInt(v, 0);),
         METHOD("showCursor", Args a(v); D(v)->input().cursorVisible = a.flag(0, true); return 0;),
         METHOD("setCursor", Args a(v); D(v)->cursorShape = a.integer(0); return 0;),
         METHOD("getCursor", return retInt(v, D(v)->cursorShape);),
@@ -1018,6 +1018,8 @@ std::vector<MethodDef> sceneMethods() {
         METHOD("create", return retInt(v, 0);),
         METHOD("setCamera", Args a(v); DObject *o = objectAt(v, 2); D(v)->activeCamera = o ? o->id : 0; return 0;),
         METHOD("getCamera", return retInt(v, static_cast<int>(D(v)->activeCamera));),
+        METHOD("setLightTimeScale", return 0;),
+        METHOD("setEffectTimeScale", return 0;),
     };
 }
 

@@ -448,7 +448,7 @@ TEST(sqfile_sandbox_and_archive) {
     CHECK_EQ(env.eval("Arch >= 0"), std::string("true"));
     CHECK_EQ(env.eval("Line"), std::string("primera linea"));
     CHECK_EQ(env.eval("Line2"), std::string("segunda"));
-    CHECK_EQ(env.eval("ArchWrite"), std::string("false"));
+    CHECK_EQ(env.eval("ArchWrite < 0"), std::string("true"));
     CHECK_EQ(env.eval("Escape < 0"), std::string("true"));
     CHECK_EQ(env.eval("CopyExists"), std::string("true"));
     std::string disk = readFile(env.dir / "save" / "data" / "test.bin");
@@ -1054,6 +1054,64 @@ TEST(diesel_real_api_conventions) {
     CHECK_EQ(env.eval("SQApp().getFrameSpeed() > 0.9 && SQApp().getFrameSpeed() < 1.1"), std::string("true"));
     env.vm->tick(0.05);  // next tick is uncapped again (~3.0)
     CHECK_EQ(env.eval("SQApp().getFrameSpeed() > 2.5"), std::string("true"));
+}
+
+TEST(diesel_op_tostring_and_save_return_codes) {
+    // Patch a compiled SCRP closure's _OP_NEG (0x2D) instruction to custom Diesel opcode
+    // _OP_TOSTRING (0x3D) to verify bytecode execution on int, float, bool, string, and in-place slots.
+    std::vector<uint8_t> sc = scrp("function Conv(x) { return -x; }\nfunction ConvInPlace(x) { x = -x; return x; }\n",
+                                   "media/script/op61.nut");
+    int patched = 0;
+    for (size_t i = 16; i + 8 <= sc.size(); ++i) {
+        // In SQInstruction: SQInt32 _arg1 (bytes 0..3), unsigned char op (byte 4).
+        // Replace _OP_NEG (0x2D) where _arg1 is a small stack slot (1..4) and _arg2/_arg3 are 0.
+        if (sc[i + 4] == _OP_NEG && sc[i + 6] == 0 && sc[i + 7] == 0) {
+            int32_t a1 = 0;
+            std::memcpy(&a1, sc.data() + i, 4);
+            if (a1 >= 1 && a1 <= 4 && sc[i + 5] >= 1 && sc[i + 5] <= 4) {
+                sc[i + 4] = _OP_TOSTRING;
+                ++patched;
+                i += 7;
+            }
+        }
+    }
+    CHECK_EQ(patched, 2);
+
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/script/op61.nut", sc, "script", "scrp");
+    w.add("media/image/btn.png", bytes("\x89PNG"), "image", "png", 100, 50);
+    w.addText("media/script/main.nut",
+              "Import(\"op61.nut\");\n"
+              "RInt <- Conv(305); RNeg <- Conv(-305); RFlt <- Conv(2.5); RBool <- Conv(true); RStr <- Conv(\"ok\");\n"
+              "RInPlace <- ConvInPlace(0);\n"
+              "DirOk <- SQApp().createDirectory(\"0001\");\n"
+              "DirEsc <- SQApp().createDirectory(\"../escape\");\n"
+              "s1 <- SQSprite(); s1.create(\"media/image/btn.png\"); s1.setPosition(Vector2D(10, 10)); s1.setPriority(500); s1.setClickable(true);\n"
+              "s2 <- SQSprite(); s2.create(\"media/image/btn.png\"); s2.setPosition(Vector2D(10, 10)); s2.setPriority(500); s2.setClickable(true);\n",
+              "script", "nut");
+    Env env(w, "op61_and_save");
+    CHECK(env.vm->start());
+    CHECK_EQ(env.eval("typeof RInt == \"string\" && RInt == \"305\""), std::string("true"));
+    CHECK_EQ(env.eval("typeof RNeg == \"string\" && RNeg == \"-305\""), std::string("true"));
+    CHECK_EQ(env.eval("typeof RFlt == \"string\" && RFlt == \"2.5\""), std::string("true"));
+    CHECK_EQ(env.eval("typeof RBool == \"string\" && RBool == \"true\""), std::string("true"));
+    CHECK_EQ(env.eval("typeof RStr == \"string\" && RStr == \"ok\""), std::string("true"));
+    CHECK_EQ(env.eval("typeof RInPlace == \"string\" && RInPlace == \"0\""), std::string("true"));
+    CHECK_EQ(env.eval("DirOk"), std::string("0"));
+    CHECK_EQ(env.eval("DirEsc < 0"), std::string("true"));
+    CHECK(fs::is_directory(env.dir / "save" / "0001"));
+    // file:/// URI prefix resolves inside saveRoot and rejects external paths.
+    std::string uriInside = "file:///" + env.vm->saveRoot() + "0001/val.npf";
+    CHECK(!env.vm->sandboxPath(uriInside).empty());
+    CHECK(env.vm->sandboxPath("file:///etc/passwd").empty());
+    // Overlapping clickable sprites at the same priority must both register hover/click.
+    env.vm->setMouse(50, 30, true, false, 0);
+    env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("s1.isOver() && s2.isOver() && s1.isDown() && s2.isDown()"), std::string("true"));
+    env.vm->setMouse(50, 30, false, false, 0);
+    env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("s1.isUp() && s2.isUp()"), std::string("true"));
 }
 
 // ------------------------------------------------------------------ runner
