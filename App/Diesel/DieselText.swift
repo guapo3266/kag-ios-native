@@ -17,6 +17,10 @@ final class DieselFontRegistry {
     private var lineHeights: [FontKey: Float] = [:]
     var aliases: [String: String] = [:] {
         didSet {
+            guard aliases != oldValue else { return }
+            fonts.removeAll()
+            advances.removeAll()
+            lineHeights.removeAll()
             missing.removeAll()
         }
     }

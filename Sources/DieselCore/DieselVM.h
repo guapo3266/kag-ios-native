@@ -158,6 +158,8 @@ public:
     // Tasks
     uint32_t startTask(HSQUIRRELVM v, SQInteger closureIdx, SQInteger firstArg, SQInteger nargs, const std::string &name);
     bool isTaskThread(HSQUIRRELVM v) const;
+    /// Borrowed until the scheduler next runs. Used to preserve live receivers across load.
+    std::vector<HSQUIRRELVM> activeTaskThreads() const;
     bool taskAlive(uint32_t id) const;
     void killTask(uint32_t id);
     uint32_t nextScreenVersion() { return ++screenVersion_; }

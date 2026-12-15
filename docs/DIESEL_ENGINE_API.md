@@ -17,6 +17,7 @@ saves go to `Application Support/DieselSaves/<gameHash>/`, where `gameHash` is d
 python3 tools/pack_diesel_assets.py --game-dir <game folder> --npk-key <64 hex chars> -o game.pak --trim
 python3 tools/pack_diesel_assets.py --loose-dir <unpacked folder> -o game.pak --trim
 python3 tools/verify_sqpak.py game.pak
+python3 tools/verify_sqpak.py game.pak --check-payloads
 ```
 
 * **NPK3 archives** (`--game-dir`): AES-256-CBC (the IV is in each archive header), segments that
@@ -39,9 +40,13 @@ python3 tools/verify_sqpak.py game.pak
   `--transcode-audio` turns other formats into AAC.
 * **Shaders**: compiled Direct3D shaders (`.cso`) are left out. The iOS renderer implements its
   effects natively.
-* **Container**: header `<8sIIQQ>` (`SQPAK01\0`, version, flags, TOC offset, TOC length),
+* **Container**: 32-byte header `<8sIIQQ>` (`SQPAK01\0`, version, entry count, TOC offset, TOC length),
   payloads aligned to 64 bytes, JSON TOC. The TOC has one entry per normalised key (lower case,
   `/` separators), plus a `game` block taken from `setting.ini`.
+* **Optional image validation** with `--check-payloads` compares PNG, WebP, JPEG, BMP and DDS
+  header dimensions to the stored crop and streams the CRC of each PNG chunk. Duplicate
+  payloads are read once. JSON includes `imagePayloadsChecked`. Audio, video and compressed
+  pixel streams are not decoded by this check.
 
 ## Runtime
 
@@ -186,6 +191,24 @@ both the group and its children reconnects the children to the restored group's 
 The shader supports nine-sample radial and directional blur (clockwise degrees), radial
 lens distortion, and red/green displacement in source pixels. Transparent map areas have
 zero displacement. Cropped maps retain their original position.
+
+### Audio and reset
+
+Sound saves include source, volume envelope, pending stop, type, group membership,
+loop flag, playback position and pause state. Active sounds queue load, play, optional
+seek and optional pause. The mixer applies current master, type and group settings before
+scheduling buffers. Loop boundaries come from the reopened Vorbis stream. Positions use
+the last completed buffer, so replay can include part of one chunk. Older saves without
+position information start at the beginning.
+
+Stream loads restore a root script instance in place when a scheduler task still uses it
+as `this` and the saved key and class match. This keeps reset requests visible to the
+running task, including when loading older saves.
+
+Script-managed scene resets can stay inside the current VM. `RebootRequest` replaces it
+on the main thread before presenting pending media or dialogs. Native restart and exit
+clear contacts, scheduled audio, video players, alerts and cached images. Pending decodes
+and callbacks from an earlier run cannot repopulate the new scene. Saves stay on disk.
 
 The `PAKBootstrapView` library looks for `.pak` files in these places:
 

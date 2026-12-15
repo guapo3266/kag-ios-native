@@ -23,6 +23,9 @@ long long dv_loop_length(const DieselVorbis *v);
 /* Decodes up to `frames` frames into `channelCount` separate float buffers. Returns frames read
    (0 at the end of the stream). */
 int dv_read(DieselVorbis *v, float *const *channels, int channelCount, int frames);
+/* Playback mixer (mono/stereo). Wraps at the tagged end, or at EOF for untagged files.
+   dv_tell reports the source frame after the last sample, including any wraps. */
+int dv_read_looped(DieselVorbis *v, float *const *channels, int channelCount, int frames);
 int dv_seek(DieselVorbis *v, long long frame);
 long long dv_tell(DieselVorbis *v);
 

@@ -48,6 +48,7 @@ public:
     virtual void integer(const char *name, int &v) = 0;
     virtual void flag(const char *name, bool &v) = 0;
     virtual void str(const char *name, std::string &v) = 0;
+    virtual void strings(const char *name, std::vector<std::string> &values) = 0;
     void dbl(const char *name, double &v);
     void tween(const char *name, Tween &t);
 };

@@ -109,3 +109,27 @@ int dv_seek(DieselVorbis *v, long long frame) {
 }
 
 long long dv_tell(DieselVorbis *v) { return v ? v->position : 0; }
+
+int dv_read_looped(DieselVorbis *v, float *const *channels, int channelCount, int frames) {
+    long long start, end;
+    int filled = 0;
+    if (!v || !channels || channelCount < 1 || channelCount > 2 || frames <= 0) return 0;
+    end = dv_total_frames(v);
+    if (end <= 0) return 0;
+    start = 0;
+    if (v->loopStart >= 0 && v->loopStart < end) {
+        start = v->loopStart;
+        if (v->loopLength > 0 && v->loopLength < end - start) end = start + v->loopLength;
+    }
+    while (filled < frames) {
+        float *dest[2];
+        int i, got, next = frames - filled;
+        if (v->position >= end && !dv_seek(v, start)) break;
+        if (next > end - v->position) next = (int)(end - v->position);
+        for (i = 0; i < channelCount; ++i) dest[i] = channels[i] + filled;
+        got = dv_read(v, dest, channelCount, next);
+        if (got <= 0) break;
+        filled += got;
+    }
+    return filled;
+}

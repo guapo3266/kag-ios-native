@@ -49,8 +49,9 @@ final class DieselAudioManager {
         var paused = false
         var finished = false
         var exhausted = false
+        var needsStart = false
         var generation = 0
-        var pending: [(frames: AVAudioFrameCount, start: Int64, rms: Float)] = []
+        var pending: [(end: Int64, rms: Float)] = []
         var positionFrames: Int64 = 0
         var amplitude: Float = 0
         var reverbPreset = -2
@@ -69,12 +70,6 @@ final class DieselAudioManager {
             }
         }
 
-        var loopRange: (start: Int64, end: Int64)? {
-            guard case .vorbis(let decoder) = source, decoder.loopStart >= 0 else { return nil }
-            let end = decoder.loopLength > 0 ? decoder.loopStart + decoder.loopLength : decoder.totalFrames
-            return end > decoder.loopStart ? (decoder.loopStart, end) : nil
-        }
-
         var readPosition: Int64 {
             switch source {
             case .vorbis(let decoder): return decoder.position
@@ -82,28 +77,23 @@ final class DieselAudioManager {
             }
         }
 
-        func seek(_ frame: Int64) {
+        @discardableResult
+        func seek(_ frame: Int64) -> Bool {
+            let target = max(0, min(frame, totalFrames))
             switch source {
-            case .vorbis(let decoder): _ = decoder.seek(toFrame: max(0, frame))
-            case .file(let file): file.framePosition = max(0, min(frame, file.length))
+            case .vorbis(let decoder): return decoder.seek(toFrame: target)
+            case .file(let file):
+                file.framePosition = target
+                return true
             }
         }
 
-        /// Next chunk of PCM, stopping exactly at the loop end so the loop is seamless.
-        func read(maxFrames: AVAudioFrameCount) -> (AVAudioPCMBuffer, Float)? {
-            var frames = maxFrames
-            if loop, let range = loopRange {
-                let left = range.end - readPosition
-                if left <= 0 {
-                    seek(range.start)
-                } else if left < Int64(frames) {
-                    frames = AVAudioFrameCount(left)
-                }
-            }
+        /// A Vorbis buffer can span several wraps of a short loop.
+        func read(maxFrames frames: AVAudioFrameCount) -> (AVAudioPCMBuffer, Float)? {
             switch source {
             case .vorbis(let decoder):
                 var rms: Float = 0
-                guard let buffer = decoder.readBuffer(withFrames: frames, format: format, rms: &rms) else { return nil }
+                guard let buffer = decoder.readBuffer(withFrames: frames, format: format, looping: loop, rms: &rms) else { return nil }
                 return (buffer, rms)
             case .file(let file):
                 guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
@@ -199,6 +189,7 @@ final class DieselAudioManager {
             voice.player.stop()
             voice.pending.removeAll()
             voice.exhausted = false
+            voice.needsStart = true
             voice.amplitude = 0
             voice.seek(voice.positionFrames)
         }
@@ -233,6 +224,7 @@ final class DieselAudioManager {
                 for _ in 0..<Self.chunksAhead { schedule(voice) }
             }
             if voice.playing && !voice.player.isPlaying { voice.player.play() }
+            voice.needsStart = false
         }
     }
 
@@ -254,16 +246,20 @@ final class DieselAudioManager {
         case .resume:
             if let voice = voices[command.mediaId], voice.paused {
                 voice.paused = false
-                resumePlayback()
+                voice.needsStart = true
             }
         case .seek:
             if let voice = materialize(id: command.mediaId) {
-                let frame = Int64(command.valueMs / 1000 * voice.format.sampleRate)
+                let requested = command.valueMs / 1000 * voice.format.sampleRate
+                guard requested.isFinite else { break }
+                let frame = Int64(min(Double(voice.totalFrames), max(0, requested.rounded())))
                 let wasPlaying = voice.playing
+                let wasPaused = voice.paused
                 stop(id: voice.id)
-                voice.seek(frame)
-                voice.positionFrames = frame
+                if !voice.seek(frame) { voice.seek(0) }
+                voice.positionFrames = voice.readPosition
                 if wasPlaying { start(voice) }
+                voice.paused = wasPaused
             }
         case .unload:
             unload(id: command.mediaId)
@@ -355,7 +351,9 @@ final class DieselAudioManager {
         voice.finished = false
         voice.exhausted = false
         voice.pending.removeAll()
-        resumePlayback()
+        // update() applies loop metadata and the resolved mix after the full
+        // load/play/seek/pause batch, before the first sample is scheduled.
+        voice.needsStart = true
     }
 
     private func stop(id: UInt32) {
@@ -366,13 +364,16 @@ final class DieselAudioManager {
         voice.pending.removeAll()
         voice.playing = false
         voice.paused = false
+        voice.needsStart = false
+        voice.finished = false
+        voice.amplitude = 0
     }
 
     private func schedule(_ voice: Voice) {
         guard voice.playing, !voice.exhausted else { return }
         var chunk = voice.read(maxFrames: DieselAudioManager.chunkFrames)
-        if chunk == nil, voice.loop {
-            voice.seek(voice.loopRange?.start ?? 0)
+        if chunk == nil, voice.loop, case .file = voice.source {
+            voice.seek(0)
             chunk = voice.read(maxFrames: DieselAudioManager.chunkFrames)
         }
         guard let next = chunk else {
@@ -382,8 +383,7 @@ final class DieselAudioManager {
         }
         let buffer = next.0
         let rms = next.1
-        let start = voice.readPosition - Int64(buffer.frameLength)
-        voice.pending.append((buffer.frameLength, start, rms))
+        voice.pending.append((voice.readPosition, rms))
         let generation = voice.generation
         let id = voice.id
         voice.player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self, weak voice] _ in
@@ -397,7 +397,7 @@ final class DieselAudioManager {
     private func consumed(id: UInt32, generation: Int) {
         guard let voice = voices[id], voice.generation == generation, !voice.pending.isEmpty else { return }
         let done = voice.pending.removeFirst()
-        voice.positionFrames = done.start + Int64(done.frames)
+        voice.positionFrames = done.end
         voice.amplitude = voice.pending.first?.rms ?? 0
         schedule(voice)
         if voice.exhausted && voice.pending.isEmpty { finish(voice) }
@@ -419,11 +419,13 @@ final class DieselAudioManager {
     /// Applies DieselCore's resolved state and reports playback back to it.
     func update(engine dsl: DSLEngine) {
         var count = 0
+        var shouldStart = false
         if let states = dsl.mediaStates(withCount: &count) {
             for i in 0..<count {
                 let state = states[i]
                 guard state.movie == 0, let voice = voices[state.id] else { continue }
                 voice.loop = state.loop != 0
+                if voice.needsStart && !voice.paused { shouldStart = true }
                 voice.player.volume = max(0, min(1, state.volume))
                 voice.player.pan = max(-1, min(1, state.pan))
                 voice.varispeed.rate = max(0.25, min(4, state.rate))
@@ -448,11 +450,12 @@ final class DieselAudioManager {
                 }
             }
         }
+        if shouldStart { resumePlayback() }
         for voice in voices.values where voice.playing || voice.finished {
             let rate = voice.format.sampleRate
             let total = Double(voice.totalFrames) / rate * 1000
             let position = Double(voice.positionFrames) / rate * 1000
-            dsl.reportMedia(voice.id, movie: false, playing: voice.playing && !voice.paused, finished: voice.finished,
+            dsl.reportMedia(voice.id, movie: false, playing: voice.playing && !voice.paused && !suspended, finished: voice.finished,
                             positionMs: position, durationMs: total, amplitude: voice.amplitude,
                             pulse: voice.amplitude > 0.05 ? 1 : 0)
             voice.finished = false

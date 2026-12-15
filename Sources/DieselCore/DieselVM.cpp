@@ -541,6 +541,14 @@ bool DieselVM::isTaskThread(HSQUIRRELVM v) const {
     return false;
 }
 
+std::vector<HSQUIRRELVM> DieselVM::activeTaskThreads() const {
+    std::vector<HSQUIRRELVM> result;
+    for (const auto &t : tasks_) {
+        if (!t->done && !t->kill && t->vm) result.push_back(t->vm);
+    }
+    return result;
+}
+
 bool DieselVM::taskAlive(uint32_t id) const {
     for (const auto &t : tasks_) {
         if (t->id == id && !t->done) return true;
@@ -984,7 +992,7 @@ void DieselVM::buildMediaStates() {
             auto tv = typeVolumes.find(s->type);
             if (tv != typeVolumes.end()) vol *= tv->second;
             auto tvAll = typeVolumes.find(99);
-            if (tvAll != typeVolumes.end()) vol *= tvAll->second;
+            if (s->type != 99 && tvAll != typeVolumes.end()) vol *= tvAll->second;
             for (const std::string &g : s->groups) {
                 auto gv = groupVolumes.find(g);
                 if (gv != groupVolumes.end()) vol *= gv->second;
@@ -1025,11 +1033,12 @@ void DieselVM::reportMedia(uint32_t id, bool movie, bool playing, bool finished,
             s->durMs = durMs;
             s->amplitude = amplitude;
             s->pulse = pulse;
-            if (finished && !s->loop) {
+            if (finished) {
                 s->playing = false;
+                s->paused = false;
                 s->finished = true;
-            } else if (!playing && s->playing && !s->paused && finished) {
-                s->playing = false;
+                s->stopAfterFade = false;
+                s->volumeTw.active = false;
             }
         }
     } else if (auto *sp = dynamic_cast<SpriteObj *>(o)) {

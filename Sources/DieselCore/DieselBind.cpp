@@ -1,7 +1,10 @@
 #include "DieselBind.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <set>
 
@@ -197,6 +200,15 @@ public:
         sq_newslot(v, -3, SQFalse);
     }
     void str(const char *name, std::string &val) override { setTableString(v, name, val); }
+    void strings(const char *name, std::vector<std::string> &values) override {
+        sq_pushstring(v, name, -1);
+        sq_newarray(v, 0);
+        for (const auto &value : values) {
+            sq_pushstring(v, value.c_str(), static_cast<SQInteger>(value.size()));
+            sq_arrayappend(v, -2);
+        }
+        sq_newslot(v, -3, SQFalse);
+    }
 
 private:
     HSQUIRRELVM v;
@@ -229,6 +241,21 @@ public:
             val = b != 0;
             sq_pop(v, 1);
         }
+    }
+    void strings(const char *name, std::vector<std::string> &values) override {
+        if (!fetch(name)) return;
+        if (sq_gettype(v, -1) == OT_ARRAY) {
+            values.clear();
+            SQInteger count = sq_getsize(v, -1);
+            for (SQInteger i = 0; i < count; ++i) {
+                sq_pushinteger(v, i);
+                if (SQ_FAILED(sq_rawget(v, -2))) continue;
+                const SQChar *s = nullptr;
+                if (SQ_SUCCEEDED(sq_getstring(v, -1, &s)) && s) values.emplace_back(s, sq_getsize(v, -1));
+                sq_pop(v, 1);
+            }
+        }
+        sq_pop(v, 1);
     }
     void str(const char *name, std::string &val) override {
         if (fetch(name)) {

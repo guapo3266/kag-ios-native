@@ -1030,6 +1030,8 @@ bool SoundObj::load(const std::string &p) {
     path = e ? e->key : SQPakArchive::normalize(p);
     if (!e) vm->log(LogWarning, "sonido no encontrado: " + p);
     playing = paused = finished = false;
+    stopAfterFade = false;
+    volumeTw.active = false;
     posMs = durMs = 0;
     MediaCommand c;
     c.op = MediaCommand::Load;
@@ -1044,6 +1046,8 @@ void SoundObj::play(double fadeMs) {
     playing = true;
     paused = false;
     finished = false;
+    posMs = 0;
+    if (stopAfterFade) volumeTw.active = false;
     stopAfterFade = false;
     if (fadeMs > 0) {
         float a = 0, b = volume;
@@ -1060,13 +1064,16 @@ void SoundObj::play(double fadeMs) {
 void SoundObj::stop(double fadeMs) {
     if (!vm) return;
     if (fadeMs > 0 && playing) {
-        float a = volumeTw.active ? volumeTw.to[0] : volume, b = 0;
+        float a = volume, b = 0;
+        if (volumeTw.active) volumeTw.value(&a);
         volumeTw.start(1, &a, &b, fadeMs, 0);
         stopAfterFade = true;
         return;
     }
     playing = false;
     paused = false;
+    stopAfterFade = false;
+    volumeTw.active = false;
     MediaCommand c;
     c.op = MediaCommand::Stop;
     c.id = id;
@@ -1077,12 +1084,7 @@ void SoundObj::update(double dtMs) {
     if (volumeTw.active) {
         volumeTw.step(dtMs);
         if (!volumeTw.active && stopAfterFade) {
-            stopAfterFade = false;
-            playing = false;
-            MediaCommand c;
-            c.op = MediaCommand::Stop;
-            c.id = id;
-            vm->queueMedia(c);
+            stop(0);
         }
     }
 }
@@ -1091,11 +1093,21 @@ void SoundObj::reflect(Reflector &r) {
     DObject::reflect(r);
     r.str("path", path);
     r.integer("type", type);
+    r.strings("groups", groups);
     r.num("volume", volume);
+    r.tween("volumeTw", volumeTw);
+    r.flag("stopAfterFade", stopAfterFade);
     r.num("pan", pan);
     r.num("frequency", frequency);
     r.flag("loop", loop);
     r.flag("playing", playing);
+    r.flag("paused", paused);
+    r.flag("finished", finished);
+    r.dbl("positionMs", posMs);
+    r.dbl("durationMs", durMs);
+    r.num("x3", x3);
+    r.num("y3", y3);
+    r.num("z3", z3);
     r.integer("reverbPreset", reverbPreset);
     r.num("echoDelay", echoDelay);
     r.num("echoFeedback", echoFeedback);
@@ -1103,14 +1115,34 @@ void SoundObj::reflect(Reflector &r) {
 }
 
 void SoundObj::afterDeserialize() {
-    if (!path.empty() && vm) {
-        MediaCommand c;
-        c.op = MediaCommand::Load;
-        c.id = id;
-        c.path = path;
+    if (!vm) return;
+    volumeTw.dims = 1;
+    if (!volumeTw.active) stopAfterFade = false;
+    if (!std::isfinite(posMs) || posMs < 0) posMs = 0;
+    if (!std::isfinite(durMs) || durMs < 0) durMs = 0;
+    amplitude = pulse = 0;
+    MediaCommand c;
+    c.op = path.empty() ? MediaCommand::Unload : MediaCommand::Load;
+    c.id = id;
+    c.path = path;
+    vm->queueMedia(c);
+    if (!playing || finished || path.empty()) {
+        playing = paused = false;
+        return;
+    }
+    // play() initializes a fresh voice and would erase the saved fade and position.
+    // The host applies this command batch and the resolved mix before scheduling PCM.
+    c.op = MediaCommand::Play;
+    vm->queueMedia(c);
+    if (posMs > 0) {
+        c.op = MediaCommand::Seek;
+        c.valueMs = posMs;
         vm->queueMedia(c);
-        if (playing && loop) play(0);
-        else playing = false;
+    }
+    if (paused) {
+        c.op = MediaCommand::Pause;
+        c.valueMs = 0;
+        vm->queueMedia(c);
     }
 }
 

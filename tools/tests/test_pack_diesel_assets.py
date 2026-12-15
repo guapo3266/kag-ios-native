@@ -374,6 +374,64 @@ class PackTests(unittest.TestCase):
         _data, _toc, entries = read_pak(out)
         self.assertEqual(entries["media/image/bg.png"]["offset"], entries["media/image/bg_copy.png"]["offset"])
         self.assertEqual(verify_sqpak.verify(out).errors, [])
+        strict = verify_sqpak.verify(out, check_payloads=True)
+        self.assertEqual(strict.errors, [])
+        self.assertEqual(strict.stats["imagePayloadsChecked"], len({
+            (e["offset"], e["length"]) for e in entries.values() if e["kind"] == "image"
+        }))
+
+    def test_payload_checks_detect_bad_crc_and_out_of_range_chunk(self):
+        out = os.path.join(self.tmp, "image.pak")
+        pd.build(pd.BuildOptions(output=out, loose_dir=FIXTURE, trim=True))
+        self.assertEqual(verify_sqpak.main([out, "--check-payloads", "--quiet"]), 0)
+        data, _, entries = read_pak(out)
+        image = entries["media/image/chara.png"]
+        index = image["offset"] + payload(data, image).index(b"IDAT")
+        broken = bytearray(data)
+        broken[index + 4] ^= 1
+        with open(out, "wb") as fh:
+            fh.write(broken)
+        self.assertEqual(verify_sqpak.verify(out).errors, [])
+        errors = verify_sqpak.verify(out, check_payloads=True).errors
+        self.assertTrue(any("CRC" in e and "IDAT" in e for e in errors), errors)
+        self.assertEqual(verify_sqpak.main([out, "--check-payloads", "--quiet"]), 1)
+        struct.pack_into(">I", broken, index - 4, image["length"])
+        with open(out, "wb") as fh:
+            fh.write(broken)
+        errors = verify_sqpak.verify(out, check_payloads=True).errors
+        self.assertTrue(any("fuera del payload" in e for e in errors), errors)
+
+    def test_payload_checks_image_dimensions_and_riff_length(self):
+        out = os.path.join(self.tmp, "headers.pak")
+        pd.build(pd.BuildOptions(output=out, loose_dir=FIXTURE))
+        data, _, entries = read_pak(out)
+        webp = entries["media/image/button.png"]
+        png = entries["media/image/chara.png"]
+        broken = bytearray(data)
+        broken[webp["offset"] + 4] ^= 1
+        start = png["offset"]
+        struct.pack_into(">I", broken, start + 16, 201)
+        struct.pack_into(">I", broken, start + 29, zlib.crc32(broken[start + 12:start + 29]))
+        with open(out, "wb") as fh:
+            fh.write(broken)
+        self.assertEqual(verify_sqpak.verify(out).errors, [])
+        errors = verify_sqpak.verify(out, check_payloads=True).errors
+        self.assertTrue(any("dimensiones" in e for e in errors), errors)
+        self.assertTrue(any("RIFF" in e for e in errors), errors)
+
+    def test_payload_dimensions_for_bitmap_jpeg_and_dds(self):
+        bmp = bytearray(60)
+        bmp[:2] = b"BM"
+        struct.pack_into("<Iii", bmp, 14, 40, 9, -7)
+        dds = b"DDS " + struct.pack("<IIII", 124, 0, 7, 9) + bytes(108)
+        jpg = io.BytesIO()
+        pd.Image.new("RGB", (9, 7)).save(jpg, "JPEG")
+        for fmt, blob in [("bmp", bmp), ("jpg", jpg.getvalue()), ("dds", dds)]:
+            with self.subTest(fmt=fmt):
+                result = verify_sqpak._image_dimensions(io.BytesIO(blob), 0, len(blob), fmt, blob[:64])
+                self.assertEqual(result, (9, 7))
+                with self.assertRaises(ValueError):
+                    verify_sqpak._image_dimensions(io.BytesIO(blob), 0, 10, fmt, blob[:10])
 
     def test_verifier_detects_corruption(self):
         out = os.path.join(self.tmp, "demo.pak")

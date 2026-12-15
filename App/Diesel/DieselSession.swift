@@ -136,6 +136,7 @@ final class DieselSession: ObservableObject {
     private weak var view: SKView?
     private var memoryObserver: NSObjectProtocol?
     private var started = false
+    private var runID = 0
     private var lastFontCount = -1
     private var toastTask: Task<Void, Never>?
     private var recentErrors: [String] = []
@@ -195,12 +196,6 @@ final class DieselSession: ObservableObject {
                                           textureKey: textureKey, width: width, height: height, format: format,
                                           captureIndex: captureIndex)
         }
-        host.onLog = { [weak self] level, text in
-            log?.append(level: level, text: text)
-            Task { @MainActor [weak self] in
-                self?.received(level: level, text: text)
-            }
-        }
         renderer.log = { [weak self] text in
             log?.append(level: 1, text: "iOS: " + text)
             Task { @MainActor [weak self] in
@@ -234,6 +229,15 @@ final class DieselSession: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        let currentRun = runID
+        host.onLog = { [weak self, log = logFile] level, text in
+            log?.append(level: level, text: text)
+            guard level >= 2 else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.runID == currentRun else { return }
+                self.received(level: level, text: text)
+            }
+        }
         logFile?.section("arranque · \(title) · compilación \(BuildInfo.label)")
         let begin = CACurrentMediaTime()
         guard let saves = DieselSession.savesRoot?.appendingPathComponent(archive.gameHash, isDirectory: true) else {
@@ -260,6 +264,9 @@ final class DieselSession: ObservableObject {
         syncFonts(from: engine)
         if !engine.windowTitle.isEmpty { title = engine.windowTitle }
         let ok = engine.start()
+        // A boot script can request a reboot before its first Suspend. Let the
+        // next frame replace the VM without recursing or presenting stale dialogs.
+        if engine.rebootRequested { return }
         syncFonts(from: engine)
         if !engine.windowTitle.isEmpty { title = engine.windowTitle }
         PerformanceMonitor.shared.addStartup("arrancar Diesel", seconds: CACurrentMediaTime() - begin)
@@ -277,6 +284,7 @@ final class DieselSession: ObservableObject {
     /// Called by the scene once per frame.
     func frame(seconds: Double) {
         guard let engine = engine, startupError == nil else { return }
+        if engine.rebootRequested { restart(); return }
         if messageBox != nil || showMenu {
             PerformanceMonitor.shared.pauseFrameClock()
             renderer.apply(engine: engine, view: view)
@@ -284,6 +292,8 @@ final class DieselSession: ObservableObject {
         }
         let t0 = CACurrentMediaTime()
         engine.tick(seconds)
+        if engine.rebootRequested { restart(); return }
+        if engine.exitRequested { exitGame(); return }
         let t1 = CACurrentMediaTime()
         pollEngine()
         renderer.apply(engine: engine, view: view)
@@ -292,11 +302,6 @@ final class DieselSession: ObservableObject {
         renderSeconds += t2 - t1
         frameCount += 1
         frameSeconds += seconds
-        if engine.rebootRequested {
-            restart()
-        } else if engine.exitRequested {
-            exitGame()
-        }
     }
 
     private func syncFonts(from engine: DSLEngine) {
@@ -370,8 +375,8 @@ final class DieselSession: ObservableObject {
     }
 
     /// Native dialog answer: Win32 IDOK 1, IDCANCEL 2, IDYES 6, IDNO 7.
-    func answer(_ result: Int) {
-        guard let box = messageBox else { return }
+    func answer(_ result: Int, for box: DSLMessageBox) {
+        guard messageBox === box else { return }
         engine?.answerMessageBox(box.token, result: result)
         messageBox = nil
     }
@@ -386,6 +391,18 @@ final class DieselSession: ObservableObject {
     /// Restarts the game from main.nut (saves are kept).
     func restart() {
         logFile?.append(level: 0, text: engine?.rebootRequested == true ? "reinicio pedido por el juego" : "reinicio desde el menú")
+        tearDownRun()
+        start()
+    }
+
+    private func tearDownRun() {
+        runID &+= 1
+        toastTask?.cancel()
+        toastTask = nil
+        toast = nil
+        clearInput()
+        scene.resetClock()
+        PerformanceMonitor.shared.pauseFrameClock()
         audio.shutdown()
         movies.shutdown()
         renderer.removeAll()
@@ -394,23 +411,26 @@ final class DieselSession: ObservableObject {
         needsAudioResume = false
         engine = nil
         lastFontCount = -1
+        fonts.aliases = [:]
         messageBox = nil
         startupError = nil
         errorCount = 0
         recentErrors.removeAll()
+        frameCount = 0
+        frameSeconds = 0
+        engineSeconds = 0
+        renderSeconds = 0
+        fps = 0
+        lastReportTime = CACurrentMediaTime()
         started = false
         showMenu = false
-        start()
     }
 
     func exitGame() {
         if let engine = engine {
             _ = engine.invokeCloseCallback()
         }
-        audio.shutdown()
-        movies.shutdown()
-        renderer.removeAll()
-        engine = nil
+        tearDownRun()
         scene.isPaused = true
         onExit?()
     }

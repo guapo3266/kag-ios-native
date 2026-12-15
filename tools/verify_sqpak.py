@@ -6,7 +6,7 @@ data area, aliases/deduplicated entries may share bytes, everything else must no
 ``setting.ini`` decodes as UTF-8, scripts carry valid ``SCRP`` / ``0xFAFA`` bytecode signatures,
 images match their recorded real format and the entry point ``media/script/main.nut`` exists.
 
-Usage: python tools/verify_sqpak.py game.pak [--json] [--quiet]
+Usage: python tools/verify_sqpak.py game.pak [--check-payloads] [--json] [--quiet]
 Exit code 0 = valid, 1 = errors found, 2 = unreadable file.
 """
 
@@ -17,6 +17,7 @@ import json
 import os
 import struct
 import sys
+import zlib
 from typing import Dict, List, Optional, Sequence
 
 HEADER = struct.Struct("<8sIIQQ")
@@ -86,7 +87,93 @@ def _read(fh, offset: int, length: int) -> bytes:
     return fh.read(length)
 
 
-def verify(path: str) -> Result:
+def _png_dimensions(fh, offset: int, length: int) -> tuple[int, int]:
+    """Check each chunk inside this entry, streaming even very large IDATs."""
+    pos = 8
+    dimensions = None
+    image_bytes = 0
+    while pos + 12 <= length:
+        size, tag = struct.unpack(">I4s", _read(fh, offset + pos, 8))
+        if size > length - pos - 12:
+            raise ValueError("chunk PNG fuera del payload")
+        if tag == b"IHDR":
+            if pos != 8 or size != 13:
+                raise ValueError("IHDR de PNG inválido")
+            dimensions = struct.unpack(">II", _read(fh, offset + pos + 8, 8))
+        elif dimensions is None:
+            raise ValueError("falta IHDR inicial de PNG")
+        if tag == b"IDAT":
+            image_bytes += size
+        crc = zlib.crc32(tag)
+        pos += 8
+        remaining = size
+        while remaining:
+            chunk = _read(fh, offset + pos, min(remaining, 65536))
+            if not chunk:
+                raise ValueError("datos PNG truncados")
+            crc = zlib.crc32(chunk, crc)
+            remaining -= len(chunk)
+            pos += len(chunk)
+        if crc != struct.unpack(">I", _read(fh, offset + pos, 4))[0]:
+            raise ValueError(f"CRC de PNG incorrecto en {tag!r}")
+        pos += 4
+        if tag == b"IEND":
+            if size or not image_bytes or pos != length:
+                raise ValueError("fin de PNG inválido o sin datos")
+            return dimensions
+    raise ValueError("falta IEND de PNG")
+
+
+def _image_dimensions(fh, offset: int, length: int, fmt: str, head: bytes) -> tuple[int, int]:
+    if fmt == "png":
+        return _png_dimensions(fh, offset, length)
+    if fmt == "webp" and length >= 25:
+        if int.from_bytes(head[4:8], "little") + 8 != length:
+            raise ValueError("longitud RIFF de WebP incoherente")
+        chunk = head[12:16]
+        size = int.from_bytes(head[16:20], "little")
+        if size + 20 > length:
+            raise ValueError("chunk WebP truncado")
+        if chunk == b"VP8X" and size == 10:
+            return 1 + int.from_bytes(head[24:27], "little"), 1 + int.from_bytes(head[27:30], "little")
+        if chunk == b"VP8L" and size >= 5 and head[20] == 0x2F:
+            bits = int.from_bytes(head[21:25], "little")
+            return 1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF)
+        if chunk == b"VP8 " and size >= 10 and head[23:26] == b"\x9d\x01\x2a":
+            w, h = struct.unpack_from("<HH", head, 26)
+            return w & 0x3FFF, h & 0x3FFF
+    if fmt == "jpg":
+        pos = 2
+        while pos + 4 <= length:
+            prefix, marker, size = struct.unpack(">BBH", _read(fh, offset + pos, 4))
+            if prefix != 0xFF or marker in (0xDA, 0xD9):
+                break
+            if marker == 0xFF:
+                pos += 1
+                continue
+            if marker == 1 or 0xD0 <= marker <= 0xD7:
+                pos += 2
+                continue
+            if size < 2 or pos + 2 + size > length:
+                break
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC) and size >= 8:
+                h, w = struct.unpack(">HH", _read(fh, offset + pos + 5, 4))
+                return w, h
+            pos += 2 + size
+    if fmt == "bmp" and length >= 26:
+        dib = int.from_bytes(head[14:18], "little")
+        if dib == 12:
+            return struct.unpack_from("<HH", head, 18)
+        if 40 <= dib <= length - 14:
+            w, h = struct.unpack_from("<ii", head, 18)
+            return w, abs(h)
+    if fmt == "dds" and length >= 128 and int.from_bytes(head[4:8], "little") == 124:
+        h, w = struct.unpack_from("<II", head, 12)
+        return w, h
+    raise ValueError(f"cabecera de imagen inválida o no admitida ({fmt})")
+
+
+def verify(path: str, *, check_payloads: bool = False) -> Result:
     res = Result()
     size = os.path.getsize(path)
     with open(path, "rb") as fh:
@@ -120,6 +207,7 @@ def verify(path: str) -> Result:
         ranges: Dict[int, int] = {}
         kinds: Dict[str, int] = {}
         aliases = 0
+        checked = {}
         for e in entries:
             key = e.get("key", "")
             off = e.get("offset", -1)
@@ -182,6 +270,16 @@ def verify(path: str) -> Result:
                 cx, cy = e.get("cropX", 0), e.get("cropY", 0)
                 if ow and (cx < 0 or cy < 0 or cx + cw > ow or cy + ch > oh):
                     res.error(f"{key}: recorte fuera de la imagen original")
+                if check_payloads and (not check or check(head)):
+                    identity = (off, length, real)
+                    try:
+                        if identity not in checked:
+                            checked[identity] = _image_dimensions(fh, off, length, real, head)
+                        width, height = checked[identity]
+                        if not width or not height or (cw and width != cw) or (ch and height != ch):
+                            res.error(f"{key}: dimensiones del payload {width}x{height} incompatibles con el TOC")
+                    except (ValueError, struct.error) as exc:
+                        res.error(f"{key}: {exc}")
         # Non-alias payloads must not overlap.
         last_end = 0
         for off in sorted(ranges):
@@ -204,6 +302,8 @@ def verify(path: str) -> Result:
             res.warn("contiene shaders .cso (no se usan en iOS)")
         res.stats = {"entries": len(entries), "aliases": aliases, "kinds": kinds, "bytes": size,
                      "game": toc.get("game", {})}
+        if check_payloads:
+            res.stats["imagePayloadsChecked"] = len(checked)
     return res
 
 
@@ -215,9 +315,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("pak")
     ap.add_argument("--json", action="store_true", help="salida JSON")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--check-payloads", action="store_true",
+                    help="verifica CRC de cada chunk PNG y cabeceras y dimensiones de imágenes")
     args = ap.parse_args(argv)
     try:
-        res = verify(args.pak)
+        res = verify(args.pak, check_payloads=args.check_payloads)
     except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

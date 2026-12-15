@@ -859,6 +859,91 @@ TEST(sound_commands_and_volumes) {
     }
 }
 
+TEST(audio_restore_requeues_position_pause_groups_fades_and_one_shots) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("loop.ogg", bytes("OggS"), "audio", "ogg");
+    Env env(w, "audio_restore");
+    CHECK(env.run(R"(
+        mix <- SQSoundDevice(); mix.setMasterVolume(0.5); mix.setTypeVolume(2, 0.5);
+        mix.setGroupVolume("music", 0.5); mix.setGroupVolume(7, 0.8);
+        snd <- SQSound("loop.ogg"); snd.setType(2); snd.setVolume(0.8);
+        snd.addSoundGroup("music"); snd.addSoundGroup(7); snd.play(true, 1000);
+        fx <- SQSound("loop.ogg"); fx.play(false);
+    )"));
+    auto &vm = *env.vm;
+    for (int i = 0; i < 4; ++i) vm.tick(0.1);
+    for (const auto &state : vm.mediaStates()) {
+        vm.reportMedia(state.id, false, true, false, state.loop ? 2600 : 75, 4000, 0, 0);
+    }
+    CHECK(env.run(R"(
+        snd.pause(); saved <- { music = snd, effect = fx };
+        ok <- SerializeRootTable("audio.dat", saved, null, null);
+        snd.stop(); fx.stop();
+        mix.setGroupVolume("music", 0.25);
+    )"));
+    vm.takeMediaCommands();
+    CHECK(env.run("back <- {};\nok = ok && DeserializeRootTable(\"audio.dat\", back, null, null);"));
+    CHECK_EQ(env.eval("ok && back.music.isPaused() && back.effect.isPlaying()"), std::string("true"));
+    CHECK_EQ(env.eval("back.music.isFading() && back.music.getVolumeTimer() == 600"), std::string("true"));
+    CHECK_EQ(env.eval("back.music.getDurationTime()"), std::string("2600"));
+    CHECK_EQ(env.eval("back.music.getRemainTime()"), std::string("1400"));
+    CHECK_EQ(env.eval("back.music.serialize().groups.len()"), std::string("2"));
+    uint32_t id = static_cast<uint32_t>(std::strtoul(env.eval("back.music.getObjectId()").c_str(), nullptr, 10));
+    CHECK(id != 0);
+    std::vector<int> batch;
+    bool oneShotSeek = false;
+    for (const auto &c : vm.takeMediaCommands()) {
+        if (c.id == id) {
+            batch.push_back(c.op);
+            if (c.op == MediaCommand::Seek) CHECK(c.valueMs == 2600);
+        } else if (c.op == MediaCommand::Seek && c.valueMs == 75) oneShotSeek = true;
+    }
+    CHECK(batch == std::vector<int>({MediaCommand::Load, MediaCommand::Play, MediaCommand::Seek, MediaCommand::Pause}));
+    CHECK(oneShotSeek);
+    CHECK(env.run("back.music.onResume();"));
+    vm.tick(0.1);
+    auto volume = [&](uint32_t soundId) {
+        for (const auto &m : vm.mediaStates()) if (m.id == soundId) return m.volume;
+        return -1.0f;
+    };
+    // 0.4 halfway through fade, with the current master, type and both groups.
+    CHECK(std::fabs(volume(id) - 0.02f) < 0.0001f);
+    CHECK(env.run("back.music.stop(400);"));
+    vm.tick(0.1);
+    CHECK(std::fabs(volume(id) - 0.015f) < 0.0001f);
+    CHECK(env.run(R"(
+        stopState <- back.music.serialize();
+        late <- SQSound(); late.deserialize(stopState);
+    )"));
+    CHECK_EQ(env.eval("late.isFading() && late.isPlaying()"), std::string("true"));
+    for (int i = 0; i < 3; ++i) vm.tick(0.1);
+    CHECK_EQ(env.eval("!late.isFading() && !late.isPlaying() && !late.isPaused()"), std::string("true"));
+    CHECK(env.run("legacy <- SQSound(); legacy.deserialize({path=\"loop.ogg\", loop=true, playing=true, volume=0.6});"));
+    CHECK_EQ(env.eval("legacy.isPlaying() && !legacy.isFading() && legacy.getDurationTime()==0"), std::string("true"));
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(reboot_separates_pending_media_input_and_dialogs) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("loop.ogg", bytes("OggS"), "audio", "ogg");
+    w.addText("media/script/main.nut", "snd <- SQSound(\"loop.ogg\"); snd.play(true); RebootRequest(); "
+              "SQApp().showMessageBox(\"Prompt\", \"Demo\", 0);", "script", "nut");
+    Env env(w, "reboot");
+    env.vm->setTouches({{5, 11, 9, 0}});
+    CHECK(env.vm->start());
+    CHECK(env.vm->rebootRequested());
+    env.vm.reset();
+    env.vm = std::make_unique<DieselVM>(env.pak, &env.host);
+    std::string error;
+    CHECK(env.vm->boot((env.dir / "save").generic_string(), (env.dir / "tmp").generic_string(), &error));
+    MessageBoxRequest box;
+    CHECK(!env.vm->takeMessageBox(box) && !env.vm->rebootRequested());
+    CHECK(env.vm->takeMediaCommands().empty() && env.vm->input().touches.empty() && !env.vm->input().left);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
 TEST(touch_drives_mouse_and_right_click) {
     SQPakWriter w;
     w.addText("setting.ini", kSetting, "config", "ini");
@@ -992,6 +1077,7 @@ TEST(vorbis_wrapper_rejects_garbage) {
     CHECK(dv_open_memory(junk, sizeof(junk)) == nullptr);
     CHECK(dv_open_memory(nullptr, 0) == nullptr);
     CHECK_EQ(dv_channels(nullptr), 0);
+    CHECK_EQ(dv_read_looped(nullptr, nullptr, 2, 8192), 0);
 }
 
 TEST(save_sandbox_and_config) {
@@ -1085,6 +1171,55 @@ TEST(scrp_constant_table_trailer_loads_into_const_and_root) {
     CHECK_EQ(env.eval("TEST_CONST_STR"), std::string("diesel"));
     CHECK_EQ(env.eval("getconsttable().TEST_CONST_INT"), std::string("12345"));
     CHECK_EQ(env.eval("TEST_CONST_NULL == null"), std::string("true"));
+}
+
+TEST(stream_load_preserves_task_receiver) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.addText("media/script/main.nut", R"(
+        class Controller {
+            request = 0;
+            function run() {
+                while (true) {
+                    ::observed = request;
+                    ::same = (this == ::controller);
+                    ::Suspend();
+                }
+            }
+        }
+        observed <- 0;
+        same <- false;
+        controller <- Controller();
+        controller.request = 7;
+        links <- [controller, controller.weakref()];
+        controller.run();
+    )", "script", "nut");
+    Env env(w, "task_receiver");
+    CHECK(env.vm->start());
+    CHECK_EQ(env.eval("observed"), std::string("7"));
+    CHECK(env.run(R"(
+        function orderCb(o) { return 0; }
+        CreateReferenceTable(orderCb, []);
+        local f = SQFile("::SAVEFILE::");
+        f.open("controller.sav", 1);
+        wrote <- SerializeRootTable("::SAVEFILE::", orderCb, orderCb);
+        f.close();
+        ClearReferenceTable();
+        controller.request = 99;
+        local r = SQFile("::LOADFILE::");
+        r.open("controller.sav", 0);
+        loaded <- DeserializeRootTable("::LOADFILE::", orderCb, orderCb, orderCb);
+        r.close();
+    )"));
+    CHECK_EQ(env.eval("wrote"), std::string("0"));
+    CHECK_EQ(env.eval("loaded"), std::string("0"));
+    CHECK_EQ(env.eval("controller.request"), std::string("7"));
+    CHECK_EQ(env.eval("links[0] == controller && links[1] == controller"), std::string("true"));
+    CHECK(env.run("controller.request = 2;"));
+    env.vm->tick(1.0 / 60);
+    CHECK_EQ(env.eval("same"), std::string("true"));
+    CHECK_EQ(env.eval("observed"), std::string("2"));
+    CHECK_EQ(env.host.errors(), 0);
 }
 
 TEST(diesel_stream_serializer_and_nul_strings) {

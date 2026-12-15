@@ -713,6 +713,8 @@ final class DieselRenderer {
 
     func removeAll() {
         activeScreens.removeAll()
+        warned.removeAll()
+        lastNodeCount = 0
         for state in nodes.values { state.node.removeFromParent() }
         nodes.removeAll()
         for video in videoNodes.values { video.removeFromParent() }

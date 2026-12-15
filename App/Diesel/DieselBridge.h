@@ -226,7 +226,9 @@ typedef NS_ENUM(NSInteger, DSLMediaOp) {
 @property (nonatomic, readonly) int64_t position;
 - (BOOL)seekToFrame:(int64_t)frame NS_SWIFT_NAME(seek(toFrame:));
 /// Decodes up to `frames` frames into a new buffer (nil at the end). `rms` receives the RMS level.
-- (nullable AVAudioPCMBuffer *)readBufferWithFrames:(AVAudioFrameCount)frames format:(AVAudioFormat *)format rms:(float *)rms NS_SWIFT_NAME(readBuffer(withFrames:format:rms:));
+- (nullable AVAudioPCMBuffer *)readBufferWithFrames:(AVAudioFrameCount)frames format:(AVAudioFormat *)format
+                                             looping:(BOOL)looping rms:(float *)rms
+    NS_SWIFT_NAME(readBuffer(withFrames:format:looping:rms:));
 @end
 
 NS_ASSUME_NONNULL_END

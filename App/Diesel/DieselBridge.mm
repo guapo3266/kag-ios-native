@@ -585,7 +585,8 @@ public:
     return dv_seek(_decoder, frame) != 0;
 }
 
-- (AVAudioPCMBuffer *)readBufferWithFrames:(AVAudioFrameCount)frames format:(AVAudioFormat *)format rms:(float *)rms {
+- (AVAudioPCMBuffer *)readBufferWithFrames:(AVAudioFrameCount)frames format:(AVAudioFormat *)format
+                                   looping:(BOOL)looping rms:(float *)rms {
     if (frames == 0 || format.commonFormat != AVAudioPCMFormatFloat32 || format.isInterleaved) return nil;
     AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
     if (!buffer) return nil;
@@ -593,14 +594,15 @@ public:
     NSInteger srcChannels = dv_channels(_decoder);
     if (outChannels <= 0 || srcChannels <= 0) return nil;
     float *const *dest = buffer.floatChannelData;
+    auto readPCM = looping ? dv_read_looped : dv_read;
     int got;
     if (srcChannels == outChannels) {
-        got = dv_read(_decoder, dest, static_cast<int>(outChannels), static_cast<int>(frames));
+        got = readPCM(_decoder, dest, static_cast<int>(outChannels), static_cast<int>(frames));
     } else {
         // Decode the first min(src, out) channels, then copy the last decoded one into the rest
         // (mono -> stereo duplicates; extra source channels are dropped by stb_vorbis).
         NSInteger n = MIN(srcChannels, outChannels);
-        got = dv_read(_decoder, dest, static_cast<int>(n), static_cast<int>(frames));
+        got = readPCM(_decoder, dest, static_cast<int>(n), static_cast<int>(frames));
         for (NSInteger c = n; c < outChannels && got > 0; ++c) std::memcpy(dest[c], dest[n - 1], sizeof(float) * static_cast<size_t>(got));
     }
     if (got <= 0) return nil;

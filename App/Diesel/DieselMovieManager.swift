@@ -11,6 +11,8 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
     private let archive: DSLArchive
     private let loaderQueue = DispatchQueue(label: "diesel.movie.loader")
     private var movies: [UInt32: Movie] = [:]
+    private var muted = false
+    private var inBackground = false
     var log: ((String) -> Void)?
 
     private final class Movie {
@@ -61,7 +63,7 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
             movie.finished = false
             movie.paused = false
             movie.playing = true
-            movie.player.play()
+            if !inBackground { movie.player.play() }
         case .stop:
             guard let movie = movies[command.mediaId] else { return }
             movie.player.pause()
@@ -76,7 +78,7 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
         case .resume:
             if let movie = movies[command.mediaId], movie.playing {
                 movie.paused = false
-                movie.player.play()
+                if !inBackground { movie.player.play() }
             }
         case .seek:
             movies[command.mediaId]?.player.seek(to: CMTime(seconds: command.valueMs / 1000, preferredTimescale: 600))
@@ -104,14 +106,15 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
         asset.resourceLoader.setDelegate(self, queue: loaderQueue)
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
+        player.isMuted = muted
         player.actionAtItemEnd = .pause
         let movie = Movie(id: id, path: path, player: player)
         movie.observer = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item,
-                                                                queue: .main) { [weak movie] _ in
-            guard let movie = movie else { return }
+                                                                queue: .main) { [weak self, weak movie] _ in
+            guard let self, let movie, self.movies[id] === movie, movie.playing else { return }
             if movie.loop {
                 movie.player.seek(to: .zero)
-                movie.player.play()
+                if !self.inBackground && !movie.paused { movie.player.play() }
             } else {
                 movie.playing = false
                 movie.finished = true
@@ -121,7 +124,10 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     private func remove(_ movie: Movie) {
+        movie.playing = false
         movie.player.pause()
+        movie.player.currentItem?.cancelPendingSeeks()
+        movie.player.currentItem?.asset.cancelLoading()
         movie.node.removeFromParent()
         if let observer = movie.observer {
             NotificationCenter.default.removeObserver(observer)
@@ -147,7 +153,8 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
         for movie in movies.values {
             let position = movie.player.currentTime().seconds
             let duration = movie.player.currentItem?.duration.seconds ?? 0
-            engine.reportMedia(movie.id, movie: true, playing: movie.playing && !movie.paused && !movie.finished, finished: movie.finished,
+            engine.reportMedia(movie.id, movie: true, playing: movie.playing && !movie.paused && !inBackground && !movie.finished,
+                               finished: movie.finished,
                                positionMs: position.isFinite ? position * 1000 : 0,
                                durationMs: duration.isFinite ? duration * 1000 : 0, amplitude: 0, pulse: 0)
             movie.finished = false
@@ -155,15 +162,18 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     func setMuted(_ muted: Bool) {
+        self.muted = muted
         for movie in movies.values { movie.player.isMuted = muted }
     }
 
     func pauseAll() {
+        inBackground = true
         for movie in movies.values { movie.player.pause() }
     }
 
     func resumeAll() {
-        for movie in movies.values where movie.playing { movie.player.play() }
+        inBackground = false
+        for movie in movies.values where movie.playing && !movie.paused { movie.player.play() }
     }
 
     func shutdown() {

@@ -600,7 +600,7 @@ std::vector<MethodDef> soundMethods() {
         METHOD("setVolume", SELF(SoundObj); float to = normVolume(a.num(0, 1)); double t = a.num(1);
                if (t > 0) { float from = s->volume; if (s->volumeTw.active) { float cur[1]; s->volumeTw.value(cur); from = cur[0]; }
                    s->volumeTw.start(1, &from, &to, t, a.num(2)); s->stopAfterFade = false; }
-               else s->volumeTw.active = false;
+               else { s->volumeTw.active = false; s->stopAfterFade = false; }
                s->volume = to; return 0;),
         METHOD("getVolume", SELF(SoundObj); return retFloat(v, s->volume);),
         METHOD("setPan", SELF(SoundObj); float p = a.num(0); if (p > 1 || p < -1) p /= 100.0f; s->pan = std::max(-1.0f, std::min(1.0f, p)); return 0;),

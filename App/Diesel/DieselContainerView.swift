@@ -38,7 +38,7 @@ struct DieselContainerView: View {
             }
 
             if let box = session.messageBox {
-                DieselMessageBoxView(box: box) { session.answer($0) }
+                DieselMessageBoxView(box: box) { session.answer($0, for: box) }
                     .transition(.opacity)
             }
 

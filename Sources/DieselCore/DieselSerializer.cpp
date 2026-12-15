@@ -887,7 +887,7 @@ struct Loader {
 
     bool tagIs(const ParsedEntry &e, const char *t) const { return std::memcmp(e.tag, t, 4) == 0; }
 
-    SQObjectPtr readValue(Reader &r) {
+    SQObjectPtr readValue(Reader &r, uint32_t *refIndex = nullptr) {
         uint8_t k = r.u8();
         switch (k) {
             case 0: return SQObjectPtr();
@@ -900,9 +900,46 @@ struct Loader {
                     r.ok = false;
                     return SQObjectPtr();
                 }
+                if (refIndex) *refIndex = i;
                 return objs[i];
             }
             default: r.ok = false; return SQObjectPtr();
+        }
+    }
+
+    // The scheduler survives a stream load. Replacing a root controller leaves its active
+    // methods waiting on the old 'this'. Bind before closures, weak refs and fields use objs.
+    void bindTaskReceivers() {
+        if (type(target) != OT_TABLE || _table(target) != _table(v->_roottable) ||
+            entries.empty() || !tagIs(entries[0], "TABL")) return;
+        std::set<SQInstance *> receivers;
+        for (auto *t : d->activeTaskThreads()) {
+            SQInteger base = t->_stackbase;
+            for (SQInteger f = t->_callsstacksize - 1; f >= 0 && base >= 0 && base < t->_top; --f) {
+                const auto &frame = t->_callsstack[f];
+                const auto &self = t->_stack[base];
+                if (type(frame._closure) == OT_CLOSURE && type(self) == OT_INSTANCE &&
+                    !_instance(self)->_userpointer && !_instance(self)->_class->_typetag) {
+                    receivers.insert(_instance(self));
+                }
+                base -= frame._prevstkbase;
+            }
+        }
+        if (receivers.empty()) return;
+        Reader r(entries[0].data, entries[0].size);
+        readValue(r);  // delegate
+        uint32_t count = r.u32();
+        std::set<uint32_t> bound;
+        for (uint32_t j = 0; j < count && r.ok && !receivers.empty(); ++j) {
+            SQObjectPtr key = readValue(r), current;
+            uint32_t index = 0;
+            SQObjectPtr saved = readValue(r, &index);
+            if (type(key) != OT_STRING || type(saved) != OT_INSTANCE || !tagIs(entries[index], "INST") ||
+                !f1.keep(v, key, saved) || !_table(target)->Get(key, current) || type(current) != OT_INSTANCE ||
+                _instance(current)->_class != _instance(saved)->_class || !receivers.count(_instance(current)) ||
+                !bound.insert(index).second) continue;
+            objs[index] = current;
+            receivers.erase(_instance(current));
         }
     }
 
@@ -1569,6 +1606,7 @@ SQInteger g_DeserializeRootTable(HSQUIRRELVM v) {
     for (uint32_t i = 0; i < n; ++i) {
         if (!l.tagIs(l.entries[i], "THRD")) l.create(i);
     }
+    if (streamMode) l.bindTaskReceivers();
     for (uint32_t i = 0; i < n; ++i) l.createClosure(i);
     for (uint32_t i = 0; i < n; ++i) {
         if (!l.createLate(i)) {
