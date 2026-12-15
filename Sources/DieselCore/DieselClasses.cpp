@@ -857,7 +857,9 @@ std::vector<MethodDef> appMethods() {
         METHOD("getTouchStartPosition", Args a(v); const auto *t = touchAt(v, a.integer(0)); return t ? retVec2(v, t->startX, t->startY) : retVec2(v, 0, 0);),
         METHOD("getTouchTime", Args a(v); const auto *t = touchAt(v, a.integer(0)); return retInt(v, t ? static_cast<int>(D(v)->nowMs() - t->startMs) : 0);),
         METHOD("getTouchVelocity", Args a(v); const auto *t = touchAt(v, a.integer(0)); return t ? retVec2(v, t->vx, t->vy) : retVec2(v, 0, 0);),
-        METHOD("clearTouchInput", auto &ts = D(v)->input().touches; for (auto &t : ts) { if (t.state == 1) t.state = 2; t.prevX = t.x; t.prevY = t.y; t.moving = false; }
+        METHOD("clearTouchInput", auto &ts = D(v)->input().touches;
+               ts.erase(std::remove_if(ts.begin(), ts.end(), [](const InputState::Touch &t) { return t.state == 3; }), ts.end());
+               for (auto &t : ts) { if (t.state == 1) t.state = 2; t.prevX = t.x; t.prevY = t.y; t.moving = false; }
                return 0;),
         // Mouse / keyboard / gamepad
         METHOD("getCursorPosition", auto &in = D(v)->input(); return retVec2(v, in.cursorX, in.cursorY);),

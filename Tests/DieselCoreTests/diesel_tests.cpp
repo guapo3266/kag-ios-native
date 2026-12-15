@@ -1030,9 +1030,9 @@ TEST(gesture_arbitration_hover_drag_wheel_and_cancel) {
     tick();
     CHECK_EQ(env.eval("log.top()[0]==0 && log.top()[1]==0 && log.top()[2]==15"), std::string("true"));
     tick();
-    CHECK_EQ(env.eval("log.top()[0]==2 && log.top()[1]==1 && log.top()[4]"), std::string("true"));
+    CHECK_EQ(env.eval("log.top()[0]==2 && log.top()[1]==0 && log.top()[4]"), std::string("true"));
     tick();
-    CHECK_EQ(env.eval("log.top()[0]==3 && log.top()[1]==2 && log.top()[3]==19"), std::string("true"));
+    CHECK_EQ(env.eval("log.top()[0]==3 && log.top()[1]==0 && log.top()[3]==19"), std::string("true"));
     one(3, 34, 30);
     tick();
     CHECK_EQ(env.eval("ups"), std::string("1"));
@@ -1698,6 +1698,66 @@ TEST(serializer_skips_argument_taking_serialize_hook) {
     CHECK_EQ(env.eval("back.a.v"), std::string("7"));
     CHECK_EQ(env.eval("back.b.v"), std::string("99"));
     CHECK(!env.host.contains("falló"));
+}
+
+TEST(single_tap_triggers_dual_mouse_touch_wait_only_once) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.addText("media/script/main.nut", R"(
+        local app = SQApp();
+        Advances <- 0;
+        while (true) {
+            local mouseDown = app.getMouseButtonStateL() == 2;
+            local touchUp = app.getTouchContactNum() > 0 && app.getTouchState(0) == 3;
+            if (mouseDown || touchUp) Advances++;
+            Suspend();
+        }
+    )", "script", "nut");
+    Env env(w, "single_tap_once");
+    CHECK(env.vm->start());
+    auto &vm = *env.vm;
+    DieselGestures input;
+    double now = 1.0;
+    auto tick = [&]() {
+        now += 1.0 / 60;
+        input.advance(vm, 1.0 / 60);
+        vm.tick(1.0 / 60);
+    };
+    auto tap = [&](int holdFrames, bool jitter) {
+        Contact c{{1, 400, 300, 0}, 200, 150};
+        input.submit(vm, {c}, 390, now);
+        for (int i = 0; i < holdFrames; ++i) {
+            if (jitter && i == 1) {
+                c.canvas.phase = 1;
+                c.canvas.x += 2;
+                c.x += 1;
+                input.submit(vm, {c}, 390, now);
+            }
+            tick();
+        }
+        c.canvas.phase = 3;
+        input.submit(vm, {c}, 390, now);
+        for (int i = 0; i < 6; ++i) tick();
+    };
+    tap(0, false);   // sub-frame tap
+    CHECK_EQ(env.eval("Advances"), std::string("1"));
+    tap(4, false);   // normal tap
+    CHECK_EQ(env.eval("Advances"), std::string("2"));
+    tap(10, false);  // held tap
+    CHECK_EQ(env.eval("Advances"), std::string("3"));
+    tap(5, true);    // tap with micro-jitter
+    CHECK_EQ(env.eval("Advances"), std::string("4"));
+
+    // clearTouchInput must also clear UP (state 3) when direct touches are fed.
+    TouchPoint t{9, 100, 100, 0};
+    vm.setTouches({t});
+    vm.tick(1.0 / 60);
+    t.phase = 3;
+    vm.setTouches({t});
+    CHECK_EQ(env.eval("SQApp().getTouchState(0)"), std::string("3"));
+    CHECK(env.run("SQApp().clearTouchInput();"));
+    CHECK_EQ(env.eval("SQApp().getTouchContactNum()"), std::string("0"));
+    CHECK_EQ(env.host.errors(), 0);
 }
 
 // ------------------------------------------------------------------ runner

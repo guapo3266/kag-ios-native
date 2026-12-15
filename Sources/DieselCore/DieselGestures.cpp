@@ -113,8 +113,11 @@ void DieselGestures::advance(DieselVM &vm, double seconds) {
     grace_ -= seconds;
     if (point.phase == 0 && grace_ > 0) return;
     events_.pop_front();
-    if (point.phase < 0) vm.setMouse(point.x, point.y, false, false, 0);
-    else vm.setTouches({point});
+    // Drive the VM through a single pointer channel (mouse) instead of emitting
+    // both mouse and touch simultaneously: scripts that accept either
+    // isMouseDownL() or isTouchUp() otherwise trigger twice on one tap (press
+    // and release), skipping multiple dialogue lines.
+    vm.setMouse(point.x, point.y, point.phase >= 0 && point.phase < 3, false, 0);
 }
 
 }  // namespace diesel

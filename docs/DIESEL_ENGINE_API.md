@@ -160,7 +160,9 @@ invalid thread record says which call frame failed.
 Gestures:
 
 * One finger positions the cursor for a frame before pressing at the initial location. This
-  lets hover-driven sliders acquire focus. Moves coalesce per frame while dragging.
+  lets hover-driven sliders acquire focus. Moves coalesce per frame while dragging. Single-finger
+  input drives the mouse pointer channel without emitting duplicate touch contacts so scripts
+  checking both `isMouseDownL` and `isTouchUp` advance once per tap.
 * A stationary two-finger tap sends a right click after both fingers lift. Vertical motion
   sends one wheel step per 22 view points (up 6, down 5, idle 4). Once scrolling starts,
   changing direction keeps scrolling. Neither gesture forwards a left release.
