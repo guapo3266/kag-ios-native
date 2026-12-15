@@ -138,6 +138,7 @@ DieselVM::DieselVM(std::shared_ptr<SQPakArchive> archive, DieselHost *host)
 DieselVM::~DieselVM() {
     if (vm_) {
         if (serializerCleanup) serializerCleanup(this);
+        if (scriptProtosCleanup) scriptProtosCleanup(this);
         for (auto &t : tasks_) {
             if (!t->done) sq_release(vm_, &t->thread);
         }
@@ -309,6 +310,12 @@ std::string DieselVM::resolveScriptPath(const std::string &path) const {
 
 bool DieselVM::loadScript(HSQUIRRELVM v, const std::string &path, std::string *error) {
     std::string key = resolveScriptPath(path);
+    if (!loadScriptClosure(v, key, error)) return false;
+    registerScriptPrototypes(*this, v, key);
+    return true;
+}
+
+bool DieselVM::loadScriptClosure(HSQUIRRELVM v, const std::string &key, std::string *error) {
     std::vector<uint8_t> bytes;
     if (!archive_->readPath(key, bytes)) {
         if (error) *error = "script no encontrado: " + key;

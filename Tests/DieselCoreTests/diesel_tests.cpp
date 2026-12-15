@@ -500,7 +500,7 @@ TEST(serializer_graph_cycles_closures_threads) {
     CHECK_EQ(pr, size_t(0));
     CHECK(pc != std::string::npos && pt != std::string::npos && ps != std::string::npos);
     CHECK(pr < pc && pc < pt && pt < ps);
-    for (const char *tag : {"STRI", "TABL", "TABI", "ARRY", "INST", "CLOS", "CLOI", "THRD", "WEKI", "CLSI", "NTCI", "FUNC",
+    for (const char *tag : {"STRI", "TABL", "TABI", "ARRY", "INST", "CLOS", "CLOP", "THRD", "WEKI", "CLSI", "NTCI", "FUNC",
                             "FNCI"}) {
         bool found = file.find(tag) != std::string::npos;
         if (!found) std::printf("    falta la etiqueta %s\n", tag);
@@ -566,6 +566,18 @@ TEST(serializer_graph_cycles_closures_threads) {
     // Paths outside the save sandbox are refused.
     CHECK(env.run("Outside <- SerializeRootTable(\"../escape.dat\", save, null, null);"));
     CHECK_EQ(env.eval("Outside"), std::string("false"));
+
+    // Version 1 files (written before CLOP / FNCS) still load.
+    CHECK(env.run("plain <- { a = 1, list = [\"x\", 2.5] };\nSavedV1 <- SerializeRootTable(\"save/v1.dat\", plain, null, null);"));
+    CHECK_EQ(env.eval("SavedV1"), std::string("true"));
+    std::string v1 = readFile(env.dir / "save" / "save" / "v1.dat");
+    CHECK(v1.size() > 17 && v1[13] == 2);
+    if (v1.size() > 17) v1[13] = 1;  // ROOT\0 + u32 length + u32 magic, then u32 version
+    f = std::fopen((env.dir / "save" / "save" / "v1.dat").string().c_str(), "wb");
+    std::fwrite(v1.data(), 1, v1.size(), f);
+    std::fclose(f);
+    CHECK(env.run("backV1 <- {};\nLoadedV1 <- DeserializeRootTable(\"save/v1.dat\", backV1, null, null);"));
+    CHECK_EQ(env.eval("LoadedV1 && backV1.a == 1 && backV1.list[1] == 2.5"), std::string("true"));
 }
 
 TEST(serializer_root_table_and_reference_table) {
@@ -1112,6 +1124,103 @@ TEST(diesel_op_tostring_and_save_return_codes) {
     env.vm->setMouse(50, 30, false, false, 0);
     env.vm->tick(1.0 / 60);
     CHECK_EQ(env.eval("s1.isUp() && s2.isUp()"), std::string("true"));
+}
+
+
+namespace {
+
+std::string sceneScript(const std::string &tag, int bias) {
+    // Every scene redefines ::main (real Diesel Import semantics) and runs its story in a coroutine.
+    return "function main(n) {\n"
+           "  local total = n + " + std::to_string(bias) + ";\n"
+           "  local label = \"" + tag + "\";\n"
+           "  try {\n"
+           "    while (true) { local add = ::suspend(total); total += add; }\n"
+           "  } catch (e) { return -1; }\n"
+           "}\n";
+}
+
+const char *kStreamSave =
+    "function orderCb(o) { return 0; }\n"
+    "function dummyCb(o = null) { return 0; }\n"
+    "CreateReferenceTable(orderCb, []);\n"
+    "local f = SQFile(\"::SAVEFILE::\");\n"
+    "OpenW <- f.open(\"quick.sav\", 1);\n"
+    "SerRc <- SerializeRootTable(\"::SAVEFILE::\", dummyCb, dummyCb);\n"
+    "f.close();\n"
+    "ClearReferenceTable();\n";
+
+const char *kStreamLoad =
+    "function orderCb(o) { return 0; }\n"
+    "function dummyCb(o = null) { return 0; }\n"
+    "local r = SQFile(\"::LOADFILE::\");\n"
+    "OpenR <- r.open(\"quick.sav\", 0);\n"
+    "DesRc <- DeserializeRootTable(\"::LOADFILE::\", dummyCb, dummyCb, dummyCb);\n"
+    "r.close();\n";
+
+void addScenes(SQPakWriter &w) {
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.addText("media/script/scene_a.nut", sceneScript("A", 0), "script", "nut");
+    w.addText("media/script/scene_b.nut", "function main() { return 1; }\n", "script", "nut");
+    w.add("media/script/scene_c.nut", scrp(sceneScript("C", 100), "media/script/scene_c.nut"), "script", "scrp");
+}
+
+}  // namespace
+
+TEST(serializer_thread_survives_scene_switch_redefining_main) {
+    SQPakWriter w;
+    addScenes(w);
+    Env env(w, "scene_switch");
+    CHECK(env.run("Import(\"scene_a.nut\");\n"
+                  "gStory <- ::newthread(::main);\n"
+                  "First <- gStory.call(10);\n"));
+    CHECK_EQ(env.eval("First"), std::string("10"));
+    CHECK(env.run(kStreamSave));
+    CHECK_EQ(env.eval("SerRc"), std::string("0"));
+    // Another scene replaces ::main before the quick load.
+    CHECK(env.run("Import(\"scene_b.nut\");\ngStory = null;\n"));
+    CHECK(env.run(kStreamLoad));
+    CHECK_EQ(env.eval("DesRc"), std::string("0"));
+    CHECK_EQ(env.eval("gStory.getstatus()"), std::string("suspended"));
+    CHECK_EQ(env.eval("gStory.wakeup(5)"), std::string("15"));
+    CHECK_EQ(env.eval("gStory.wakeup(1)"), std::string("16"));
+    // ::main is restored to the saved scene's function (main(n)), not the live one (main()).
+    CHECK_EQ(env.eval("::main.getinfos().parameters.len()"), std::string("2"));
+    CHECK_EQ(env.eval("::main.getinfos().src"), std::string("media/script/scene_a.nut"));
+}
+
+TEST(serializer_thread_loads_into_fresh_vm) {
+    SQPakWriter w;
+    addScenes(w);
+    std::string saved;
+    {
+        Env env(w, "fresh_vm_save");
+        CHECK(env.run("Import(\"scene_c.nut\");\n"
+                      "gStory <- ::newthread(::main);\n"
+                      "First <- gStory.call(1);\n"
+                      "gStory.wakeup(2);\n"));
+        CHECK(env.run(kStreamSave));
+        CHECK_EQ(env.eval("SerRc"), std::string("0"));
+        saved = readFile(env.dir / "save" / "quick.sav");
+    }
+    CHECK(saved.size() > 32);
+    // The story's code is named by script file (FNCS), not copied as bytecode.
+    CHECK(saved.find("FNCS") != std::string::npos);
+    CHECK(saved.find("media/script/scene_c.nut") != std::string::npos);
+    Env fresh(w, "fresh_vm_load");
+    {
+        FILE *f = std::fopen((fresh.dir / "save" / "quick.sav").string().c_str(), "wb");
+        if (f) {
+            std::fwrite(saved.data(), 1, saved.size(), f);
+            std::fclose(f);
+        }
+    }
+    // Boot state of a rebooted game: a different ::main, scene_c.nut never imported.
+    CHECK(fresh.run("Import(\"scene_b.nut\");\n"));
+    CHECK(fresh.run(kStreamLoad));
+    CHECK_EQ(fresh.eval("DesRc"), std::string("0"));
+    CHECK_EQ(fresh.eval("gStory.getstatus()"), std::string("suspended"));
+    CHECK_EQ(fresh.eval("gStory.wakeup(4)"), std::string("107"));
 }
 
 // ------------------------------------------------------------------ runner

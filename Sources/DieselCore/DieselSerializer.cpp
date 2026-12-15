@@ -9,13 +9,20 @@
 // REFT tags: STRI string, TABL table, TABI table identified by path (restored in place), ARRY array,
 // NTCI native closure by path, CLSI class (INSC index), INST instance, INSI instance identified by
 // path (restored in place), INRE reference to a live instance, WEKI weak reference, FUNC function
-// prototype bytecode, FNCI prototype identified through a live closure, CLOS closure, CLOI closure
-// by path, THRD thread/coroutine (idle or suspended, full call stack), THRI thread by path.
+// prototype bytecode, FNCI prototype identified through a live closure, FNCS prototype of a script
+// file (archive key + nested function indices), CLOS closure, CLOI closure by path (version 1 only),
+// CLOP closure by path with a full CLOS body, THRD thread/coroutine (idle or suspended, full call
+// stack), THRI thread by path.
+// CLOP: scenes redefine root functions (Import runs the script again, so ::main changes), and a
+// rebooted VM has not imported every scene yet. The live function at the path is reused only when
+// its code matches the saved one; otherwise the closure is rebuilt from its prototype (FNCS loads
+// the script from the archive without running it).
 // Object 0 is always the serialized root object and is restored into the object passed to
 // DeserializeRootTable, so cycles back to it keep their identity.
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <set>
 #include <unordered_map>
 
@@ -39,7 +46,7 @@ typedef std::vector<std::string> Path;
 typedef std::vector<uint8_t> Buf;
 
 constexpr uint32_t kMagic = 0x31565344u;  // "DSV1"
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;  // 2: CLOP and FNCS; version 1 files still load
 constexpr size_t kMaxObjects = 4u << 20;
 
 // ------------------------------------------------------------ bytes
@@ -298,6 +305,89 @@ SQObjectPtr resolvePath(HSQUIRRELVM v, const Path &path) {
     return cur;
 }
 
+std::string pathText(const Path &path) {
+    std::string out;
+    for (const auto &c : path) {
+        if (!out.empty()) out += ".";
+        out += c;
+    }
+    return out.empty() ? std::string("::") : out;
+}
+
+// ------------------------------------------------------------ script prototypes
+
+struct ProtoId {
+    std::string file;
+    std::vector<uint32_t> path;  // nested function indices from the file's root prototype
+};
+
+struct ScriptProtos {
+    std::unordered_map<const void *, ProtoId> ids;
+    std::unordered_map<std::string, SQObjectPtr> roots;  // latest root prototype of each file (kept alive)
+};
+
+ScriptProtos *scriptProtos(DieselVM *d, bool create) {
+    if (!d->scriptProtos && create) {
+        d->scriptProtos = new ScriptProtos();
+        d->scriptProtosCleanup = [](DieselVM *dvm) {
+            delete static_cast<ScriptProtos *>(dvm->scriptProtos);
+            dvm->scriptProtos = nullptr;
+        };
+    }
+    return static_cast<ScriptProtos *>(d->scriptProtos);
+}
+
+void forEachProto(SQFunctionProto *root, const std::function<void(SQFunctionProto *, const std::vector<uint32_t> &)> &fn) {
+    std::vector<std::pair<SQFunctionProto *, std::vector<uint32_t>>> stack;
+    stack.push_back({root, {}});
+    while (!stack.empty()) {
+        auto item = std::move(stack.back());
+        stack.pop_back();
+        fn(item.first, item.second);
+        if (item.second.size() >= 64) continue;
+        for (SQInteger k = 0; k < item.first->_nfunctions; ++k) {
+            if (type(item.first->_functions[k]) != OT_FUNCPROTO) continue;
+            auto child = item.second;
+            child.push_back(static_cast<uint32_t>(k));
+            stack.push_back({_funcproto(item.first->_functions[k]), std::move(child)});
+        }
+    }
+}
+
+/// Same bytecode, literals and nested functions: a saved call frame can resume in either.
+bool sameCode(SQFunctionProto *a, SQFunctionProto *b, int depth = 0) {
+    if (a == b) return true;
+    if (!a || !b || depth > 64) return false;
+    if (a->_ninstructions != b->_ninstructions || a->_nliterals != b->_nliterals || a->_nfunctions != b->_nfunctions ||
+        a->_nparameters != b->_nparameters || a->_noutervalues != b->_noutervalues || a->_stacksize != b->_stacksize) {
+        return false;
+    }
+    if (std::memcmp(a->_instructions, b->_instructions, sizeof(SQInstruction) * static_cast<size_t>(a->_ninstructions)) != 0) {
+        return false;
+    }
+    for (SQInteger k = 0; k < a->_nliterals; ++k) {
+        const SQObjectPtr &x = a->_literals[k];
+        const SQObjectPtr &y = b->_literals[k];
+        if (type(x) != type(y)) return false;
+        if (type(x) == OT_STRING) {
+            if (_string(x)->_len != _string(y)->_len ||
+                std::memcmp(_stringval(x), _stringval(y), static_cast<size_t>(_string(x)->_len) * sizeof(SQChar)) != 0) {
+                return false;
+            }
+        } else if (type(x) == OT_INTEGER) {
+            if (_integer(x) != _integer(y)) return false;
+        } else if (type(x) == OT_FLOAT) {
+            SQFloat fx = _float(x), fy = _float(y);
+            if (std::memcmp(&fx, &fy, sizeof(SQFloat)) != 0) return false;
+        }
+    }
+    for (SQInteger k = 0; k < a->_nfunctions; ++k) {
+        if (type(a->_functions[k]) != OT_FUNCPROTO || type(b->_functions[k]) != OT_FUNCPROTO) return false;
+        if (!sameCode(_funcproto(a->_functions[k]), _funcproto(b->_functions[k]), depth + 1)) return false;
+    }
+    return true;
+}
+
 // ------------------------------------------------------------ filters
 
 struct Filter {
@@ -520,6 +610,17 @@ struct Writer {
 
     void setTag(uint32_t i, const char *tag) { std::memcpy(objs[i].tag, tag, 4); }
 
+    void closureBody(Buf &b, SQClosure *c) {
+        value(b, c->_function);
+        SQObjectPtr env;
+        if (type(c->_env) == OT_WEAKREF) env = _weakref(c->_env)->_obj;
+        value(b, env);
+        putU32(b, static_cast<uint32_t>(c->_outervalues.size()));
+        for (SQUnsignedInteger k = 0; k < c->_outervalues.size(); ++k) value(b, c->_outervalues[k]);
+        putU32(b, static_cast<uint32_t>(c->_defaultparams.size()));
+        for (SQUnsignedInteger k = 0; k < c->_defaultparams.size(); ++k) value(b, c->_defaultparams[k]);
+    }
+
     void process(uint32_t i) {
         SQObjectPtr o = objs[i].o;
         Buf b;
@@ -599,6 +700,18 @@ struct Writer {
                 value(b, _weakref(o)->_obj);
                 break;
             case OT_FUNCPROTO: {
+                ScriptProtos *sp = scriptProtos(d, false);
+                auto s = sp ? sp->ids.find(_refcounted(o)) : std::unordered_map<const void *, ProtoId>::iterator();
+                if (sp && s != sp->ids.end()) {
+                    // Code of a script file: named by file and position, loadable in a fresh VM.
+                    tag = "FNCS";
+                    putStr(b, s->second.file);
+                    putU32(b, static_cast<uint32_t>(s->second.path.size()));
+                    for (uint32_t c : s->second.path) putU32(b, c);
+                    putU32(b, static_cast<uint32_t>(_funcproto(o)->_ninstructions));
+                    putU32(b, static_cast<uint32_t>(_funcproto(o)->_nliterals));
+                    break;
+                }
                 auto p = protoIdent.find(_refcounted(o));
                 if (p != protoIdent.end()) {
                     tag = "FNCI";
@@ -617,20 +730,13 @@ struct Writer {
             case OT_CLOSURE: {
                 auto p = ident.find(_refcounted(o));
                 if (p != ident.end()) {
-                    tag = "CLOI";
+                    // The path alone is not enough: Import redefines root functions per scene.
+                    tag = "CLOP";
                     putPath(b, p->second);
-                    break;
+                } else {
+                    tag = "CLOS";
                 }
-                tag = "CLOS";
-                SQClosure *c = _closure(o);
-                value(b, c->_function);
-                SQObjectPtr env;
-                if (type(c->_env) == OT_WEAKREF) env = _weakref(c->_env)->_obj;
-                value(b, env);
-                putU32(b, static_cast<uint32_t>(c->_outervalues.size()));
-                for (SQUnsignedInteger k = 0; k < c->_outervalues.size(); ++k) value(b, c->_outervalues[k]);
-                putU32(b, static_cast<uint32_t>(c->_defaultparams.size()));
-                for (SQUnsignedInteger k = 0; k < c->_defaultparams.size(); ++k) value(b, c->_defaultparams[k]);
+                closureBody(b, _closure(o));
                 break;
             }
             case OT_THREAD: {
@@ -763,6 +869,10 @@ struct Loader {
     const uint8_t *rootValue = nullptr;
     size_t rootValueSize = 0;
     std::set<std::string> warned;
+    std::vector<SQObjectPtr> live;   // CLOP: the function currently at the saved path
+    std::vector<uint8_t> rebuilt;     // CLOS / CLOP: closure created here, needs its body
+    std::set<std::string> missingScripts;
+    std::string why;                  // detail of the first invalid record
 
     void warn(const std::string &w) {
         if (warned.insert(w).second) d->log(LogWarning, "DeserializeRootTable: " + w);
@@ -801,7 +911,9 @@ struct Loader {
             const uint8_t *base = fileData + r.pos;
             r.pos += len;
             if (s == 0) {
-                if (sec.u32() != kMagic || sec.u32() != kVersion) return false;
+                if (sec.u32() != kMagic) return false;
+                uint32_t version = sec.u32();
+                if (version < 1 || version > kVersion) return false;
                 uint32_t count = sec.u32();
                 if (count > kMaxObjects) return false;
                 objs.resize(count);
@@ -815,6 +927,8 @@ struct Loader {
             } else if (s == 2) {
                 uint32_t n = sec.u32();
                 if (n != objs.size()) return false;
+                live.assign(n, SQObjectPtr());
+                rebuilt.assign(n, 0);
                 for (uint32_t i = 0; i < n; ++i) {
                     if (!sec.need(8)) return false;
                     ParsedEntry e;
@@ -851,6 +965,40 @@ struct Loader {
         return classes[i];
     }
 
+    /// Prototype `idx` inside the script `file`, loading the script (without running it) if this VM
+    /// has not loaded it yet.
+    SQObjectPtr scriptProto(const std::string &file, const std::vector<uint32_t> &idx, uint32_t ninstr, uint32_t nlit) {
+        ScriptProtos *sp = scriptProtos(d, true);
+        std::string key = d->resolveScriptPath(file);
+        auto it = sp->roots.find(key);
+        if (it == sp->roots.end()) {
+            if (missingScripts.count(key)) return SQObjectPtr();
+            SQInteger top = sq_gettop(v);
+            std::string err;
+            bool ok = d->loadScript(v, key, &err);
+            sq_settop(v, top);
+            it = sp->roots.find(key);
+            if (!ok || it == sp->roots.end()) {
+                missingScripts.insert(key);
+                warn("no se pudo cargar el script de una función guardada: " + key + (err.empty() ? "" : " (" + err + ")"));
+                return SQObjectPtr();
+            }
+        }
+        SQFunctionProto *f = _funcproto(it->second);
+        for (uint32_t c : idx) {
+            if (c >= static_cast<uint32_t>(f->_nfunctions) || type(f->_functions[c]) != OT_FUNCPROTO) {
+                warn("función guardada no encontrada en " + key);
+                return SQObjectPtr();
+            }
+            f = _funcproto(f->_functions[c]);
+        }
+        if (static_cast<uint32_t>(f->_ninstructions) != ninstr || static_cast<uint32_t>(f->_nliterals) != nlit) {
+            warn("el script cambió desde que se guardó la partida: " + key);
+            return SQObjectPtr();
+        }
+        return SQObjectPtr(f);
+    }
+
     SQObjectPtr newInstance(const SQObjectPtr &cls) {
         if (type(cls) != OT_CLASS) return SQObjectPtr();
         return SQObjectPtr(_class(cls)->CreateInstance());
@@ -871,8 +1019,18 @@ struct Loader {
         } else if (tagIs(e, "ARRY")) {
             objs[i] = SQArray::Create(_ss(v), 0);
         } else if (tagIs(e, "NTCI") || tagIs(e, "CLOI") || tagIs(e, "THRI") || tagIs(e, "INRE")) {
-            objs[i] = resolvePath(v, r.path());
-            if (type(objs[i]) == OT_NULL) warn("ruta no encontrada al restaurar una referencia");
+            Path path = r.path();
+            objs[i] = resolvePath(v, path);
+            if (type(objs[i]) == OT_NULL) warn("ruta no encontrada al restaurar una referencia: " + pathText(path));
+        } else if (tagIs(e, "CLOP")) {
+            live[i] = resolvePath(v, r.path());  // decided in pass 2, once prototypes exist
+        } else if (tagIs(e, "FNCS")) {
+            std::string file = r.str();
+            uint32_t n = r.u32();
+            std::vector<uint32_t> idx;
+            for (uint32_t k = 0; k < n && k < 64 && r.ok; ++k) idx.push_back(r.u32());
+            uint32_t ninstr = r.u32(), nlit = r.u32();
+            if (r.ok && n < 64) objs[i] = scriptProto(file, idx, ninstr, nlit);
         } else if (tagIs(e, "CLSI")) {
             objs[i] = classAt(r.u32());
         } else if (tagIs(e, "INST")) {
@@ -928,14 +1086,28 @@ struct Loader {
     // Pass 2: closures (need their prototypes).
     void createClosure(uint32_t i) {
         const ParsedEntry &e = entries[i];
-        if (!tagIs(e, "CLOS")) return;
+        bool byPath = tagIs(e, "CLOP");
+        if (!byPath && !tagIs(e, "CLOS")) return;
         Reader r(e.data, e.size);
+        Path path;
+        if (byPath) path = r.path();
         SQObjectPtr proto = readValue(r);
+        if (byPath && type(live[i]) == OT_CLOSURE) {
+            // The function at the path is the saved one: keep its identity. Without a prototype
+            // (script missing) it is the best guess left.
+            if (type(proto) != OT_FUNCPROTO || sameCode(_funcproto(_closure(live[i])->_function), _funcproto(proto))) {
+                objs[i] = live[i];
+                live[i].Null();
+                return;
+            }
+        }
+        live[i].Null();
         if (type(proto) != OT_FUNCPROTO) {
-            warn("closure sin prototipo");
+            warn(byPath ? "función no encontrada al restaurar: " + pathText(path) : std::string("closure sin prototipo"));
             return;
         }
         objs[i] = SQClosure::Create(_ss(v), _funcproto(proto));
+        rebuilt[i] = 1;
     }
 
     // Pass 3: weak references (every target exists now).
@@ -961,16 +1133,25 @@ struct Loader {
             return true;
         }
         uint32_t top = r.u32(), base = r.u32();
-        if (!r.ok || top > (1u << 20) || base > top) return false;
+        if (!r.ok || top > (1u << 20) || base > top) {
+            why = "pila inválida";
+            return false;
+        }
         if (t->_stack.size() < top + 64) t->_stack.resize(top + 64);
         for (uint32_t k = 0; k < top; ++k) t->_stack[k] = readValue(r);
         t->_top = static_cast<SQInteger>(top);
         t->_stackbase = static_cast<SQInteger>(base);
         uint32_t nv = r.u32();
-        if (nv > (1u << 16)) return false;
+        if (nv > (1u << 16)) {
+            why = "argumentos variables inválidos";
+            return false;
+        }
         for (uint32_t k = 0; k < nv; ++k) t->_vargsstack.push_back(readValue(r));
         uint32_t frames = r.u32();
-        if (!r.ok || frames == 0 || frames > 4096) return false;
+        if (!r.ok || frames == 0 || frames > 4096) {
+            why = "pila de llamadas inválida";
+            return false;
+        }
         while (t->_alloccallsstacksize < static_cast<SQInteger>(frames)) t->GrowCallStack();
         std::vector<SQFunctionProto *> protos;
         for (uint32_t k = 0; k < frames; ++k) {
@@ -985,9 +1166,15 @@ struct Loader {
             ci._root = r.u8() ? SQTrue : SQFalse;
             ci._vargs.size = r.u16();
             ci._vargs.base = r.u16();
-            if (!r.ok || type(clo) != OT_CLOSURE) return false;
+            if (!r.ok || type(clo) != OT_CLOSURE) {
+                why = "marco " + std::to_string(k) + " sin función (el script que la define no se encontró)";
+                return false;
+            }
             SQFunctionProto *proto = _funcproto(_closure(clo)->_function);
-            if (ip >= static_cast<uint32_t>(proto->_ninstructions)) return false;
+            if (ip >= static_cast<uint32_t>(proto->_ninstructions)) {
+                why = "marco " + std::to_string(k) + ": la función ya no coincide con la guardada";
+                return false;
+            }
             ci._closure = clo;
             ci._ip = proto->_instructions + ip;
             ci._literals = proto->_literals;
@@ -1002,7 +1189,10 @@ struct Loader {
             SQInteger sb = r.i32(), ss = r.i32();
             uint32_t f = r.u32(), ip = r.u32();
             SQInteger ex = r.i32();
-            if (!r.ok || f >= frames || ip >= static_cast<uint32_t>(protos[f]->_ninstructions)) return false;
+            if (!r.ok || f >= frames || ip >= static_cast<uint32_t>(protos[f]->_ninstructions)) {
+                why = "bloque try/catch inválido";
+                return false;
+            }
             t->_etraps.push_back(SQExceptionTrap(ss, sb, protos[f]->_instructions + ip, ex));
         }
         t->_suspended_target = r.i32();
@@ -1011,6 +1201,7 @@ struct Loader {
         t->_suspend_varargs.size = r.u16();
         t->_suspend_varargs.base = r.u16();
         t->_suspended = SQTrue;
+        if (!r.ok) why = "registro truncado";
         return r.ok;
     }
 
@@ -1081,7 +1272,12 @@ struct Loader {
             return r.ok;
         }
         if (tagIs(e, "THRD")) return fillThread(i, r);
-        if (tagIs(e, "CLOS")) {
+        bool clop = tagIs(e, "CLOP");
+        if (tagIs(e, "CLOS") || clop) {
+            if (clop) {
+                r.path();
+                if (!rebuilt[i]) return r.ok;  // the live function was reused as is
+            }
             readValue(r);  // prototype
             SQObjectPtr env = readValue(r);
             uint32_t no = r.u32();
@@ -1158,6 +1354,7 @@ FileObj *findOpenFileByName(DieselVM *d, const std::string &name) {
 SQInteger g_SerializeRootTable(HSQUIRRELVM v) {
     DieselVM *d = DieselVM::from(v);
     Args a(v);
+    double began = d->realMs();
     std::string key = a.str(0);
     FileObj *stream = findOpenFileByName(d, key);
     bool streamMode = (stream != nullptr);
@@ -1247,6 +1444,9 @@ SQInteger g_SerializeRootTable(HSQUIRRELVM v) {
     section(out, "INSC", inscSec);
     section(out, "REFT", reftSec);
     section(out, "INSR", insrSec);
+    d->log(LogInfo, "SerializeRootTable(" + key + "): " + std::to_string(w.objs.size()) + " objetos, " +
+                        std::to_string(out.size() / 1024) + " KB en " + std::to_string(static_cast<int>(d->realMs() - began)) +
+                        " ms");
 
     if (streamMode) {
         if (stream->pos + out.size() > stream->data.size()) stream->data.resize(stream->pos + out.size());
@@ -1277,6 +1477,7 @@ SQInteger g_SerializeRootTable(HSQUIRRELVM v) {
 SQInteger g_DeserializeRootTable(HSQUIRRELVM v) {
     DieselVM *d = DieselVM::from(v);
     Args a(v);
+    double began = d->realMs();
     std::string key = a.str(0);
     FileObj *stream = findOpenFileByName(d, key);
     bool streamMode = (stream != nullptr);
@@ -1347,11 +1548,16 @@ SQInteger g_DeserializeRootTable(HSQUIRRELVM v) {
     }
     for (uint32_t i = 0; i < n; ++i) {
         if (!l.fill(i)) {
-            d->log(LogError, "DeserializeRootTable: datos inválidos (" + std::string(l.entries[i].tag, 4) + ")");
+            d->log(LogError, "DeserializeRootTable: datos inválidos (" + std::string(l.entries[i].tag, 4) +
+                                 (l.why.empty() ? std::string() : ": " + l.why) + ")");
             return streamMode ? retInt(v, -2) : retBool(v, false);
         }
     }
     l.runHooks();
+    size_t rebuiltCount = 0;
+    for (uint8_t r : l.rebuilt) rebuiltCount += r;
+    d->log(LogInfo, "DeserializeRootTable(" + key + "): " + std::to_string(n) + " objetos, " + std::to_string(rebuiltCount) +
+                        " funciones reconstruidas, " + std::to_string(static_cast<int>(d->realMs() - began)) + " ms");
     return streamMode ? retInt(v, 0) : retBool(v, true);
 }
 
@@ -1408,6 +1614,23 @@ SQInteger g_ClearReferenceTable(HSQUIRRELVM v) {
 }
 
 }  // namespace
+
+void registerScriptPrototypes(DieselVM &vm, HSQUIRRELVM v, const std::string &file) {
+    if (!v || sq_gettop(v) < 1) return;
+    SQObjectPtr &top = stack_get(v, -1);
+    if (type(top) != OT_CLOSURE || type(_closure(top)->_function) != OT_FUNCPROTO) return;
+    ScriptProtos *s = scriptProtos(&vm, true);
+    auto old = s->roots.find(file);
+    if (old != s->roots.end()) {
+        // Import ran the file again: closures of the old copy are saved as bytecode from now on.
+        forEachProto(_funcproto(old->second), [&](SQFunctionProto *p, const std::vector<uint32_t> &) { s->ids.erase(p); });
+    }
+    SQObjectPtr proto = _closure(top)->_function;
+    s->roots[file] = proto;
+    forEachProto(_funcproto(proto), [&](SQFunctionProto *p, const std::vector<uint32_t> &path) {
+        s->ids[p] = ProtoId{file, path};
+    });
+}
 
 void registerSerializer(DieselVM &dvm) {
     HSQUIRRELVM v = dvm.vm();

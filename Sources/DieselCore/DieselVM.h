@@ -203,6 +203,10 @@ public:
     /// Reference table of SerializeRootTable (owned by DieselSerializer.cpp).
     void *serializerState = nullptr;
     void (*serializerCleanup)(DieselVM *) = nullptr;
+    /// Function prototypes of every loaded script, by file and nested index (owned by
+    /// DieselSerializer.cpp): lets saves name code that a fresh VM can load from the archive.
+    void *scriptProtos = nullptr;
+    void (*scriptProtosCleanup)(DieselVM *) = nullptr;
 
 private:
     struct Task {
@@ -232,6 +236,7 @@ private:
     void buildMediaStates();
     void finishTask(Task &task);
     Task *findTask(HSQUIRRELVM v);
+    bool loadScriptClosure(HSQUIRRELVM v, const std::string &key, std::string *error);
 
     std::shared_ptr<SQPakArchive> archive_;
     DieselHost *host_;

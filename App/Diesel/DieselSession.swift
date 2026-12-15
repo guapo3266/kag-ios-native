@@ -24,6 +24,75 @@ private final class DieselHostAdapter: NSObject, DSLEngineHost {
     }
 }
 
+/// Every DieselCore message (info, warnings, errors) in Documents/DieselLogs, visible in the Files app.
+/// Warnings (unknown script methods, missing images, save timings) never reach the screen, so this
+/// file is what explains a game that waits forever. Written on its own queue, rotated at 2 MB.
+final class DieselLogFile: @unchecked Sendable {
+    let url: URL
+    private let queue = DispatchQueue(label: "diesel.log", qos: .utility)
+    private var handle: FileHandle?
+    private var size: UInt64 = 0
+    private let formatter: DateFormatter
+    private static let limit: UInt64 = 2 << 20
+
+    init?(gameHash: String, title: String) {
+        guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        let folder = documents.appendingPathComponent("DieselLogs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let unsafe = CharacterSet(charactersIn: "/\\:?*\"<>|").union(.newlines).union(.controlCharacters)
+        let cleaned = title.components(separatedBy: unsafe).joined(separator: "_").trimmingCharacters(in: .whitespaces)
+        let name = cleaned.isEmpty ? "diesel" : String(cleaned.prefix(40))
+        url = folder.appendingPathComponent("\(name)-\(gameHash.prefix(8)).txt")
+        formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+    }
+
+    func append(level: Int, text: String) {
+        let date = Date()
+        queue.async { [self] in
+            let tag = level >= 2 ? "ERROR" : (level == 1 ? "AVISO" : "INFO")
+            writeLine("\(formatter.string(from: date)) [\(tag)] \(text)\n")
+        }
+    }
+
+    func section(_ text: String) {
+        let date = Date()
+        queue.async { [self] in
+            writeLine("\n=== \(formatter.string(from: date)) · \(text) ===\n")
+        }
+    }
+
+    /// Waits for pending lines (before the file is shared).
+    func flush() {
+        queue.sync {
+            _ = try? handle?.synchronize()
+        }
+    }
+
+    private func writeLine(_ line: String) {
+        if handle == nil {
+            if !FileManager.default.fileExists(atPath: url.path) {
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+            }
+            handle = try? FileHandle(forWritingTo: url)
+            size = (try? handle?.seekToEnd()) ?? 0
+        }
+        guard let handle = handle else { return }
+        let data = Data(line.utf8)
+        try? handle.write(contentsOf: data)
+        size += UInt64(data.count)
+        if size > DieselLogFile.limit {
+            try? handle.close()
+            self.handle = nil
+            let old = url.deletingPathExtension().appendingPathExtension("anterior.txt")
+            try? FileManager.default.removeItem(at: old)
+            try? FileManager.default.moveItem(at: url, to: old)
+            size = 0
+        }
+    }
+}
+
 /// A running Diesel (Squirrel 2.2.4) game: owns DieselCore through the ObjC++ bridge, the
 /// SpriteKit stage, audio and movies. Saves live in Application Support/DieselSaves/<gameHash>/.
 @MainActor
@@ -44,8 +113,11 @@ final class DieselSession: ObservableObject {
     @Published private(set) var title: String
 
     var onExit: (() -> Void)?
+    /// Documents/DieselLogs/<game>.txt (nil if Documents is unavailable).
+    var logURL: URL? { logFile?.url }
 
     private var engine: DSLEngine?
+    private let logFile: DieselLogFile?
     private let fonts: DieselFontRegistry
     private let host: DieselHostAdapter
     private let textures: DieselTextureCache
@@ -91,20 +163,26 @@ final class DieselSession: ObservableObject {
         audio = DieselAudioManager(archive: archive)
         movies = movieManager
         let name = archive.windowName.isEmpty ? (archive.gameInfo["name"] as? String ?? "") : archive.windowName
-        title = name.isEmpty ? (archive.path as NSString).lastPathComponent : name
+        let shownTitle = name.isEmpty ? (archive.path as NSString).lastPathComponent : name
+        title = shownTitle
+        let log = DieselLogFile(gameHash: archive.gameHash, title: shownTitle)
+        logFile = log
         renderer = DieselRenderer(scene: stage, textures: textureCache, glyphs: glyphCache, movies: movieManager)
         stage.session = self
         host.onLog = { [weak self] level, text in
+            log?.append(level: level, text: text)
             Task { @MainActor [weak self] in
                 self?.received(level: level, text: text)
             }
         }
         renderer.log = { [weak self] text in
+            log?.append(level: 1, text: "iOS: " + text)
             Task { @MainActor [weak self] in
                 self?.received(level: 1, text: text)
             }
         }
         movies.log = { [weak self] text in
+            log?.append(level: 1, text: "vídeo: " + text)
             Task { @MainActor [weak self] in
                 self?.received(level: 1, text: text)
             }
@@ -128,6 +206,7 @@ final class DieselSession: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        logFile?.section("arranque · \(title) · compilación \(BuildInfo.label)")
         let begin = CACurrentMediaTime()
         guard let saves = DieselSession.savesRoot?.appendingPathComponent(archive.gameHash, isDirectory: true) else {
             startupError = "No se pudo preparar la carpeta de partidas."
@@ -277,6 +356,7 @@ final class DieselSession: ObservableObject {
 
     /// Restarts the game from main.nut (saves are kept).
     func restart() {
+        logFile?.append(level: 0, text: engine?.rebootRequested == true ? "reinicio pedido por el juego" : "reinicio desde el menú")
         audio.shutdown()
         movies.shutdown()
         renderer.removeAll()
@@ -319,6 +399,10 @@ final class DieselSession: ObservableObject {
     }
 
     // MARK: diagnostics
+
+    func flushLog() {
+        logFile?.flush()
+    }
 
     func performanceReport() -> String {
         let now = CACurrentMediaTime()

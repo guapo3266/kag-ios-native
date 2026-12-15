@@ -122,13 +122,22 @@ The tags in `REFT` are:
 * `INST` and `INSI`: instances.
 * `INRE`: instance references.
 * `WEKI`: weak references.
-* `FUNC` and `FNCI`: function prototypes, the second for nested ones.
-* `CLOS` and `CLOI`: closures and their free variables.
+* `FUNC`, `FNCI` and `FNCS`: function prototypes. `FUNC` copies the bytecode, `FNCI` reaches a
+  prototype through a live closure, and `FNCS` names a prototype of a script file by archive key and
+  nested function index (a fresh VM loads the script from the archive, without running it, to find it).
+* `CLOS` and `CLOP`: closures and their free variables. `CLOP` also records the path where the
+  closure lives (a root function or a class method). On load, the live function at that path is
+  reused only if its bytecode matches the saved one; otherwise the closure is rebuilt from its
+  prototype. Scenes redefine root functions (`Import` runs the script again, so `::main` changes),
+  and a rebooted game has not imported every scene yet, so a path alone can name the wrong code.
+  Version 1 files used `CLOI` (path only) and still load.
 * `THRD` and `THRI`: threads, including suspended ones with their stack, call frames and traps.
 
 Values are written as a `u8` kind (null, i32, f32, bool, ref) followed by the payload. On load,
 threads are created first. Native closures are matched by their C function, because Squirrel
-re-registers its base library every time a thread is created.
+re-registers its base library every time a thread is created. The format version is 2; files of
+version 1 still load. Each save and load writes its object count and duration to the log, and an
+invalid thread record says which call frame failed.
 
 ## iOS layer (`App/Diesel/`)
 
@@ -137,6 +146,7 @@ re-registers its base library every time a thread is created.
 | `DieselBridge.h/.mm` | Objective-C++ face of DieselCore: archive, engine, display list as C structs, media commands, message boxes, Vorbis decoder |
 | `DieselStageView.swift` | `DieselScene` (fixed canvas, aspect-fit, 60 FPS), `DieselRenderer` (one reused `SKSpriteNode` per drawable), texture cache (ImageIO, trimmed images, LRU of about 192 MB, large images decoded in the background), effects shader, touch input |
 | `DieselText.swift` | fonts from the archive (CoreText), glyph metrics for the engine, glyph textures |
+| `DieselSession.swift` | Owns the engine, the menu actions and the log: every DieselCore message (info, warnings, errors) goes to `Documents/DieselLogs/<game>-<hash>.txt`, visible in the Files app and shared from the native menu ("Compartir registro"), rotated at 2 MB |
 | `DieselAudioManager.swift` | `AVAudioEngine`. Each sound runs player → varispeed (pitch) → delay (echo) → reverb → mixer. Ogg is streamed through stb_vorbis with seamless loop points, and the RMS level is reported back to the engine. |
 | `DieselMovieManager.swift` | `AVPlayer` + `AVAssetResourceLoaderDelegate` (scheme `sqpak://`) reading byte ranges straight from the archive, drawn with `SKVideoNode` |
 | `DieselSession.swift` | owns the engine and the managers, pumps one frame per scene update, reports performance |

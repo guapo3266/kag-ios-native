@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Identifies the installed build in the menu, the start screen and the performance overlay.
 enum BuildInfo {
-    static let label = "multi-motor-9"
+    static let label = "multi-motor-10"
 }
 
 /// Main-thread timing for the diagnostics overlay: per-category buckets (image decoding, text

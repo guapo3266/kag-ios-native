@@ -69,6 +69,12 @@ Put `assets.pak` in `App/Resources/` to bundle it. Otherwise the app starts with
 through Finder file sharing. When both an imported copy and a Documents copy exist, the most recently
 written or placed one is used; the in-game menu entry "Cambiar juego" returns to the selector.
 
+## Diesel diagnostics
+
+Diesel games write every engine message (warnings such as unknown script methods or missing images,
+save and load timings, errors) to `Documents/DieselLogs/<game>-<hash>.txt`. The file is visible in
+the Files app and can be shared from the native menu with "Compartir registro".
+
 ## Measuring performance
 
 Use a three-finger tap in the game to open the performance overlay. Since build `rendimiento-4`,

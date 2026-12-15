@@ -246,7 +246,15 @@ struct DieselMenuView: View {
                         session.showPerformance.toggle()
                         session.showMenu = false
                     }
+                    if let url = session.logURL {
+                        ShareLink(item: url) {
+                            itemLabel("Compartir registro", "doc.text.magnifyingglass")
+                        }
+                        .buttonStyle(GameButtonStyle())
+                        .accessibilityHint("Envía el registro de diagnóstico del motor")
+                    }
                 }
+                .onAppear { session.flushLog() }
                 Text("Dos dedos: clic derecho · Deslizar hacia abajo: este menú")
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.7))
@@ -277,24 +285,28 @@ struct DieselMenuView: View {
             HapticsManager.shared.buttonPress()
             action()
         } label: {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 18, weight: .medium))
-                    .frame(width: 22)
-                    .foregroundStyle(active ? GameTheme.ink : GameTheme.accent)
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(active ? GameTheme.ink : Color.white)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-            .background(active ? GameTheme.accent : GameTheme.control, in: RoundedRectangle(cornerRadius: 13))
-            .contentShape(Rectangle())
+            itemLabel(title, icon, active: active)
         }
         .buttonStyle(GameButtonStyle())
+    }
+
+    private func itemLabel(_ title: String, _ icon: String, active: Bool = false) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .medium))
+                .frame(width: 22)
+                .foregroundStyle(active ? GameTheme.ink : GameTheme.accent)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(active ? GameTheme.ink : Color.white)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+        .background(active ? GameTheme.accent : GameTheme.control, in: RoundedRectangle(cornerRadius: 13))
+        .contentShape(Rectangle())
     }
 }

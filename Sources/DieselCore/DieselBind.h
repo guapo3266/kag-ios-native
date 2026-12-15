@@ -92,6 +92,8 @@ void readStateTable(HSQUIRRELVM v, SQInteger idx, DObject *o);
 void registerNativeClasses(DieselVM &vm);
 void registerGlobals(DieselVM &vm);
 void registerSerializer(DieselVM &vm);
+/// Records the prototypes of the script closure on top of `v` (just loaded from `file`).
+void registerScriptPrototypes(DieselVM &vm, HSQUIRRELVM v, const std::string &file);
 const char *preludeSource();
 
 }  // namespace diesel
