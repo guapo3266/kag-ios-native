@@ -74,6 +74,7 @@ typedef struct {
     float ruleProgress, ruleVague;
     uint8_t ruleReverse;
     uint32_t mediaId;
+    uint32_t captureIndex;
     float fx[DSLFxCount];
 } DSLDrawItem;
 
@@ -166,8 +167,8 @@ typedef NS_ENUM(NSInteger, DSLMediaOp) {
 - (void)engineLogLevel:(NSInteger)level text:(NSString *)text NS_SWIFT_NAME(engineLogLevel(_:text:));
 - (BOOL)saveSpriteImageAtPath:(NSString *)realPath screenVersion:(uint32_t)screenVersion
                    textureKey:(NSString *)textureKey width:(NSInteger)width height:(NSInteger)height
-                       format:(NSInteger)format
-    NS_SWIFT_NAME(saveSpriteImage(atPath:screenVersion:textureKey:width:height:format:));
+                       format:(NSInteger)format captureIndex:(uint32_t)captureIndex
+    NS_SWIFT_NAME(saveSpriteImage(atPath:screenVersion:textureKey:width:height:format:captureIndex:));
 @end
 
 /// One running Diesel game (DieselVM). Main thread only.

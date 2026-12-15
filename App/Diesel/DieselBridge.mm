@@ -270,7 +270,7 @@ public:
     }
 
     bool saveSpriteImage(const std::string &realPath, uint32_t screenVersion, const std::string &textureKey,
-                         int width, int height, int format) override {
+                         int width, int height, int format, uint32_t captureIndex) override {
         id<DSLEngineHost> h = host;
         if (!h) return false;
         return [h saveSpriteImageAtPath:ToNS(realPath)
@@ -278,7 +278,8 @@ public:
                              textureKey:ToNS(textureKey)
                                   width:width
                                  height:height
-                                 format:format] != NO;
+                                 format:format
+                           captureIndex:captureIndex] != NO;
     }
 };
 
@@ -379,6 +380,7 @@ public:
         d.ruleVague = src.ruleVague;
         d.ruleReverse = src.ruleReverse ? 1 : 0;
         d.mediaId = src.mediaId;
+        d.captureIndex = src.captureIndex;
         for (int k = 0; k < diesel::FX_COUNT; ++k) d.fx[k] = src.fx[k];
     }
     const auto &media = _vm->mediaStates();

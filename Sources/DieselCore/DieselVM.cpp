@@ -901,8 +901,18 @@ void DieselVM::hitTest() {
     }
 }
 
+uint32_t DieselVM::captureIndex(const Renderable &screen) const {
+    // Use the same stable order as drawOrder. A script can remove a whole menu or
+    // insert hundreds of glyphs in the tick that requests the snapshot.
+    Layer key{screen.priority, screen.z, screen.id};
+    return static_cast<uint32_t>(std::lower_bound(presentedLayers_.begin(), presentedLayers_.end(), key)
+                                 - presentedLayers_.begin());
+}
+
 void DieselVM::buildDisplayList() {
     drawItems_.clear();
+    std::vector<Layer> layers;
+    layers.reserve(presentedLayers_.size());
     std::vector<Renderable *> list;
     for (auto &kv : objects_) {
         Renderable *r = dynamic_cast<Renderable *>(kv.second);
@@ -919,7 +929,10 @@ void DieselVM::buildDisplayList() {
         } else if (auto *p = dynamic_cast<ParticleObj *>(r)) {
             p->emit(drawItems_);
         }
+        layers.resize(drawItems_.size(), Layer{r->priority, r->z, r->id});
     }
+    // Save one order key per draw index. The final global fade is always above captures.
+    presentedLayers_.swap(layers);
     if (activeCamera) {
         if (auto *cam = dynamic_cast<CameraObj *>(object(activeCamera))) {
             float cx = settings_.screenWidth / 2.0f, cy = settings_.screenHeight / 2.0f;

@@ -14,11 +14,28 @@ final class DieselTextureCache {
         let texture: SKTexture
         let crop: CGRect      // stored pixels inside the original image (original pixel units)
         let pixelSize: CGSize // size of the stored bitmap
+        var unitCrop = CGRect(x: 0, y: 0, width: 1, height: 1)
     }
 
     private let archive: DSLArchive
+    private struct FileStamp: Equatable {
+        let modified: Date
+        let size: UInt64
+        let inode: UInt64
+
+        init?(_ path: String) {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                  let date = attrs[.modificationDate] as? Date,
+                  let bytes = attrs[.size] as? NSNumber else { return nil }
+            modified = date
+            size = bytes.uint64Value
+            inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        }
+    }
+    private var stamps: [String: FileStamp] = [:]
     private var cache: [String: (image: Image, cost: Int, lastUse: Int)] = [:]
     private var pending: Set<String> = []
+    private var generation = 0
     private var failed: Set<String> = []
     private var totalCost = 0
     private var frame = 0
@@ -54,24 +71,40 @@ final class DieselTextureCache {
         }
         let texture = SKTexture(cgImage: cgImage)
         texture.filteringMode = .linear
-        return Image(texture: texture, crop: crop, pixelSize: pixel)
+        var image = Image(texture: texture, crop: crop, pixelSize: pixel)
+        if entry.origW > 0, entry.origH > 0 {
+            let w = CGFloat(entry.origW), h = CGFloat(entry.origH)
+            image.unitCrop = CGRect(x: crop.minX / w, y: 1 - crop.maxY / h,
+                                    width: crop.width / w, height: crop.height / h)
+        }
+        return image
     }
 
     private func store(_ key: String, _ image: Image) {
         let cost = Int(image.pixelSize.width * image.pixelSize.height * 4)
+        if let old = cache[key] { totalCost -= old.cost }
         cache[key] = (image, cost, frame)
         totalCost += cost
         guard totalCost > budget else { return }
         for (oldKey, value) in cache.sorted(by: { $0.value.lastUse < $1.value.lastUse }) {
             if totalCost <= budget * 3 / 4 { break }
             if value.lastUse >= frame - 1 { continue }
-            cache.removeValue(forKey: oldKey)
-            totalCost -= value.cost
+            invalidate(oldKey)
         }
     }
 
     /// The image for an archive key or sandboxed file:// URL, or nil while decoding (or missing).
     func image(_ key: String) -> Image? {
+        if key.hasPrefix("file://") {
+            guard let stamp = FileStamp(String(key.dropFirst(7))) else {
+                invalidate(key)
+                return nil
+            }
+            if stamps[key] != stamp {
+                invalidate(key)
+                stamps[key] = stamp
+            }
+        }
         if var hit = cache[key] {
             hit.lastUse = frame
             cache[key] = hit
@@ -112,10 +145,11 @@ final class DieselTextureCache {
         }
         pending.insert(key)
         let archive = self.archive
+        let requestGeneration = generation
         queue.async { [weak self] in
             let cgImage = archive.data(for: entry).flatMap(DieselTextureCache.decode)
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self, self.generation == requestGeneration else { return }
                 self.pending.remove(key)
                 if let cgImage = cgImage {
                     self.store(key, self.makeImage(cgImage, entry: entry))
@@ -128,6 +162,7 @@ final class DieselTextureCache {
     }
 
     func invalidate(_ key: String) {
+        stamps.removeValue(forKey: key)
         if let removed = cache.removeValue(forKey: key) {
             totalCost -= removed.cost
         }
@@ -139,6 +174,9 @@ final class DieselTextureCache {
     }
 
     func removeAll() {
+        generation &+= 1
+        pending.removeAll()
+        stamps.removeAll()
         cache.removeAll()
         failed.removeAll()
         totalCost = 0
@@ -147,20 +185,39 @@ final class DieselTextureCache {
 
 // MARK: - Effects shader
 
-/// One "uber" SpriteKit shader for DieselCore's 2D effects (colour filters, blur, ripple, raster,
-/// UV scroll, rule transitions and masks). Per-sprite values travel as attributes, so every sprite
-/// with effects shares one compiled program per (rule, mask) texture pair.
+/// SpriteKit shares a program and its texture uniforms across nodes with the same inputs.
+/// Use texture identity so replacement files also replace any cached sampler.
 final class DieselShaderCache {
-    private var shaders: [String: SKShader] = [:]
+    private struct Inputs: Hashable {
+        let rule: ObjectIdentifier?
+        let mask: ObjectIdentifier?
+        let map: ObjectIdentifier?
+    }
+    private var shaders: [Inputs: SKShader] = [:]
 
     static let attributeNames = ["a_rect", "a_tint", "a_fx0", "a_fx1", "a_fx2", "a_fx3", "a_wave", "a_misc",
-                                 "a_shade", "a_rule"]
+                                 "a_shade", "a_rule", "a_warp", "a_sampling", "a_mapRect", "a_content"]
 
-    private static func source(rule: Bool, mask: Bool) -> String {
+    private static func source(rule: Bool, mask: Bool, map: Bool) -> String {
         var s = """
         void main() {
             vec2 local = (v_tex_coord - a_rect.xy) / max(a_rect.zw, vec2(0.00001));
-            vec2 shape = local;
+            vec2 shape = a_content.xy + local * a_content.zw;
+            vec2 radius = local - vec2(0.5);
+            local += radius * dot(radius, radius) * a_warp.x;
+
+        """
+        if map {
+            s += """
+                vec2 mapUV = (shape - a_mapRect.xy) / a_mapRect.zw;
+                if (mapUV.x >= 0.0 && mapUV.x <= 1.0 && mapUV.y >= 0.0 && mapUV.y <= 1.0) {
+                    vec4 offsetColor = texture2D(u_displacement, mapUV);
+                    local += (offsetColor.rg * 2.0 - vec2(offsetColor.a)) * a_sampling.zw;
+                }
+
+            """
+        }
+        s += """
             if (a_wave.x != 0.0) {
                 local += vec2(sin(local.y * a_wave.y * 6.2831853 + a_wave.z),
                               cos(local.x * a_wave.y * 6.2831853 + a_wave.z)) * a_wave.x;
@@ -174,17 +231,33 @@ final class DieselShaderCache {
                 local = clamp(local, 0.0, 1.0);
             }
             vec2 uv = a_rect.xy + local * a_rect.zw;
-            vec4 c;
+            vec2 insetUV = min(a_sampling.xy, a_rect.zw * 0.5);
+            vec2 lowUV = a_rect.xy + insetUV;
+            vec2 highUV = a_rect.xy + a_rect.zw - insetUV;
+            vec4 c = texture2D(u_texture, clamp(uv, lowUV, highUV));
+            if (a_warp.y != 0.0 || a_warp.z != 0.0 || a_warp.w != 0.0) {
+                vec2 zoom = (vec2(0.5) - local) * a_warp.y * a_rect.zw;
+                vec2 direction = a_warp.zw * a_rect.zw;
+                vec4 sum = vec4(0.0);
+                for (int i = 0; i < 9; ++i) {
+                    float t = float(i) * 0.125;
+                    vec2 sampleUV = uv + zoom * t + direction * (t - 0.5);
+                    sum += texture2D(u_texture, clamp(sampleUV, lowUV, highUV));
+                }
+                c = sum / 9.0;
+            }
             if (a_fx3.z > 0.0 || a_fx3.w > 0.0) {
                 vec2 d = a_fx3.zw;
-                c = texture2D(u_texture, uv) * 4.0;
-                c += (texture2D(u_texture, uv + vec2(d.x, 0.0)) + texture2D(u_texture, uv - vec2(d.x, 0.0))
-                    + texture2D(u_texture, uv + vec2(0.0, d.y)) + texture2D(u_texture, uv - vec2(0.0, d.y))) * 2.0;
-                c += texture2D(u_texture, uv + d) + texture2D(u_texture, uv - d)
-                    + texture2D(u_texture, uv + vec2(d.x, -d.y)) + texture2D(u_texture, uv + vec2(-d.x, d.y));
-                c = c / 16.0;
-            } else {
-                c = texture2D(u_texture, uv);
+                c *= 4.0;
+                c += (texture2D(u_texture, clamp(uv + vec2(d.x, 0.0), lowUV, highUV))
+                    + texture2D(u_texture, clamp(uv - vec2(d.x, 0.0), lowUV, highUV))
+                    + texture2D(u_texture, clamp(uv + vec2(0.0, d.y), lowUV, highUV))
+                    + texture2D(u_texture, clamp(uv - vec2(0.0, d.y), lowUV, highUV))) * 2.0;
+                c += texture2D(u_texture, clamp(uv + d, lowUV, highUV))
+                    + texture2D(u_texture, clamp(uv - d, lowUV, highUV))
+                    + texture2D(u_texture, clamp(uv + vec2(d.x, -d.y), lowUV, highUV))
+                    + texture2D(u_texture, clamp(uv + vec2(-d.x, d.y), lowUV, highUV));
+                c /= 16.0;
             }
             float alpha = c.a;
             vec3 rgb = alpha > 0.0001 ? c.rgb / alpha : vec3(0.0);
@@ -242,15 +315,18 @@ final class DieselShaderCache {
         return s
     }
 
-    func shader(rule: SKTexture?, ruleKey: String, mask: SKTexture?, maskKey: String) -> SKShader {
-        let key = "\(ruleKey)|\(maskKey)"
+    func shader(rule: SKTexture?, mask: SKTexture?, map: SKTexture?) -> SKShader {
+        let key = Inputs(rule: rule.map { ObjectIdentifier($0) }, mask: mask.map { ObjectIdentifier($0) },
+                         map: map.map { ObjectIdentifier($0) })
         if let shader = shaders[key] { return shader }
-        let shader = SKShader(source: DieselShaderCache.source(rule: rule != nil, mask: mask != nil))
+        let shader = SKShader(source: Self.source(rule: rule != nil, mask: mask != nil, map: map != nil))
         var uniforms: [SKUniform] = []
         if let rule = rule { uniforms.append(SKUniform(name: "u_rule", texture: rule)) }
         if let mask = mask { uniforms.append(SKUniform(name: "u_mask", texture: mask)) }
+        if let map { uniforms.append(SKUniform(name: "u_displacement", texture: map)) }
         shader.uniforms = uniforms
         shader.attributes = DieselShaderCache.attributeNames.map { SKAttribute(name: $0, type: .vectorFloat4) }
+        if shaders.count >= 64, let victim = shaders.keys.first { shaders.removeValue(forKey: victim) }
         shaders[key] = shader
         return shader
     }
@@ -272,8 +348,9 @@ final class DieselRenderer {
 
     private final class NodeState {
         let node = SKSpriteNode()
-        var textureKey = ""
+        weak var source: SKTexture?
         var textureRect = CGRect.null
+        var filtering: UInt8?
         var frame = 0
     }
 
@@ -315,8 +392,7 @@ final class DieselRenderer {
         }
     }
 
-    private func place(_ node: SKNode & DieselPlaceable, dest: CGRect, item: DSLDrawItem, z: CGFloat) {
-        let height = scene.size.height
+    private func place(_ node: SKNode & DieselPlaceable, dest: CGRect, item: DSLDrawItem, z: CGFloat, height: CGFloat) {
         let w = max(dest.width, 0.0001)
         let h = max(dest.height, 0.0001)
         node.size = CGSize(width: w, height: h)
@@ -337,29 +413,38 @@ final class DieselRenderer {
         if item.uvOffsetX != 0 || item.uvOffsetY != 0 { return true }
         let colorFx: [DSLFx] = [.blur, .monochrome, .sepia, .negaposi, .brightness, .saturation, .hue, .glow,
                                 .balanceR, .balanceG, .balanceB, .levelLow, .levelHigh, .levelGamma, .shading,
-                                .rippleAmp, .rasterAmp]
+                                .rippleAmp, .rasterAmp, .lens, .radialBlur, .dirBlur]
         return colorFx.contains { DieselRenderer.fx(item, $0) != 0 }
     }
 
     private func applyShader(_ node: SKSpriteNode, item: DSLDrawItem, unitRect: CGRect, texturePixels: CGSize,
-                             dest: CGRect, srcSize: CGSize, engine: DSLEngine) {
+                             content: CGRect, srcSize: CGSize, engine: DSLEngine) {
         let ruleKey = item.rule >= 0 ? engine.string(at: item.rule) : ""
         let maskKey = item.mask >= 0 ? engine.string(at: item.mask) : ""
         let rule = ruleKey.isEmpty || item.ruleProgress >= 1 ? nil : textures.image(ruleKey)?.texture
         let mask = maskKey.isEmpty ? nil : textures.image(maskKey)?.texture
-        guard needsShader(item, hasRule: rule != nil, hasMask: mask != nil) else {
+        let map = item.displacementMap >= 0 && Self.fx(item, .displacement) != 0
+            ? textures.image(engine.string(at: item.displacementMap)) : nil
+        guard map != nil || needsShader(item, hasRule: rule != nil, hasMask: mask != nil) else {
             node.shader = nil
             return
         }
-        let shader = shaders.shader(rule: rule, ruleKey: rule == nil ? "" : ruleKey, mask: mask, maskKey: mask == nil ? "" : maskKey)
-        node.shader = shader
+        node.shader = shaders.shader(rule: rule, mask: mask, map: map?.texture)
         let f = { (i: DSLFx) in DieselRenderer.fx(item, i) }
         let srcW = Float(max(srcSize.width, 1))
         let srcH = Float(max(srcSize.height, 1))
         let blur = f(.blur)
         let texW = Float(max(texturePixels.width, 1))
         let texH = Float(max(texturePixels.height, 1))
+        let angle = f(.dirAngle) * Float.pi / 180
+        let distance = f(.dirBlur)
+        let strength = f(.displacement)
+        let mapRect = map?.unitCrop ?? CGRect(x: 0, y: 0, width: 1, height: 1)
         let values: [(String, SIMD4<Float>)] = [
+            ("a_content", SIMD4(Float(content.minX), Float(content.minY), Float(content.width), Float(content.height))),
+            ("a_mapRect", SIMD4(Float(mapRect.minX), Float(mapRect.minY), Float(mapRect.width), Float(mapRect.height))),
+            ("a_warp", SIMD4(f(.lens), f(.radialBlur), distance * cos(angle) / srcW, -distance * sin(angle) / srcH)),
+            ("a_sampling", SIMD4(0.5 / texW, 0.5 / texH, strength / srcW, -strength / srcH)),
             ("a_rect", SIMD4(Float(unitRect.minX), Float(unitRect.minY), Float(unitRect.width), Float(unitRect.height))),
             ("a_tint", SIMD4(item.r, item.g, item.b, item.a)),
             ("a_fx0", SIMD4(f(.monochrome), f(.sepia), f(.negaposi), f(.brightness))),
@@ -374,13 +459,21 @@ final class DieselRenderer {
         for (name, value) in values {
             node.setValue(SKAttributeValue(vectorFloat4: value), forAttribute: name)
         }
-        if f(.radialBlur) != 0 || f(.dirBlur) != 0 || f(.lens) != 0 || f(.displacement) != 0 {
-            warnOnce("Efecto aproximado o no disponible en iOS (blur radial/direccional, lente o desplazamiento)")
-        }
     }
 
-    private func captureCanvas(view: SKView?) -> SKTexture? {
+    private static func layerZ(_ index: Int) -> CGFloat { CGFloat(index) * 0.01 }
+
+    private func captureCanvas(view: SKView?, before index: UInt32? = nil) -> SKTexture? {
         guard let view = view ?? self.view else { return nil }
+        var hidden: [SKNode] = []
+        if let index {
+            let screenItemZ = Self.layerZ(Int(index))
+            for node in scene.children where !node.isHidden && node.zPosition >= screenItemZ {
+                node.isHidden = true
+                hidden.append(node)
+            }
+        }
+        defer { for node in hidden { node.isHidden = false } }
         let bounds = CGRect(origin: .zero, size: scene.size)
         return view.texture(from: scene, crop: bounds) ?? view.texture(from: scene)
     }
@@ -391,7 +484,7 @@ final class DieselRenderer {
         for i in 0..<count where items[i].kind == DSLDrawKind.screen.rawValue {
             let version = items[i].mediaId
             active.insert(version)
-            if screens[version] == nil, let texture = captureCanvas(view: view) {
+            if screens[version] == nil, let texture = captureCanvas(view: view, before: items[i].captureIndex) {
                 screens[version] = texture
             }
         }
@@ -404,12 +497,12 @@ final class DieselRenderer {
 
     /// Writes a captured screen or loaded texture scaled to `width x height` pixels into the save sandbox.
     func saveSpriteImage(atPath realPath: String, screenVersion: UInt32, textureKey: String,
-                         width: Int, height: Int, format: Int) -> Bool {
+                         width: Int, height: Int, format: Int, captureIndex: UInt32) -> Bool {
         let source: SKTexture?
         if screenVersion != 0 {
             if let cached = screens[screenVersion] {
                 source = cached
-            } else if let captured = captureCanvas(view: nil) {
+            } else if let captured = captureCanvas(view: nil, before: captureIndex) {
                 screens[screenVersion] = captured
                 source = captured
             } else {
@@ -453,19 +546,47 @@ final class DieselRenderer {
             return
         }
         captureScreens(items, count: count, view: view)
-        for i in 0..<count {
+        var children: [UInt32: [Int]] = [:]
+        for i in 0..<count { children[items[i].parentId, default: []].append(i) }
+        draw(items, children: children, target: 0, container: scene, height: scene.size.height, engine: engine)
+        removeUnseen()
+    }
+
+    private func attach(_ node: SKNode, to parent: SKNode) {
+        if node.parent !== parent {
+            node.removeFromParent()
+            parent.addChild(node)
+        }
+    }
+
+    // Each group is composited in its own coordinates before its transform and
+    // effects are applied once in its parent. Only root items enter the scene.
+    private func draw(_ items: UnsafePointer<DSLDrawItem>, children: [UInt32: [Int]], target: UInt32,
+                      container: SKNode, height: CGFloat, engine: DSLEngine) {
+        guard let indices = children[target] else { return }
+        for i in indices {
             let item = items[i]
-            let z = CGFloat(i) * 0.01
+            let z = Self.layerZ(i)
             if item.w <= 0 || item.h <= 0 || item.a <= 0 { continue }
+            var snapshot: SKTexture?
             switch item.kind {
             case DSLDrawKind.group.rawValue:
-                continue
+                let size = CGSize(width: CGFloat(item.srcW), height: CGFloat(item.srcH))
+                guard let view, item.objectId != 0, size.width > 0, size.height > 0,
+                      size.width.isFinite, size.height.isFinite, children[item.objectId] != nil else { continue }
+                let surface = SKNode()
+                draw(items, children: children, target: item.objectId, container: surface, height: size.height, engine: engine)
+                snapshot = view.texture(from: surface, crop: CGRect(origin: .zero, size: size))
+                surface.removeAllChildren()
+                if snapshot == nil { warnOnce("No se pudo capturar el grupo de sprites.") }
+            case DSLDrawKind.screen.rawValue:
+                snapshot = screens[item.mediaId]
             case DSLDrawKind.movie.rawValue:
                 guard let video = movies.videoNode(for: item.mediaId) else { continue }
-                if video.parent == nil { scene.addChild(video) }
+                attach(video, to: container)
                 videoNodes[item.objectId] = video
                 place(video, dest: CGRect(x: CGFloat(item.x), y: CGFloat(item.y), width: CGFloat(item.w), height: CGFloat(item.h)),
-                      item: item, z: z)
+                      item: item, z: z, height: height)
                 video.alpha = CGFloat(item.a)
                 video.userData = NSMutableDictionary(dictionary: ["frame": frame])
                 continue
@@ -479,10 +600,10 @@ final class DieselRenderer {
             } else {
                 state = NodeState()
                 nodes[key] = state
-                scene.addChild(state.node)
             }
             state.frame = frame
             let node = state.node
+            attach(node, to: container)
             node.isHidden = false
             node.blendMode = DieselRenderer.blendMode(for: item.blend)
             var dest = CGRect(x: CGFloat(item.x), y: CGFloat(item.y), width: CGFloat(item.w), height: CGFloat(item.h))
@@ -490,11 +611,11 @@ final class DieselRenderer {
             case DSLDrawKind.color.rawValue:
                 node.texture = nil
                 node.shader = nil
-                state.textureKey = ""
+                state.source = nil
                 node.color = UIColor(red: CGFloat(item.r), green: CGFloat(item.g), blue: CGFloat(item.b), alpha: 1)
                 node.colorBlendFactor = 1
                 node.alpha = CGFloat(item.a)
-                place(node, dest: dest, item: item, z: z)
+                place(node, dest: dest, item: item, z: z, height: height)
             case DSLDrawKind.glyph.rawValue:
                 let font = item.texture >= 0 ? engine.string(at: item.texture) : ""
                 let text = engine.string(at: item.text)
@@ -505,25 +626,23 @@ final class DieselRenderer {
                 node.texture = bitmap.texture
                 dest = bitmap.rect.offsetBy(dx: dest.minX, dy: dest.minY)
                 node.shader = nil
-                state.textureKey = ""
+                state.source = nil
                 node.color = UIColor(red: CGFloat(item.r), green: CGFloat(item.g), blue: CGFloat(item.b), alpha: 1)
                 node.colorBlendFactor = 1
                 node.alpha = CGFloat(item.a)
-                place(node, dest: dest, item: item, z: z)
+                place(node, dest: dest, item: item, z: z, height: height)
             default:
-                // Image, particle and screen snapshots.
-                let textureKey = item.kind == DSLDrawKind.screen.rawValue ? "screen:\(item.mediaId)" : engine.string(at: item.texture)
-                var base: DieselTextureCache.Image?
-                if item.kind == DSLDrawKind.screen.rawValue {
-                    if let snapshot = screens[item.mediaId] {
-                        let size = snapshot.size()
-                        base = DieselTextureCache.Image(texture: snapshot, crop: CGRect(x: 0, y: 0, width: CGFloat(item.srcW), height: CGFloat(item.srcH)),
-                                                        pixelSize: size)
-                    }
-                } else if !textureKey.isEmpty {
-                    base = textures.image(textureKey)
+                let base: DieselTextureCache.Image?
+                if item.kind == DSLDrawKind.group.rawValue || item.kind == DSLDrawKind.screen.rawValue {
+                    let crop = CGRect(x: 0, y: 0, width: CGFloat(item.srcW), height: CGFloat(item.srcH))
+                    base = snapshot.map { DieselTextureCache.Image(texture: $0, crop: crop, pixelSize: $0.size()) }
+                } else {
+                    base = item.texture >= 0 ? textures.image(engine.string(at: item.texture)) : nil
                 }
                 guard let image = base else {
+                    node.texture = nil
+                    node.shader = nil
+                    state.source = nil
                     node.isHidden = true
                     continue
                 }
@@ -543,18 +662,21 @@ final class DieselRenderer {
                                   y: 1 - (visible.maxY - crop.minY) / crop.height,
                                   width: visible.width / crop.width,
                                   height: visible.height / crop.height)
-                if state.textureKey != textureKey || state.textureRect != unit || node.texture == nil {
+                if state.source !== image.texture || state.textureRect != unit || state.filtering != item.filtering {
                     let full = unit.minX <= 0 && unit.minY <= 0 && unit.width >= 1 && unit.height >= 1
-                    let texture = full ? image.texture : SKTexture(rect: unit, in: image.texture)
+                    let texture = full && item.filtering != 0 ? image.texture : SKTexture(rect: unit, in: image.texture)
                     texture.filteringMode = item.filtering == 0 ? .nearest : .linear
                     node.texture = texture
-                    state.textureKey = textureKey
+                    state.source = image.texture
+                    state.filtering = item.filtering
                     state.textureRect = unit
                 }
-                place(node, dest: dest, item: item, z: z)
+                place(node, dest: dest, item: item, z: z, height: height)
                 let tinted = item.r != 1 || item.g != 1 || item.b != 1
+                let content = CGRect(x: (visible.minX - src.minX) / src.width, y: 1 - (visible.maxY - src.minY) / src.height,
+                                     width: visible.width / src.width, height: visible.height / src.height)
                 applyShader(node, item: item, unitRect: unit, texturePixels: image.pixelSize,
-                            dest: dest, srcSize: visible.size, engine: engine)
+                            content: content, srcSize: visible.size, engine: engine)
                 if node.shader != nil {
                     node.colorBlendFactor = 0
                     node.alpha = 1
@@ -565,7 +687,6 @@ final class DieselRenderer {
                 }
             }
         }
-        removeUnseen()
     }
 
     private func removeUnseen() {

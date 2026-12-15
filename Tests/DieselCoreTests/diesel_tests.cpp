@@ -91,8 +91,10 @@ struct TestHost : DieselHost {
         lines.push_back(LogLine{level, text});
         if (std::getenv("DIESEL_TEST_VERBOSE")) std::printf("      [log %d] %s\n", level, text.c_str());
     }
+    uint32_t lastCaptureIndex = 0;
     bool saveSpriteImage(const std::string &realPath, uint32_t screenVersion, const std::string &textureKey,
-                         int width, int height, int format) override {
+                         int width, int height, int format, uint32_t captureIndex) override {
+        lastCaptureIndex = captureIndex;
         if (onSaveImage) return onSaveImage(realPath, screenVersion, textureKey, width, height, format);
         return false;
     }
@@ -1477,6 +1479,73 @@ TEST(sprite_save_image_and_sandbox_thumbnail_load) {
         }
     }
     CHECK(foundThumbDraw);
+}
+
+TEST(snapshot_uses_presented_order_and_groups_emit_effects) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("map.png", bytes("test"), "image", "png", 16, 16);
+    Env env(w, "layers");
+    CHECK(env.run(R"(
+        low <- SQSprite(); low.createColor(10,10); low.setPriority(2);
+        high <- SQSprite(); high.createColor(10,10); high.setPriority(4); high.setZ(2);
+        ui <- SQText(); ui.print("Label"); ui.setPriority(6);
+    )"));
+    env.vm->tick(1.0 / 60);
+    CHECK(env.run(R"(
+        low.clear(); high.clear(); ui.clear();
+        snap <- SQSprite(); snap.createScreen(); snap.setPriority(4); snap.setZ(1);
+        snap.saveImage("holder.png", 12, 12, 1);
+        upper <- SQSprite(); upper.createScreen(); upper.setPriority(5);
+        group <- SQSpriteRenderTarget(); group.create(80,60); group.setPriority(8);
+        child <- SQSpriteRenderTarget(); child.create(32,32); child.setCaptureTarget(group);
+        group.setCaptureTarget(child);
+        ui.print("A"); ui.setCaptureTarget(child);
+        pic <- SQSprite(); pic.create("map.png"); pic.setCaptureTarget(group);
+        pic.setRadialBlur(0.5); pic.setDirectionalBlur(8,90); pic.setLens(-0.25);
+        map <- SQDisplacementMap(); map.create("map.png", 3); pic.setDisplacementMap(map);
+    )"));
+    CHECK_EQ(env.host.lastCaptureIndex, 1u);
+    env.vm->tick(1.0 / 60);
+    uint32_t parent = 0, inner = 0, innerParent = 0, glyphParent = 0, imageParent = 0;
+    int captures = 0;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.kind == DrawItem::Screen) {
+            ++captures;
+            CHECK_EQ(item.captureIndex, static_cast<uint32_t>(captures));
+        } else if (item.kind == DrawItem::Group) {
+            if (!item.parentId) {
+                parent = item.objectId;
+                CHECK(item.srcW == 80 && item.srcH == 60);
+            } else {
+                inner = item.objectId;
+                innerParent = item.parentId;
+            }
+        } else if (item.kind == DrawItem::Glyph) glyphParent = item.parentId;
+        else if (item.kind == DrawItem::Image) {
+            imageParent = item.parentId;
+            CHECK(item.fx[FX_RADIAL_BLUR] == 0.5f && item.fx[FX_LENS] == -0.25f);
+            CHECK(item.fx[FX_DIR_BLUR] == 8 && item.fx[FX_DIR_ANGLE] == 90);
+            CHECK(item.displacementMap == "map.png" && item.fx[FX_DISPLACEMENT] == 3);
+        }
+    }
+    CHECK_EQ(captures, 2);
+    CHECK(parent && inner && parent == imageParent && parent == innerParent && inner == glyphParent);
+    CHECK(env.run(R"(
+        saved <- { target = group, nested = child, piece = pic };
+        restored <- {};
+        ok <- SerializeRootTable("group.dat", saved, null, null)
+              && DeserializeRootTable("group.dat", restored, null, null);
+    )"));
+    CHECK_EQ(env.eval("ok"), std::string("true"));
+    CHECK_EQ(env.eval("restored.nested.serialize().captureTarget == restored.target.getObjectId()"), std::string("true"));
+    CHECK_EQ(env.eval("restored.piece.serialize().captureTarget == restored.target.getObjectId()"), std::string("true"));
+    CHECK(env.run("pic.setDisplacementMap(null); pic.setCaptureTarget(null);"));
+    env.vm->tick(1.0 / 60);
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.kind == DrawItem::Image && item.displacementMap.empty()) CHECK(!item.parentId && !item.fx[FX_DISPLACEMENT]);
+    }
+    CHECK_EQ(env.host.errors(), 0);
 }
 
 TEST(serializer_skips_argument_taking_serialize_hook) {

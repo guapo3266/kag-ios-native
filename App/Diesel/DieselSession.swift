@@ -7,7 +7,7 @@ import SwiftUI
 private final class DieselHostAdapter: NSObject, DSLEngineHost {
     let fonts: DieselFontRegistry
     var onLog: ((Int, String) -> Void)?
-    var onSaveSpriteImage: ((String, UInt32, String, Int, Int, Int) -> Bool)?
+    var onSaveSpriteImage: ((String, UInt32, String, Int, Int, Int, UInt32) -> Bool)?
 
     init(fonts: DieselFontRegistry) {
         self.fonts = fonts
@@ -26,8 +26,8 @@ private final class DieselHostAdapter: NSObject, DSLEngineHost {
     }
 
     func saveSpriteImage(atPath realPath: String, screenVersion: UInt32, textureKey: String,
-                         width: Int, height: Int, format: Int) -> Bool {
-        onSaveSpriteImage?(realPath, screenVersion, textureKey, width, height, format) ?? false
+                         width: Int, height: Int, format: Int, captureIndex: UInt32) -> Bool {
+        onSaveSpriteImage?(realPath, screenVersion, textureKey, width, height, format, captureIndex) ?? false
     }
 }
 
@@ -190,9 +190,10 @@ final class DieselSession: ObservableObject {
                 self?.audio.purgePreloads()
             }
         }
-        host.onSaveSpriteImage = { realPath, screenVersion, textureKey, width, height, format in
+        host.onSaveSpriteImage = { realPath, screenVersion, textureKey, width, height, format, captureIndex in
             stageRenderer.saveSpriteImage(atPath: realPath, screenVersion: screenVersion,
-                                          textureKey: textureKey, width: width, height: height, format: format)
+                                          textureKey: textureKey, width: width, height: height, format: format,
+                                          captureIndex: captureIndex)
         }
         host.onLog = { [weak self] level, text in
             log?.append(level: level, text: text)

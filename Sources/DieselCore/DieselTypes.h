@@ -73,6 +73,7 @@ struct DrawItem {
     float ruleVague = 0;         // softness 0..1
     bool ruleReverse = false;
     uint32_t mediaId = 0;        // movie id (Movie) / screen capture version (Screen)
+    uint32_t captureIndex = 0;   // first excluded draw index in the previously presented frame
     float fx[FX_COUNT] = {};
 };
 

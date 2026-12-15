@@ -81,7 +81,7 @@ temporary folder (read-write). Paths that try to climb out (`..`, absolute paths
 | `SQObjectBase` | lock, disused, priority, erase, hidable, time scale, object id |
 | `SQRendererBase` | position/size/pivot, `move`/`fade`/`scale`/`rotate` with easing, Bézier and spline paths, `shake`, `scroll`, colour and blend mode, blur (box, radial, directional), colour balance, hue, saturation, brightness, glow, level, negative, monochrome, sepia, shading, ripple, raster, lens, clickable areas (`isOver`/`isDown`/`isUp`/`hitTest`) |
 | `SQSprite` | `create`, `createSubresource`, `createColor`, `createScreen` (snapshot), `createMovie`, rule transitions (`transition`, vague, reverse), masks, displacement maps, split-face actions, movie playback |
-| `SQSpriteMask`, `SQSpriteRenderTarget` | sprite variants |
+| `SQSpriteMask`, `SQSpriteRenderTarget` | mask texture and offscreen sprite group. Assign a renderer with `setCaptureTarget(group)` and detach it with `setCaptureTarget(null)`. |
 | `SQText` | fields, fonts and sizes, ruby text (`[base|ruby]` markup), shadows, typing (speed, min/max time, threshold), per-character and per-ruby actions, character rectangles |
 | `SQSound`, `SQSound3D` | load, play, stop, pause, volume with fades, pan, frequency, loop (`LOOPSTART`/`LOOPLENGTH` tags), echo, reverb presets, amplitude and pulse, groups and types |
 | `SQSoundDevice` | master volume, type volume and group volume |
@@ -171,6 +171,21 @@ A memory warning evicts unused images, glyphs, inactive screen captures and audi
 Audio pauses during interruptions and backgrounding. A route or graph change rebuilds
 scheduled buffers from the last completed chunk. Script-paused voices stay paused.
 After headphones disconnect or iOS withholds automatic resumption, use “Reanudar audio”.
+
+### Screen captures and render targets
+
+`createScreen()` takes a canvas snapshot of the previous frame. The renderer hides nodes
+at or above the screen sprite in (priority, z, object id) order and restores visibility
+after capture. The same cutoff applies to an immediate `saveImage` before the next tick.
+Sandbox images are checked against file identity, modification time and size. Replacing
+a texture refreshes the displayed node even if the path and source rectangle stay the same.
+
+Children of a render target draw in its local pixel coordinates. The resulting texture
+is blended, transformed and filtered once in its parent. Groups can nest. A save containing
+both the group and its children reconnects the children to the restored group's new id.
+The shader supports nine-sample radial and directional blur (clockwise degrees), radial
+lens distortion, and red/green displacement in source pixels. Transparent map areas have
+zero displacement. Cropped maps retain their original position.
 
 The `PAKBootstrapView` library looks for `.pak` files in these places:
 

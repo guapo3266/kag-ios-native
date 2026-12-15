@@ -485,6 +485,10 @@ void SpriteObj::update(double dtMs) {
 void SpriteObj::reflect(Reflector &r) {
     Renderable::reflect(r);
     r.integer("kind", kind);
+    if (kind == RenderTarget) {
+        int targetId = static_cast<int>(id);
+        r.integer("renderTargetId", targetId);
+    }
     r.str("texture", texture);
     r.num("srcX", srcX);
     r.num("srcY", srcY);
@@ -510,6 +514,7 @@ void SpriteObj::reflect(Reflector &r) {
 }
 
 void SpriteObj::afterDeserialize() {
+    if (kind == Screen && vm) screenVersion = vm->nextScreenVersion();
     if (kind == Movie && moviePlaying && vm) {
         MediaCommand load;
         load.op = MediaCommand::Load;
@@ -552,6 +557,7 @@ void SpriteObj::emit(std::vector<DrawItem> &out) const {
         case Screen:
             item.kind = DrawItem::Screen;
             item.mediaId = screenVersion;
+            if (vm) item.captureIndex = vm->captureIndex(*this);
             break;
         case Movie:
             item.kind = DrawItem::Movie;

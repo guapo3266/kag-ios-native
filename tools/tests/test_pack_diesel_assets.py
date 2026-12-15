@@ -247,6 +247,22 @@ class PackTests(unittest.TestCase):
         with open(os.path.join(FIXTURE, "media", "script", "main.nut"), "rb") as fh:
             self.assertEqual(payload(data, entries["media/script/main.nut"]), fh.read())
 
+    def test_trimmed_displacement_map_retains_channels_and_canvas(self):
+        folder = os.path.join(self.tmp, "maps")
+        shutil.copytree(FIXTURE, folder)
+        key = "media/image/map.png"
+        image = pd.Image.new("RGBA", (64, 32))
+        image.paste((190, 61, 128, 255), (13, 7, 38, 24))
+        image.save(os.path.join(folder, key))
+        out = os.path.join(self.tmp, "maps.pak")
+        self.assertEqual(pd.main(["--loose-dir", folder, "--trim", "-o", out]), 0)
+        data, _, entries = read_pak(out)
+        entry = entries[key]
+        self.assertEqual(tuple(entry[k] for k in ("origW", "origH", "cropX", "cropY", "cropW", "cropH")),
+                         (64, 32, 13, 7, 25, 17))
+        with pd.Image.open(io.BytesIO(payload(data, entry))) as stored:
+            self.assertEqual(stored.convert("RGBA").getpixel((0, 0)), (190, 61, 128, 255))
+
     def test_multilingual_layout_source_keeps_spaces_tags_and_breaks(self):
         folder = os.path.join(self.tmp, "text")
         shutil.copytree(FIXTURE, folder)

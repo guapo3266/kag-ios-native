@@ -19,10 +19,13 @@
 // the script from the archive without running it).
 // Object 0 is always the serialized root object and is restored into the object passed to
 // DeserializeRootTable, so cycles back to it keep their identity.
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <set>
 #include <unordered_map>
 
@@ -1304,6 +1307,10 @@ struct Loader {
 
     void runHooks() {
         SQObjectPtr key(SQString::Create(_ss(v), "deserialize", -1));
+        SQObjectPtr targetKey(SQString::Create(_ss(v), "renderTargetId", -1));
+        SQObjectPtr parentKey(SQString::Create(_ss(v), "captureTarget", -1));
+        std::unordered_map<uint32_t, uint32_t> targets;
+        std::vector<uint32_t> children;
         for (auto &item : insr) {
             SQObjectPtr inst = objs[item.first];
             if (type(inst) != OT_INSTANCE) continue;
@@ -1319,8 +1326,27 @@ struct Loader {
             if (SQ_FAILED(sq_call(v, 2, SQFalse, SQFalse))) {
                 sq_reseterror(v);
                 warn("el método deserialize() de una instancia falló");
+            } else if (type(data) == OT_TABLE && _instance(inst)->_userpointer) {
+                SQObjectPtr saved;
+                if (_table(data)->Get(parentKey, saved)) {
+                    v->Push(inst);
+                    if (auto *r = dynamic_cast<Renderable *>(objectAt(v, -1))) {
+                        if (r->captureTarget) children.push_back(r->id);
+                        if (_table(data)->Get(targetKey, saved) && type(saved) == OT_INTEGER) {
+                            targets[static_cast<uint32_t>(_integer(saved))] = r->id;
+                        }
+                    }
+                }
             }
             sq_settop(v, top);
+        }
+        // Native IDs are allocated afresh. Resolve links only after both ends
+        // have run their hooks, independently of the order in the saved table.
+        for (uint32_t id : children) {
+            if (auto *r = dynamic_cast<Renderable *>(d->object(id))) {
+                auto found = targets.find(r->captureTarget);
+                if (found != targets.end()) r->captureTarget = found->second;
+            }
         }
     }
 };

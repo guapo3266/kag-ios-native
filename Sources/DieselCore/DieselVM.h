@@ -13,6 +13,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -40,7 +41,8 @@ public:
     virtual std::string toUTF8(const std::string &bytes, int codePage) { (void)codePage; return bytes; }
     /// Saves a captured screen or sprite texture scaled to width x height into `realPath` (sandboxed).
     virtual bool saveSpriteImage(const std::string &realPath, uint32_t screenVersion, const std::string &textureKey,
-                                 int width, int height, int format) {
+                                 int width, int height, int format, uint32_t captureIndex) {
+        (void)captureIndex;
         (void)realPath;
         (void)screenVersion;
         (void)textureKey;
@@ -159,6 +161,7 @@ public:
     bool taskAlive(uint32_t id) const;
     void killTask(uint32_t id);
     uint32_t nextScreenVersion() { return ++screenVersion_; }
+    uint32_t captureIndex(const Renderable &screen) const;
     void setTaskWait(HSQUIRRELVM v, int frames);
     uint32_t requestMessageBox(HSQUIRRELVM v, const std::string &text, const std::string &title, int buttons,
                                bool &suspended);
@@ -265,6 +268,8 @@ private:
     std::set<std::string> imported_;
 
     std::vector<DrawItem> drawItems_;
+    using Layer = std::tuple<int, float, uint32_t>;
+    std::vector<Layer> presentedLayers_;
     std::vector<MediaState> mediaStates_;
     std::vector<MediaCommand> mediaCommands_;
     std::deque<MessageBoxRequest> messageBoxes_;

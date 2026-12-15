@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
 
 #include "DieselBind.h"
 #include "DieselVM.h"
@@ -276,6 +277,15 @@ std::vector<MethodDef> rendererMethods() {
         METHOD("setRaster", SELF(Renderable); s->fx[FX_RASTER_AMP] = a.num(0); s->fx[FX_RASTER_FREQ] = a.num(1, 4);
                s->rasterSpeed = a.num(2, 3.0f); return 0;),
         METHOD("setLens", SELF(Renderable); effect(s, a, FX_LENS); return 0;),
+        METHOD("setCaptureTarget", SELF(Renderable);
+               auto *target = dynamic_cast<SpriteObj *>(objectAt(v, 2));
+               if (!target || target->kind != SpriteObj::RenderTarget) { s->captureTarget = 0; return 0; }
+               // A target may itself belong to a group. Reject cycles before changing the graph.
+               size_t remaining = D(v)->objects().size();
+               for (auto *p = target; p; p = dynamic_cast<SpriteObj *>(D(v)->object(p->captureTarget))) {
+                   if (p == s || remaining-- == 0) return 0;
+               }
+               s->captureTarget = target->id; return 0;),
         METHOD("setTextureFiltering", SELF(Renderable); s->filtering = a.integer(0, 1) ? 1 : 0; return 0;),
         // Interaction
         METHOD("setClickable", SELF(Renderable); s->clickable = a.flag(0, true); return 0;),
@@ -331,6 +341,7 @@ std::vector<MethodDef> spriteMethods() {
                s->fillR = c[0]; s->fillG = c[1]; s->fillB = c[2]; s->fillA = c[3];
                s->width = w; s->height = h; return retInt(v, 0);),
         METHOD("createScreen", SELF(SpriteObj); s->kind = SpriteObj::Screen; s->width = static_cast<float>(D(v)->screenWidth());
+               s->texture.clear(); s->srcX = s->srcY = 0;
                s->height = static_cast<float>(D(v)->screenHeight()); s->srcW = s->width; s->srcH = s->height;
                s->screenVersion = D(v)->nextScreenVersion(); return retInt(v, 0);),
         METHOD("createScene", SELF(SpriteObj); s->kind = SpriteObj::Scene; s->width = a.num(1, static_cast<float>(D(v)->screenWidth()));
@@ -350,9 +361,10 @@ std::vector<MethodDef> spriteMethods() {
                return 0;),
         METHOD("setSurface", SELF(SpriteObj); if (a.kind(0) == OT_STRING) return retBool(v, s->loadImage(a.str(0)));
                if (auto *o = spriteArg(v, 2)) { s->texture = o->texture; s->kind = o->kind; s->srcX = o->srcX; s->srcY = o->srcY;
-                   s->srcW = o->srcW; s->srcH = o->srcH; s->width = o->width; s->height = o->height; }
+                   s->srcW = o->srcW; s->srcH = o->srcH; s->width = o->width; s->height = o->height;
+                   s->screenVersion = o->screenVersion; }
                return retBool(v, true);),
-        METHOD("setDisplacementMap", SELF(SpriteObj); s->displacementMap.clear();
+        METHOD("setDisplacementMap", SELF(SpriteObj); s->displacementMap.clear(); s->fx[FX_DISPLACEMENT] = 0;
                if (a.kind(0) == OT_STRING) { s->displacementMap = SQPakArchive::normalize(a.str(0)); s->fx[FX_DISPLACEMENT] = a.num(1, 8); }
                else if (auto *g = dynamic_cast<GenericObj *>(objectAt(v, 2))) { s->displacementMap = g->props["texture"];
                    s->fx[FX_DISPLACEMENT] = static_cast<float>(std::atof(g->props["strength"].c_str())); if (a.has(1)) s->fx[FX_DISPLACEMENT] = a.num(1); }
@@ -360,7 +372,6 @@ std::vector<MethodDef> spriteMethods() {
         METHOD("setDiffuseOnly", SELF(SpriteObj); s->diffuseOnly = a.flag(0, true); return 0;),
         METHOD("setCapture", SELF(SpriteObj); s->capture = a.flag(0, true); return 0;),
         METHOD("setCopyTarget", SELF(SpriteObj); DObject *o = objectAt(v, 2); s->copyTarget = o ? o->id : 0; return 0;),
-        METHOD("setCaptureTarget", SELF(SpriteObj); DObject *o = objectAt(v, 2); s->captureTarget = o ? o->id : 0; return 0;),
         METHOD("setDelayRendering", SELF(SpriteObj); s->delayRendering = a.flag(0, true); return 0;),
         METHOD("isDelayedRendering", SELF(SpriteObj); return retBool(v, s->delayRendering);),
         METHOD("clear", SELF(SpriteObj); if (s->kind == SpriteObj::Movie) { MediaCommand c; c.op = MediaCommand::Unload; c.movie = true;
@@ -438,7 +449,7 @@ std::vector<MethodDef> spriteMethods() {
                if (w <= 0) w = D(v)->screenWidth();
                if (h <= 0) h = D(v)->screenHeight();
                uint32_t sv = (s->kind == SpriteObj::Screen) ? s->screenVersion : 0;
-               bool ok = D(v)->host()->saveSpriteImage(real, sv, s->texture, w, h, fmt);
+               bool ok = D(v)->host()->saveSpriteImage(real, sv, s->texture, w, h, fmt, sv ? D(v)->captureIndex(*s) : 0);
                return retInt(v, ok ? 0 : -1);),
     };
 }
