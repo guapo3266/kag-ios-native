@@ -584,7 +584,24 @@ def discover_npks(game_dir: str) -> List[str]:
                     out[name.lower()] = full
         return out
 
-    roots = [game_dir] + [os.path.join(game_dir, d) for d in ("data", "Data", "media") if os.path.isdir(os.path.join(game_dir, d))]
+    def path_identity(path: str):
+        try:
+            st = os.stat(path)
+            if st.st_ino:
+                return ("ino", st.st_dev, st.st_ino)
+        except OSError:
+            pass
+        return ("path", os.path.normcase(os.path.realpath(path)))
+
+    raw_roots = [game_dir] + [os.path.join(game_dir, d) for d in ("data", "Data", "media") if os.path.isdir(os.path.join(game_dir, d))]
+    roots: List[str] = []
+    seen_roots = set()
+    for r in raw_roots:
+        rid = path_identity(r)
+        if rid not in seen_roots:
+            seen_roots.add(rid)
+            roots.append(r)
+
     top: Dict[str, str] = {}
     for r in roots:
         for k, v in listing(r).items():
@@ -600,9 +617,9 @@ def discover_npks(game_dir: str) -> List[str]:
     seen = set()
     unique = []
     for p in ordered:
-        n = os.path.normcase(os.path.abspath(p))
-        if n not in seen:
-            seen.add(n)
+        pid = path_identity(p)
+        if pid not in seen:
+            seen.add(pid)
             unique.append(p)
     return unique
 
