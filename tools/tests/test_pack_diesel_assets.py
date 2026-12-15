@@ -291,6 +291,12 @@ class PackTests(unittest.TestCase):
         rc = pd.main(["--game-dir", game, "--npk-key", key.hex(), "-o", out])
         self.assertNotEqual(rc, 0)
         self.assertEqual(pd.main(["--game-dir", game, "-o", out]), 2)  # no key
+        # Pre-conversion SHA-256 on a .png carrying a valid WebP payload is accepted
+        fake_webp = b"RIFF\x18\x00\x00\x00WEBPVP8L\x0c\x00\x00\x00\x2f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        build_npk(os.path.join(game, "cg.npk"), key, [("media/cg/img.png", fake_webp, "stored")],
+                  corrupt_sha="media/cg/img.png")
+        arc = pd.NpkArchive(os.path.join(game, "cg.npk"), pd.make_backend(key))
+        self.assertEqual(arc.read(arc.entries[0]), fake_webp)
 
     def test_movies_are_transcoded_with_alias(self):
         loose = os.path.join(self.tmp, "loose")

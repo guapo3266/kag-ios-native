@@ -37,6 +37,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 from dataclasses import dataclass, field
@@ -346,6 +347,7 @@ class _BCryptBackend(CbcBackend):
         self._key = vp()
         self._check(lib.BCryptGenerateSymmetricKey(self._alg, ctypes.byref(self._key), None, 0, key, len(key), 0),
                     "GenerateSymmetricKey")
+        self._lock = threading.Lock()
 
     @staticmethod
     def _check(status: int, what: str) -> None:
@@ -357,8 +359,9 @@ class _BCryptBackend(CbcBackend):
         out = ct.create_string_buffer(len(data))
         ivbuf = ct.create_string_buffer(bytes(iv), 16)  # BCryptDecrypt updates the IV in place
         done = ct.c_ulong(0)
-        self._check(self._lib.BCryptDecrypt(self._key, data, len(data), None, ivbuf, 16, out, len(data),
-                                            ct.byref(done), 0), "Decrypt")
+        with self._lock:
+            self._check(self._lib.BCryptDecrypt(self._key, data, len(data), None, ivbuf, 16, out, len(data),
+                                                ct.byref(done), 0), "Decrypt")
         return out.raw[:done.value]
 
     def __del__(self):
@@ -560,7 +563,13 @@ class NpkArchive:
         if len(data) != entry.size:
             raise ValueError(f"{entry.name}: tamaño {len(data)} != {entry.size}")
         if any(entry.sha256) and hashlib.sha256(data).digest() != entry.sha256:
-            raise ValueError(f"{entry.name}: sha256 no coincide (¿clave incorrecta?)")
+            # Some NPK3 archives hash the source image (e.g. .png) before converting the stored
+            # payload to another format (e.g. WebP); accept when the decrypted payload is a valid
+            # image of a different format than the filename extension.
+            ext = os.path.splitext(entry.name)[1].lower().lstrip(".")
+            real_img = sniff_image(data)
+            if not (real_img and ext and real_img != ext):
+                raise ValueError(f"{entry.name}: sha256 no coincide (¿clave incorrecta?)")
         return data
 
 
