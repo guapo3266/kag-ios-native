@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Identifies the installed build in the menu, the start screen and the performance overlay.
 enum BuildInfo {
-    static let label = "rendimiento-3"
+    static let label = "táctil-5"
 }
 
 /// Main-thread timing for the diagnostics overlay: per-category buckets (image decoding, text
@@ -68,6 +68,7 @@ final class PerformanceMonitor {
         lines.append("Desde el último toque: " + s(CACurrentMediaTime() - resetTime))
         lines.append("Hilo principal bloqueado: \(s(blockedSeconds)) · frame más largo \(s(longestFrameGap))")
         lines.append("Motor: \(s(vm.runSeconds)) (máx \(s(vm.longestRunSeconds))) · \(vm.tags) tags")
+        lines.append("Actualizaciones de escena evitadas: \(vm.coalescedUpdates)")
         lines.append("JavaScript: \(s(vm.scriptSeconds)) · \(vm.scriptCalls) llamadas")
         lines.append("Escenarios nuevos: \(vm.scenarioLoads) · \(s(vm.scenarioSeconds))")
         let fixed = ["imágenes", "texto", "audio"]

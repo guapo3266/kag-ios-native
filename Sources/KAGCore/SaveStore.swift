@@ -76,14 +76,38 @@ public final class SaveStore {
         self.slotsPerPage = max(1, slotsPerPage)
         self.slots = (0..<max(1, slotCount)).map { SaveSlotMetadata(index: $0) }
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-        if let data = try? Data(contentsOf: indexURL), let index = try? SaveStore.decoder.decode(Index.self, from: data) {
+        let data = fileManager.fileExists(atPath: indexURL.path) ? try Data(contentsOf: indexURL) : nil
+        if let data, let index = try? SaveStore.decoder.decode(Index.self, from: data) {
             for slot in index.slots where slot.index >= 0 && slot.index < self.slotCount {
                 slots[slot.index] = slot
             }
             newestSlot = index.newestSlot
             savePage = index.savePage
             loadPage = index.loadPage
+        } else {
+            try recoverSlots()
         }
+    }
+
+    /// Only scan when the index is missing or corrupt. An indexed empty slot may
+    /// have a leftover file from a deletion and must stay empty.
+    private func recoverSlots() throws {
+        let files = Set(try fileManager.contentsOfDirectory(atPath: directory.path))
+        var newestDate: Date?
+        for slot in slots.indices {
+            let url = snapshotURL(slot)
+            guard files.contains(url.lastPathComponent),
+                  let snapshot = try? GameSnapshot.decode(Data(contentsOf: url)) else { continue }
+
+            // Locks are stored only in the lost index. Protect recovered progress by default.
+            slots[slot] = SaveSlotMetadata(index: slot, title: snapshot.title, date: snapshot.date,
+                                           locked: true, hasThumbnail: files.contains(thumbnailURL(slot).lastPathComponent))
+            if let newestDate, newestDate >= snapshot.date { continue }
+            newestDate = snapshot.date
+            newestSlot = slot
+        }
+        // Keep recovered saves accessible even if the index cannot be written yet.
+        if newestSlot != nil { try? writeIndex() }
     }
 
     /// Default location: `Application Support/KAGSaves/<projectID>`.

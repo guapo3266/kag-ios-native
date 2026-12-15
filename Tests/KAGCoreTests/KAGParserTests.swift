@@ -43,6 +43,20 @@ final class KAGParserTests: XCTestCase {
                        ["eval(exp=f.a = 'x y=z')", "ptext(text=,name=foo,size=30)"])
     }
 
+    func testSpaceCompactionPreservesKAGAttributeRules() {
+        let padding = String(repeating: " ", count: 10_000)
+        XCTAssertEqual(summary("[button\(padding)* name = 'b1'  x= 5 y =10  text=\"a \\\"b\\\" = c\" path=a=b]"),
+                       ["button(*=,name=b1,x=5,y=10,text=a \"b\" = c,path=a)"])
+        // kag.parser.js skips the next token after joining a leading equals sign.
+        XCTAssertEqual(summary("[test a =1 b= 2 c=3]"), ["test(a=1,c=3)"])
+    }
+
+    func testInlineScriptAndUnclosedTagBoundaries() {
+        let source = "字👋[emb exp=\"a[0]\"]e\u{301}][iscript]a[1]=3\n[endscript]終[unclosed"
+        XCTAssertEqual(summary(source), ["text(val=字👋)", "emb(exp=a[0])", "text(val=e\u{301}])",
+                                         "iscript()", "text(val=a[1]=3)", "endscript()", "text(val=終)"])
+    }
+
     func testCommentsLabelsSpeakerAndLeadingUnderscore() {
         let source = "#yuko:smile\n_  leading spaces[r]\n;comment\n*lbl|Title\n/*\nhidden\n*/\nshown"
         XCTAssertEqual(summary(source), [
@@ -107,6 +121,19 @@ final class KAGParserTests: XCTestCase {
         XCTAssertEqual(pm.keys, ["2", "10", "b", "a"])
         pm["b"] = nil
         XCTAssertEqual(pm.keys, ["2", "10", "a"])
+        let edge = KAGParams([("a", ""), ("+1", ""), ("01", ""), ("4294967295", ""),
+                              ("4294967294", ""), ("0", ""), ("２", "")])
+        XCTAssertEqual(edge.keys, ["0", "4294967294", "a", "+1", "01", "4294967295", "２"])
+    }
+
+    func testLiteralAndDynamicParameters() {
+        var pm = KAGParams([("a", "20%"), ("b", "x&y"), ("c", "")])
+        XCTAssertFalse(pm.containsEntity)
+        pm["a"] = "&f.a"
+        XCTAssertTrue(pm.containsEntity)
+        pm["a"] = nil
+        pm["b"] = "%part|fallback"
+        XCTAssertTrue(pm.containsEntity)
     }
 
     func testJSNumberParsing() {
@@ -116,5 +143,9 @@ final class KAGParserTests: XCTestCase {
         XCTAssertNil(JSNumber.parseInt("abc"))
         XCTAssertEqual(JSNumber.parseFloat("0.5s"), 0.5)
         XCTAssertEqual(JSNumber.parseFloat("1e3"), 1000)
+        XCTAssertEqual(JSNumber.parseFloat("-0")?.sign, .minus)
+        XCTAssertEqual(JSNumber.parseFloat("+0020"), 20)
+        XCTAssertEqual(JSNumber.parseFloat("0xff"), 0)
+        XCTAssertEqual(JSNumber.parseInt("-0042"), -42)
     }
 }

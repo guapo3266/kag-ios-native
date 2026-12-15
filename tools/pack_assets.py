@@ -885,14 +885,22 @@ class Translator:
             return result
         with futures.ThreadPoolExecutor(max_workers=self.jobs) as pool:
             jobs = {pool.submit(self._call_backend, batch): batch for batch in batches}
-            for fut in futures.as_completed(jobs):
-                batch = jobs[fut]
-                for src, dst in zip(batch, fut.result()):
-                    if isinstance(dst, str) and dst.strip():
-                        result[src] = dst
-                        self.cache.put(src, dst)
-                    else:
-                        result[src] = None
+            # Each flush rewrites the entire JSON file. Checkpoint long runs and
+            # save completed batches even if the user interrupts the translation.
+            checkpoint = time.monotonic() + 5
+            try:
+                for fut in futures.as_completed(jobs):
+                    batch = jobs[fut]
+                    for src, dst in zip(batch, fut.result()):
+                        if isinstance(dst, str) and dst.strip():
+                            result[src] = dst
+                            self.cache.put(src, dst)
+                        else:
+                            result[src] = None
+                    if time.monotonic() >= checkpoint:
+                        self.cache.flush()
+                        checkpoint = time.monotonic() + 5
+            finally:
                 self.cache.flush()
         return result
 
@@ -1274,16 +1282,14 @@ def trim_png(data: bytes) -> Tuple[bytes, ImageInfo]:
 
     if HAVE_PIL:
         with Image.open(io.BytesIO(data)) as im:
-            im.load()
             has_alpha = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
             if not has_alpha:
                 return data, full
             icc = im.info.get("icc_profile")
-            if im.mode in ("RGBA", "LA"):
-                work = im.copy()
-            else:
-                work = im.convert("RGBA")
-            bbox = work.getchannel("A").getbbox()
+            # Pillow's getbbox uses only alpha for RGBA and LA. Avoid copying
+            # the full canvas and allocating a second image for its alpha band.
+            work = im if im.mode in ("RGBA", "LA") else im.convert("RGBA")
+            bbox = work.getbbox()
             if bbox is None:
                 return TRANSPARENT_1X1_PNG, ImageInfo(w, h, 0, 0, 1, 1, True)
             if bbox == (0, 0, w, h):
@@ -1313,12 +1319,11 @@ def trim_png(data: bytes) -> Tuple[bytes, ImageInfo]:
     return encode_png_rgba(x1 - x0, y1 - y0, crop_rows, channels), ImageInfo(w, h, x0, y0, x1 - x0, y1 - y0, True)
 
 
-def _image_worker(task: Tuple[str, Source, bool]):
-    """Process-pool worker: returns (key, payload, info-dict, error)."""
-    key, source, do_trim = task
+def _image_worker(task: Tuple[str, bytes, bool]):
+    """Returns (key, payload, info-dict, error)."""
+    key, data, do_trim = task
     try:
-        data = source.read()
-        if do_trim and data.startswith(PNG_SIGNATURE):
+        if do_trim:
             payload, info = trim_png(data)
             return key, payload, info.__dict__, None
         dims = image_dimensions(data)
@@ -1327,10 +1332,7 @@ def _image_worker(task: Tuple[str, Source, bool]):
             return key, data, ImageInfo(w, h, 0, 0, w, h, False).__dict__, None
         return key, data, None, None
     except Exception as exc:  # corrupt image: keep the original bytes untouched
-        try:
-            return key, source.read(), None, f"{type(exc).__name__}: {exc}"
-        except Exception as exc2:
-            return key, b"", None, f"{type(exc2).__name__}: {exc2}"
+        return key, data, None, f"{type(exc).__name__}: {exc}"
 
 
 # --------------------------------------------------------------------------------------
@@ -1666,19 +1668,44 @@ def build(opts: BuildOptions) -> BuildReport:
             if dst_ext and (key[: -len(ext)] + dst_ext) in staged:
                 native_alias[key] = key[: -len(ext)] + dst_ext
 
-        # Images (process pool for CPU-bound trimming) -----------------------------------
-        image_keys = [k for k, sf in staged.items() if classify(sf.logical) == "image" and k not in writer.entries]
+        # Images --------------------------------------------------------------------------
+        image_keys = sorted(k for k, sf in staged.items() if classify(sf.logical) == "image" and k not in writer.entries)
         jobs = opts.jobs if opts.jobs > 0 else max(1, min(8, (os.cpu_count() or 2)))
-        tasks = [(k, staged[k].source, opts.trim and should_trim(k)) for k in sorted(image_keys)]
+        duplicates: Dict[str, str] = {}
+        image_errors: Dict[str, str] = {}
+        transparent = set()
+
+        def unique_images() -> Iterator[Tuple[str, bytes, bool]]:
+            # Identical layers may occur under many character paths. Deduplicate
+            # before decoding, retaining only hashes and keys outside the window.
+            originals: Dict[bytes, str] = {}
+            for key in image_keys:
+                source = staged[key].source
+                try:
+                    data = source.read()
+                except Exception as exc:
+                    # Preserve the original worker's best-effort read fallback.
+                    try:
+                        data = source.read()
+                    except Exception as retry:
+                        data, exc = b"", retry
+                    store_image((key, data, None, f"{type(exc).__name__}: {exc}"))
+                    continue
+                do_trim = opts.trim and should_trim(key) and data.startswith(PNG_SIGNATURE)
+                if do_trim:
+                    digest = hashlib.sha256(data).digest()
+                    if digest in originals:
+                        duplicates[key] = originals[digest]
+                        continue
+                    originals[digest] = key
+                yield key, data, do_trim
 
         def store_image(result) -> None:
             key, payload, info, err = result
             sf = staged[key]
             meta: Dict[str, object] = {"kind": "image", "realPath": sf.logical}
             if err:
-                msg = f"{sf.logical}: image left untouched ({err})"
-                warn(msg)
-                report.warnings.append(msg)
+                image_errors[key] = err
             if info:
                 meta.update({
                     "origW": info["orig_w"], "origH": info["orig_h"],
@@ -1687,20 +1714,20 @@ def build(opts: BuildOptions) -> BuildReport:
                 })
                 if info["trimmed"]:
                     meta["trimmed"] = True
-                    report.trimmed += 1
-                    if info["crop_w"] == 1 and info["crop_h"] == 1 and payload == TRANSPARENT_1X1_PNG:
-                        report.transparent += 1
-                report.vram_before += info["orig_w"] * info["orig_h"] * 4
-                report.vram_after += info["crop_w"] * info["crop_h"] * 4
+                    if payload == TRANSPARENT_1X1_PNG:
+                        transparent.add(key)
             writer.add_bytes(key, payload, meta)
 
-        if jobs <= 1 or len(tasks) < 16:
-            for task in tasks:
+        if jobs <= 1 or len(image_keys) < 16:
+            for task in unique_images():
                 store_image(_image_worker(task))
         else:
+            # Pillow runs the expensive PNG codec in native code. Threads avoid
+            # serializing image buffers. The Python decoder still needs processes.
+            executor = futures.ThreadPoolExecutor if HAVE_PIL else futures.ProcessPoolExecutor
             window = jobs * 4
-            with futures.ProcessPoolExecutor(max_workers=jobs) as pool:
-                it = iter(tasks)
+            with executor(max_workers=jobs) as pool:
+                it = unique_images()
                 pending = set()
                 for task in it:
                     pending.add(pool.submit(_image_worker, task))
@@ -1714,6 +1741,23 @@ def build(opts: BuildOptions) -> BuildReport:
                         pending.add(pool.submit(_image_worker, task))
                         if len(pending) >= window:
                             break
+
+        # Account for every logical layer, even when the payload is shared.
+        for key in image_keys:
+            original = duplicates.get(key, key)
+            if original != key:
+                writer.alias(key, original, {"realPath": staged[key].logical})
+                writer.deduplicated += 1
+            if original in image_errors:
+                msg = f"{staged[key].logical}: image left untouched ({image_errors[original]})"
+                warn(msg)
+                report.warnings.append(msg)
+            entry = writer.entries[key]
+            if "origW" in entry:
+                report.trimmed += int(entry.get("trimmed", False))
+                report.transparent += int(original in transparent)
+                report.vram_before += entry["origW"] * entry["origH"] * 4
+                report.vram_after += entry["cropW"] * entry["cropH"] * 4
 
         # Everything else (fonts, untranscoded media, binaries) streamed as-is ------------
         for key in sorted(staged):
@@ -1767,7 +1811,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--translation-cache", default=".translation_cache.json", help="translation cache file (default: %(default)s)")
     p.add_argument("--translator-backend", default="auto", choices=("auto", "clients5", "deep-translator", "gtx", "offline"),
                    help="translation backend (default: %(default)s)")
-    p.add_argument("--jobs", type=int, default=0, help="image worker processes (default: CPU count, max 8)")
+    p.add_argument("--jobs", type=int, default=0, help="image workers (default: CPU count, max 8)")
     p.add_argument("--no-trim", action="store_true", help="disable PNG alpha trimming")
     p.add_argument("--no-transcode", action="store_true", help="disable ffmpeg transcoding")
     p.add_argument("--quiet", action="store_true", help="only print warnings")

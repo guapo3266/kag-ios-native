@@ -40,7 +40,11 @@ public struct KAGScenario: Equatable, Codable {
     public mutating func reindexLabels() {
         var map: [String: Int] = [:]
         for i in tags.indices where tags[i].name == "label" {
-            tags[i].pm["index"] = String(i)
+            // Leave shared tag storage intact when translation didn't move this label.
+            let index = String(i)
+            if tags[i].pm["index"] != index {
+                tags[i].pm["index"] = index
+            }
             let labelName = tags[i].pm["label_name"] ?? ""
             if map[labelName] == nil {
                 map[labelName] = i
@@ -70,6 +74,28 @@ public final class KAGParser {
         String(String.UnicodeScalarView(string.unicodeScalars.dropFirst()))
     }
 
+    /// Most tag names, keys and values are already trimmed.
+    private static func trimmed(_ string: String) -> String {
+        let scalars = string.unicodeScalars
+        guard let first = scalars.first, let last = scalars.last,
+              KAGText.jsWhitespace.contains(first) || KAGText.jsWhitespace.contains(last) else { return string }
+        return KAGText.trim(string)
+    }
+
+    /// Most tags and parameters use ASCII. Preserve Foundation's treatment of combining
+    /// characters next to a separator when non-ASCII text is present.
+    private static func split(_ string: String, on separator: Unicode.Scalar) -> [String] {
+        let bytes = string.utf8
+        guard bytes.allSatisfy({ $0 < 128 }) else {
+            return string.components(separatedBy: String(separator))
+        }
+        let delimiter = UInt8(separator.value)
+        guard bytes.contains(delimiter) else { return [string] }
+        return bytes.split(separator: delimiter, omittingEmptySubsequences: false).map {
+            String(decoding: $0, as: UTF8.self)
+        }
+    }
+
     public func parse(_ text: String, name: String = "") -> KAGScenario {
         warnings = []
         flagScript = false
@@ -81,10 +107,10 @@ public final class KAGParser {
         let rows = text.components(separatedBy: "\n")
 
         for (lineNumber, row) in rows.enumerated() {
-            var line = KAGText.trim(row)
+            var line = KAGParser.trimmed(row)
             let first = line.unicodeScalars.first
 
-            if line.contains("endscript") {
+            if flagScript && line.contains("endscript") {
                 flagScript = false
             }
 
@@ -126,41 +152,31 @@ public final class KAGParser {
                 if first == "_" {
                     line = KAGParser.droppingFirstScalar(line)
                 }
-                var text = String.UnicodeScalarView()
-                var tagStr = String.UnicodeScalarView()
-                var flagTag = false
-                var numKakko = 0
-
-                for c in line.unicodeScalars {
-                    if flagTag {
-                        if c == "]" && !flagScript {
-                            numKakko -= 1
-                            if numKakko == 0 {
-                                flagTag = false
-                                tags.append(makeTag(String(tagStr), line: lineNumber))
-                                tagStr = String.UnicodeScalarView()
-                            } else {
-                                tagStr.append(c)
+                // Slice at ASCII delimiters instead of rebuilding the line one scalar at a time.
+                let scalars = line.unicodeScalars
+                var start = scalars.startIndex
+                var depth = 0
+                for i in scalars.indices {
+                    if flagScript { break } // [iscript] turns the rest of this line into raw text.
+                    let c = scalars[i]
+                    if c == "[" {
+                        if depth == 0 {
+                            if start < i {
+                                tags.append(.text(String(scalars[start..<i]), line: lineNumber))
                             }
-                        } else if c == "[" && !flagScript {
-                            numKakko += 1
-                            tagStr.append(c)
-                        } else {
-                            tagStr.append(c)
+                            start = scalars.index(after: i)
                         }
-                    } else if c == "[" && !flagScript {
-                        numKakko += 1
-                        if !text.isEmpty {
-                            tags.append(KAGTag.text(String(text), line: lineNumber))
-                            text = String.UnicodeScalarView()
+                        depth += 1
+                    } else if c == "]" && depth > 0 {
+                        depth -= 1
+                        if depth == 0 {
+                            tags.append(makeTag(String(scalars[start..<i]), line: lineNumber))
+                            start = scalars.index(after: i)
                         }
-                        flagTag = true
-                    } else {
-                        text.append(c)
                     }
                 }
-                if !text.isEmpty {
-                    tags.append(KAGTag.text(String(text), line: lineNumber))
+                if depth == 0 && start < scalars.endIndex {
+                    tags.append(.text(String(scalars[start...]), line: lineNumber))
                 }
             }
         }
@@ -172,15 +188,18 @@ public final class KAGParser {
         return KAGScenario(name: name, tags: tags, labels: labels, warnings: warnings)
     }
 
-    /// Port of `makeTag`: builds a tag from the text between `[` and `]` (or after `@`).
-    public func makeTag(_ source: String, line: Int) -> KAGTag {
-        var tmp = ""
+    /// Protect quoted '=' and ' ' as in kag.parser.js before splitting on spaces.
+    private static func tokens(_ source: String) -> [String] {
+        if !source.unicodeScalars.contains(where: { $0 == "\"" || $0 == "'" }) {
+            return split(source, on: " ")
+        }
+        var token = ""
+        token.reserveCapacity(source.utf8.count)
         var quoteChar: Unicode.Scalar?
         var escaped = false
         var quotedCount = 0
 
         for c in source.unicodeScalars {
-            var piece = String(c)
             if quoteChar == nil && (c == "\"" || c == "'") {
                 quoteChar = c
                 quotedCount = 0
@@ -188,67 +207,79 @@ public final class KAGParser {
                 if c == q && !escaped {
                     quoteChar = nil
                     if quotedCount == 0 {
-                        tmp += "undefined"
-                    } else {
-                        quotedCount = 0
+                        token += "undefined"
                     }
                 } else if c == q && escaped {
-                    if !tmp.isEmpty { tmp.removeLast() }
-                    tmp += piece
+                    if !token.isEmpty { token.removeLast() }
+                    token.unicodeScalars.append(c)
                 } else {
                     if c == "=" {
-                        piece = "#e"
+                        token += "#e"
                     } else if c == " " {
-                        piece = "#s"
+                        token += "#s"
+                    } else {
+                        token.unicodeScalars.append(c)
                     }
-                    tmp += piece
                     quotedCount += 1
                 }
             } else {
-                tmp += piece
+                token.unicodeScalars.append(c)
             }
-            escaped = (piece == "\\")
+            escaped = c == "\\"
         }
+        return split(token, on: " ")
+    }
 
-        var array = tmp.components(separatedBy: " ")
-        let name = KAGText.trim(array[0])
+    /// Port of `makeTag`: builds a tag from the text between `[` and `]` (or after `@`).
+    public func makeTag(_ source: String, line: Int) -> KAGTag {
+        var array = KAGParser.tokens(source)
+        let name = KAGParser.trimmed(array[0])
 
-        var k = 1
-        while k < array.count {
-            if array[k].isEmpty {
-                array.remove(at: k)
-                k -= 1
-            } else if array[k] == "=" && !array[k - 1].isEmpty && k + 1 < array.count && !array[k + 1].isEmpty {
-                array[k - 1] += "=" + array[k + 1]
-                array.removeSubrange(k...(k + 1))
-                k -= 1
-            } else if array[k].hasPrefix("=") && !array[k - 1].isEmpty {
-                array[k - 1] += array[k]
-                array.remove(at: k)
-            } else if array[k].hasSuffix("=") && k + 1 < array.count && !array[k + 1].isEmpty {
-                array[k] += array[k + 1]
-                array.remove(at: k + 1)
+        // Compact in place without shifting the rest of the array at every extra space.
+        var read = 1
+        var write = 1
+        while read < array.count {
+            let word = array[read]
+            read += 1
+            if word.isEmpty { continue }
+            let hasNext = read < array.count && !array[read].isEmpty
+            if word == "=" && !array[write - 1].isEmpty && hasNext {
+                array[write - 1] += "=" + array[read]
+                read += 1
+            } else if word.hasPrefix("=") && !array[write - 1].isEmpty {
+                array[write - 1] += word
+                // The reference loop advances past the next token after merging "=value".
+                if read < array.count {
+                    array[write] = array[read]
+                    write += 1
+                    read += 1
+                }
+            } else {
+                if word.hasSuffix("=") && hasNext {
+                    array[write] = word + array[read]
+                    read += 1
+                } else if write != read - 1 {
+                    array[write] = word
+                }
+                write += 1
             }
-            k += 1
         }
 
         var pm = KAGParams()
-        if array.count > 1 {
-            for i in 1..<array.count {
-                let pieces = KAGText.trim(array[i]).components(separatedBy: "=")
-                let key = KAGText.trim(pieces[0])
-                let val = pieces.count > 1 ? KAGText.trim(pieces[1]) : ""
-                if key == "*" {
-                    pm["*"] = ""
-                }
-                if !val.isEmpty {
-                    let unescapedEquals = KAGText.replaceAll(val, "#e", "=")
-                    let unescapedSpaces = KAGText.replaceAll(unescapedEquals, "#s", " ")
-                    pm[key] = unescapedSpaces.trimmingCharacters(in: KAGText.jsWhitespace)
-                }
-                if val == "undefined" {
-                    pm[key] = ""
-                }
+        for i in 1..<write {
+            let pieces = KAGParser.split(KAGParser.trimmed(array[i]), on: "=")
+            let key = KAGParser.trimmed(pieces[0])
+            if key == "*" { pm["*"] = "" }
+            guard pieces.count > 1 else { continue }
+            let val = KAGParser.trimmed(pieces[1])
+            guard !val.isEmpty else { continue }
+            if val == "undefined" {
+                pm[key] = ""
+            } else if val.unicodeScalars.contains("#") {
+                let unescapedEquals = KAGText.replaceAll(val, "#e", "=")
+                pm[key] = KAGText.trim(KAGText.replaceAll(unescapedEquals, "#s", " "))
+            } else {
+                pm[key] = val
             }
         }
 

@@ -127,6 +127,23 @@ public final class ScenarioTranslator {
 
     public func parseScene(_ tags: [KAGTag]) -> Units {
         var units = Units()
+        forEachUnit(in: tags) { range, block in
+            let slice = tags[range]
+            let unit = Unit(start: range.lowerBound, end: range.upperBound, tags: Array(slice),
+                            source: ScenarioTranslator.unitSource(slice))
+            switch block {
+            case nil: units.text.append(unit)
+            case "endscript": units.script.append(unit)
+            case "endhtml": units.html.append(unit)
+            default: break
+            }
+        }
+        return units
+    }
+
+    /// Emit ranges in source order so runtime translation can skip script/HTML blocks and
+    /// consume one unit at a time. As in reduce.js, the final open unit isn't flushed at EOF.
+    private func forEachUnit(in tags: [KAGTag], _ visit: (Range<Int>, String?) -> Void) {
         var start: Int?
         var blocks: [String] = []
         for (i, tag) in tags.enumerated() {
@@ -134,11 +151,11 @@ public final class ScenarioTranslator {
                 if start == nil {
                     start = i
                 } else if tag.line != tags[i - 1].line, let s = start {
-                    addUnit(&units, blocks: blocks, tags: tags, start: s, end: i)
+                    visit(s..<i, blocks.last)
                     start = i
                 }
             } else if let s = start {
-                addUnit(&units, blocks: blocks, tags: tags, start: s, end: i)
+                visit(s..<i, blocks.last)
                 start = nil
             }
             if let close = ScenarioTranslator.blockTags[tag.name] {
@@ -147,22 +164,13 @@ public final class ScenarioTranslator {
                 blocks.removeLast()
             }
         }
-        return units
-    }
-
-    private func addUnit(_ units: inout Units, blocks: [String], tags: [KAGTag], start: Int, end: Int) {
-        let slice = Array(tags[start..<end])
-        let unit = Unit(start: start, end: end, tags: slice, source: ScenarioTranslator.unitToString(slice))
-        if blocks.isEmpty {
-            units.text.append(unit)
-        } else if blocks.last == "endscript" {
-            units.script.append(unit)
-        } else if blocks.last == "endhtml" {
-            units.html.append(unit)
-        }
     }
 
     public static func unitToString(_ tags: [KAGTag]) -> String {
+        unitSource(tags[...])
+    }
+
+    private static func unitSource(_ tags: ArraySlice<KAGTag>) -> String {
         tags.reduce(into: "") { result, tag in
             result += tag.name == "text" ? tag.val : tagToString(tag)
         }
@@ -170,6 +178,7 @@ public final class ScenarioTranslator {
 
     /// `reduce.tagToString`: `[name key='value'  key2='value2' ]`.
     public static func tagToString(_ tag: KAGTag) -> String {
+        if tag.pm.isEmpty { return "[" + tag.name + "]" }
         var params = ""
         for (key, value) in tag.pm.pairs {
             params += " " + key + "='" + value + "' "
@@ -197,29 +206,32 @@ public final class ScenarioTranslator {
         var result = scenario
         var replacements: [Replacement] = []
         let source = scenario.tags
-        let units = parseScene(source)
+        guard memory.dictionary["text"]?.isEmpty == false else {
+            result.reindexLabels()
+            return (result, [])
+        }
         // Units are ordered and disjoint: the translated scenario is assembled in one pass
         // (splicing each unit into the array shifted the whole tail, quadratic on big files).
         var rebuilt: [KAGTag] = []
         var cursor = 0
         var changed = false
-        for unit in units.text {
-            guard unit.start >= cursor, unit.start + unit.length <= source.count else { continue }
-            guard let text = memory.lookup("text", unit.source) else { continue }
+        forEachUnit(in: source) { range, block in
+            guard block == nil,
+                  let text = memory.lookup("text", ScenarioTranslator.unitSource(source[range])) else { return }
             let replacement = parser.parse(text, name: scenario.name).tags
-            let line = unit.tags.first?.line ?? 0
+            let line = source[range.lowerBound].line
             if !changed {
                 changed = true
                 rebuilt.reserveCapacity(source.count + 64)
             }
-            rebuilt.append(contentsOf: source[cursor..<unit.start])
+            rebuilt.append(contentsOf: source[cursor..<range.lowerBound])
             for tag in replacement {
                 var copy = tag
                 copy.line = line + tag.line
                 rebuilt.append(copy)
             }
-            replacements.append(Replacement(start: unit.start, oldLength: unit.length, newLength: replacement.count))
-            cursor = unit.start + unit.length
+            replacements.append(Replacement(start: range.lowerBound, oldLength: range.count, newLength: replacement.count))
+            cursor = range.upperBound
         }
         if changed {
             rebuilt.append(contentsOf: source[cursor...])

@@ -41,7 +41,26 @@ public enum AssetPath {
     public static let videoRemap: [String: String] = ["webm": "mp4", "ogv": "mp4"]
     public static let textExtensions: Set<String> = ["ks", "tjs", "json", "txt", "csv", "js", "css", "html", "htm", "xml"]
 
+    /// Most TOC entries and resolved image keys already have the packer's spelling.
+    /// Leave Unicode, whitespace and any unusual components to the full normalizer.
+    private static func isSimpleKey(_ path: String) -> Bool {
+        guard !path.hasPrefix("data/") else { return false }
+        var componentStart = true
+        for byte in path.utf8 {
+            switch byte {
+            case 0...32, 65...90, 92, 127...255: return false
+            case 47: // "/"
+                if componentStart { return false }
+                componentStart = true
+            case 46 where componentStart: return false // "." or ".."
+            default: componentStart = false
+            }
+        }
+        return !componentStart
+    }
+
     public static func normalize(_ path: String) -> String {
+        if isSimpleKey(path) { return path }
         var p = path.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: .whitespacesAndNewlines)
         while p.hasPrefix("./") {
             p.removeFirst(2)
@@ -118,7 +137,8 @@ public extension AssetProvider {
     /// Case-insensitive lookup with `.ogg -> .m4a` / `.webm -> .mp4` remapping.
     func entry(for path: String) -> PAKEntry? {
         let key = AssetPath.normalize(path)
-        for candidate in AssetPath.candidates(for: key) {
+        if let exact = rawEntry(forKey: key) { return exact }
+        for candidate in AssetPath.candidates(for: key).dropFirst() {
             if let entry = rawEntry(forKey: candidate) {
                 return entry
             }

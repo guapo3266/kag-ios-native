@@ -168,6 +168,15 @@ final class KAGRuntimeVMTests: XCTestCase {
         XCTAssertEqual(text(vm), "red/12")
     }
 
+    func testPluginStillReceivesTagMetadata() {
+        let vm = makeVM([
+            "scenario/first.ks": "[plugin name=demo custom=42][s]",
+            "others/plugin/demo/init.ks": "[eval exp=\"f.plugin = mp._tag + '/' + mp.custom\"][return]",
+        ])
+        vm.start()
+        XCTAssertEqual(vm.engine.evaluateString("f.plugin"), "plugin/42")
+    }
+
     func testAmpersandExpressionsAndCond() {
         let vm = makeVM(["scenario/first.ks": """
         [eval exp="f.vol = 3"]
@@ -389,6 +398,163 @@ final class KAGRuntimeVMTests: XCTestCase {
     }
 
     // MARK: Buttons
+
+    func testStageBatchingKeepsMenuContentsAndOnlyRefreshesEachLayerOnce() {
+        let script = (0..<500).map { "[button name=b\($0) x=\($0)]" }.joined(separator: "\n")
+            + "\n[button fix=true][clickable width=100 height=80][button_ex name=b3 disable=true][s]"
+        let assets = MemoryAssets(["scenario/first.ks": script])
+        let immediate = KAGRuntimeVM(assets: assets)
+        var options = KAGRuntimeVM.Options()
+        options.coalesceStageUpdates = true
+        let batched = KAGRuntimeVM(assets: assets, options: options)
+        var before = 0
+        immediate.stageDriver = { event, done in
+            if case .freeLayer = event { before += 1 }
+            done()
+        }
+        var events: [StageEvent] = []
+        batched.stageDriver = { event, done in events.append(event); done() }
+        immediate.start()
+        batched.start()
+        XCTAssertEqual(before, 502)
+        XCTAssertEqual(events, [.rebuild, .freeLayer, .fixLayer])
+        XCTAssertEqual(batched.stage, immediate.stage)
+        XCTAssertEqual(batched.stage.free.buttons.count, 500)
+        XCTAssertEqual(batched.stage.free.buttons[3].disableExp, "true")
+        XCTAssertEqual(batched.performance.coalescedUpdates, 502)
+        XCTAssertTrue(batched.isStrongStop)
+        batched.resetPerformanceCounters()
+        XCTAssertEqual(batched.performance.coalescedUpdates, 0)
+        batched.startTag("clearfix", KAGParams())
+        XCTAssertEqual(events.last, .fixLayer)
+        XCTAssertEqual(events.count, 4, "outside run(), refreshes are immediate")
+    }
+
+    func testStageBatchingPreservesAnimationStartAndFlushesBeforeSaveAndWait() {
+        var options = KAGRuntimeVM.Options()
+        options.coalesceStageUpdates = true
+        let vm = KAGRuntimeVM(assets: MemoryAssets(["scenario/first.ks": """
+        [button name=b x=7][button x=1][anim name=b left=33 time=125][wa]
+        [button fix=true][showsave][button fix=true][wait time=42]
+        [clickable width=5 height=5][s]
+        """]), options: options)
+        var startX: Double?
+        var fixed = 0
+        var clicks = 0
+        var resume: (() -> Void)?
+        vm.stageDriver = { [unowned vm] event, done in
+            switch event {
+            case .freeLayer:
+                startX = vm.stage.free.buttons.first?.x
+                clicks = vm.stage.free.clickables.count
+            case .fixLayer:
+                fixed = vm.stage.fix.buttons.count
+            case .animate(let request):
+                XCTAssertEqual(startX, 7)
+                XCTAssertEqual(request.targets.first?.to.x, 33)
+                XCTAssertEqual(request.duration, 125)
+                resume = done
+                return
+            default: break
+            }
+            done()
+        }
+        var savedCount: Int?
+        vm.uiDriver = { request, done in
+            if case .showSave = request { savedCount = fixed }
+            done(.done)
+        }
+        vm.timerDriver = { ms, done in
+            XCTAssertEqual(ms, 42)
+            XCTAssertEqual(fixed, 2)
+            resume = done
+        }
+        vm.start()
+        XCTAssertEqual(vm.waitState, .animation)
+        resume?()
+        XCTAssertEqual(savedCount, 1)
+        XCTAssertEqual(vm.waitState, .timer)
+        XCTAssertEqual(fixed, 2)
+        XCTAssertEqual(clicks, 0)
+        resume?()
+        XCTAssertEqual(clicks, 1)
+        XCTAssertTrue(vm.isStrongStop)
+    }
+
+    func testStageBatchingPreservesFadeAndTransitionSources() {
+        let assets = MemoryAssets(["scenario/first.ks": """
+        [image storage=a.png layer=0][image storage=a.png layer=0]
+        [image storage=b.png layer=0 time=200 wait=false]
+        [freeimage layer=0][image storage=b.png layer=0][trans time=150][s]
+        """])
+        for file in ["a.png", "b.png"] {
+            assets.add("fgimage/" + file, data: MemoryAssets.png(width: 10, height: 8))
+        }
+        var options = KAGRuntimeVM.Options()
+        options.coalesceStageUpdates = true
+        let vm = KAGRuntimeVM(assets: assets, options: options)
+        var frames: [[String]] = []
+        var durations: [Double] = []
+        vm.stageDriver = { [unowned vm] event, done in
+            if case .layer(let name, let duration) = event {
+                frames.append(vm.stage.fore.layers.first { $0.name == name }?.images.map { $0.image.key } ?? [])
+                durations.append(duration)
+            } else if case .transition = event {
+                XCTAssertEqual(frames.count, 3)
+            }
+            done()
+        }
+        vm.start()
+        let a = "fgimage/a.png", b = "fgimage/b.png"
+        XCTAssertEqual(frames, [[a, a], [a, a, b], [b]])
+        XCTAssertEqual(durations, [0, 200, 0])
+        XCTAssertTrue(vm.isStrongStop)
+    }
+
+    func testBatchedInstantTextAndTypewriterStaySeparate() {
+        var options = KAGRuntimeVM.Options()
+        options.coalesceStageUpdates = true
+        let vm = KAGRuntimeVM(assets: MemoryAssets(["scenario/first.ks": """
+        [nowait]one[l][er]two[r]three[endnowait]four[s]
+        """]), options: options)
+        var rendered: [String] = []
+        var finish: (() -> Void)?
+        vm.stageDriver = { [unowned vm] event, done in
+            if case .messageText(let i) = event {
+                let m = vm.stage.fore.messages[i]
+                rendered.append(String(m.plainText.prefix(m.revealed)))
+            } else if case .typeText(_, let from, let to, _) = event {
+                XCTAssertEqual(from, 9)
+                XCTAssertEqual(to, 13)
+                finish = done
+                return
+            }
+            done()
+        }
+        vm.start()
+        XCTAssertEqual(rendered, ["one"])
+        vm.tap()
+        XCTAssertEqual(rendered, ["one", "two\nthree"])
+        XCTAssertEqual(vm.waitState, .text)
+        finish?()
+        XCTAssertTrue(vm.isStrongStop)
+    }
+
+    func testScriptTagDrainPreservesFIFOIncludingReentrantEnqueues() {
+        let vm = makeVM(["scenario/first.ks": """
+        [iscript]
+        var ftag = TYRANO.kag.ftag;
+        ftag.startTag('eval', { exp: "TYRANO.kag.ftag.startTag('locate', {x:'3'})" });
+        ftag.startTag('locate', {x:'2', y:'4'});
+        [endscript]
+        [s]
+        """])
+        vm.start()
+        XCTAssertEqual(vm.locateX, 3)
+        XCTAssertEqual(vm.locateY, 4)
+        XCTAssertTrue(vm.pendingScriptTags.isEmpty)
+        XCTAssertTrue(vm.isStrongStop)
+    }
 
     func testButtonExTipFixRoleAndClick() throws {
         let vm = makeVM(["scenario/first.ks": """

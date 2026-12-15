@@ -69,6 +69,21 @@ final class TextDecodingTests: XCTestCase {
 }
 
 final class PAKArchiveTests: XCTestCase {
+    func testNormalizedAssetKeyAndFallbackPaths() {
+        let canonical = "fgimage/demo/hero.face-01.png"
+        for path in [canonical, "data/" + canonical, "/" + canonical, canonical + "/",
+                     "  ./DaTa/FGIMAGE\\Demo//./hero.face-01.PNG  ",
+                     "fgimage/demo/extra/../hero.face-01.png"] {
+            XCTAssertEqual(AssetPath.normalize(path), canonical)
+        }
+        XCTAssertEqual(AssetPath.normalize("DATA/シーン/ÁRBOL.PNG"), "シーン/árbol.png")
+        let assets = MemoryAssets(["bgm/theme.ogg": "source", "bgm/theme.m4a": "converted",
+                                   "scenario/demo.ks": "scenario"])
+        XCTAssertEqual(assets.text(for: "bgm/theme.ogg"), "source")
+        XCTAssertEqual(assets.text(for: "bgm/theme"), "converted")
+        XCTAssertEqual(assets.text(for: "scenario/demo"), "scenario")
+    }
+
     func testWriteReadRoundTripWithNormalisationAndRemapping() throws {
         let dir = try Fixtures.temporaryDirectory()
         let url = dir.appendingPathComponent("test.pak")

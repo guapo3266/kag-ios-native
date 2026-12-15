@@ -11,6 +11,9 @@ struct EditInputAccessoryView: View {
 
     @State private var text: String
     @FocusState private var focused: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var prompt: String { edit.placeholder.isEmpty ? "Escribe aquí" : edit.placeholder }
 
     init(edit: EditState, onCommit: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
         self.edit = edit
@@ -20,43 +23,69 @@ struct EditInputAccessoryView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            Color.black.opacity(0.35)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    onCommit(text)
-                }
-            HStack(spacing: 12) {
-                Image(systemName: "character.cursor.ibeam")
-                    .foregroundColor(.secondary)
-                TextField(edit.placeholder.isEmpty ? "Escribe aquí" : edit.placeholder, text: $text)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 20))
-                    .focused($focused)
-                    .submitLabel(.done)
-                    .autocorrectionDisabled(true)
-                    .textInputAutocapitalization(.words)
-                    .onSubmit {
+        GeometryReader { proxy in
+            // Only the scrim extends under the keyboard. Keep the same focused field
+            // when rotating or switching between software and hardware keyboards.
+            let compact = proxy.size.width < 540 || typeSize >= .xxLarge
+            ZStack(alignment: .bottom) {
+                Color.black.opacity(0.4)
+                    .ignoresSafeArea()
+                    .onTapGesture { onCommit(limited(text)) }
+                    .accessibilityHidden(true)
+                HStack(spacing: 8) {
+                    TextField(prompt, text: $text)
+                        .textFieldStyle(.plain)
+                        .font(.body)
+                        .foregroundStyle(.white)
+                        .tint(GameTheme.accent)
+                        .focused($focused)
+                        .submitLabel(.done)
+                        .autocorrectionDisabled(true)
+                        .textInputAutocapitalization(.words)
+                        .onSubmit { onCommit(limited(text)) }
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(GameTheme.control, in: RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(GameTheme.accent.opacity(0.6), lineWidth: 1))
+                        .contentShape(Rectangle())
+                        .onTapGesture { focused = true }
+                        .accessibilityLabel(Text(prompt))
+                    actionButton("Cancelar", icon: "xmark", compact: compact, primary: false, action: onCancel)
+                    actionButton("Aceptar", icon: "checkmark", compact: compact, primary: true) {
                         onCommit(limited(text))
                     }
-                Button("Cancelar") {
-                    HapticsManager.shared.buttonPress()
-                    onCancel()
                 }
-                .buttonStyle(.bordered)
-                Button("Aceptar") {
-                    HapticsManager.shared.buttonPress()
-                    onCommit(limited(text))
-                }
-                .buttonStyle(.borderedProminent)
+                .padding(8)
+                .frame(maxWidth: 760)
+                .background(GameTheme.panel, in: RoundedRectangle(cornerRadius: 16))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.ultraThinMaterial)
         }
-        .onAppear {
-            focused = true
+        .onAppear { focused = true }
+    }
+
+    private func actionButton(_ title: String, icon: String, compact: Bool, primary: Bool,
+                              action: @escaping () -> Void) -> some View {
+        Button {
+            HapticsManager.shared.buttonPress()
+            action()
+        } label: {
+            Group {
+                if compact {
+                    Image(systemName: icon).font(.system(size: 18, weight: .semibold))
+                } else {
+                    Text(title).font(.headline).padding(.horizontal, 14)
+                }
+            }
+            .frame(minWidth: 46, minHeight: 46)
+            .foregroundStyle(primary ? GameTheme.ink : Color.white)
+            .background(primary ? GameTheme.accent : GameTheme.control, in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
         }
+        .buttonStyle(GameButtonStyle())
+        .fixedSize()
+        .accessibilityLabel(Text(title))
     }
 
     private func limited(_ value: String) -> String {

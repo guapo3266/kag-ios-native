@@ -50,6 +50,8 @@ final class GameSession: ObservableObject {
     @Published var editing: EditPresentation?
     @Published var movie: MoviePresentation?
     @Published var showMenu = false
+    @Published private(set) var showsMenuButton = false
+    @Published private(set) var buttonHint: (text: String, above: Bool)?
     @Published var messagesHiddenByUser = false
     @Published var title: String
     @Published var toast: String?
@@ -101,7 +103,9 @@ final class GameSession: ObservableObject {
     /// When the game ships the translation plugin, its dictionary is active before `first.ks`
     /// is parsed, so no scenario or early `[eval]` ever runs in the source language.
     static func vmOptions(for assets: AssetProvider) -> KAGRuntimeVM.Options {
-        KAGRuntimeVM.Options(forceTranslation: assets.exists("others/translate/assets/config.json"))
+        var options = KAGRuntimeVM.Options(forceTranslation: assets.exists("others/translate/assets/config.json"))
+        options.coalesceStageUpdates = true
+        return options
     }
 
     // MARK: Wiring
@@ -173,8 +177,13 @@ final class GameSession: ObservableObject {
             self?.vm.tap()
         }
         touch.onButton = { [weak self] id in
-            self?.resetPerformance()
-            self?.vm.clickButton(id: id)
+            guard let self else { return }
+            self.resetPerformance()
+            let hidesWindow = self.vm.stage.button(id: id)?.role == "window"
+            self.vm.clickButton(id: id)
+            if hidesWindow && self.vm.stage.messagesHidden {
+                self.messagesHiddenByUser = true
+            }
         }
         touch.onClickable = { [weak self] id in
             self?.resetPerformance()
@@ -190,7 +199,17 @@ final class GameSession: ObservableObject {
         touch.onSwipeUp = { [weak self] in self?.openBacklog() }
         touch.onTwoFingerTap = { [weak self] in self?.toggleMessageWindow() }
         touch.onRestoreMessages = { [weak self] in self?.toggleMessageWindow() }
-        touch.onButtonPreview = { [weak self] id, on in self?.vm.setButtonHighlighted(id: id, highlighted: on) }
+        touch.onButtonPreview = { [weak self] id, on in
+            guard let self else { return }
+            self.vm.setButtonHighlighted(id: id, highlighted: on)
+            // Prefer the game's own tip sprite. Plain hints use readable native text
+            // on the opposite side of the screen from the player's finger.
+            if on, let button = self.vm.stage.button(id: id), button.tip == nil, !button.hint.isEmpty {
+                self.buttonHint = (button.hint, button.y + button.size.height / 2 >= self.vm.stage.height / 2)
+            } else if self.buttonHint != nil {
+                self.buttonHint = nil
+            }
+        }
         touch.isUserHidingMessages = { [weak self] in
             guard let self = self else { return false }
             return self.messagesHiddenByUser && self.vm.stage.messagesHidden
@@ -253,6 +272,9 @@ final class GameSession: ObservableObject {
     }
 
     private func refreshFlags() {
+        let menuVisible = vm.stage.menuButtonVisible && !vm.stage.messagesHidden
+        if showsMenuButton != menuVisible { showsMenuButton = menuVisible }
+        if messagesHiddenByUser && !vm.stage.messagesHidden { messagesHiddenByUser = false }
         if isAuto != vm.isAuto { isAuto = vm.isAuto }
         if isSkipping != vm.isSkipping { isSkipping = vm.isSkipping }
         if title != vm.title { title = vm.title }

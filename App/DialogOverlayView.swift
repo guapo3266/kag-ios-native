@@ -10,7 +10,9 @@ struct DialogOverlayView: View {
     let onConfirm: () -> Void
     let onCancel: () -> Void
 
+    @Environment(\.dynamicTypeSize) private var typeSize
     private var style: DialogStyle { presentation.request.style }
+    private var request: DialogRequest { presentation.request }
 
     private func image(_ key: String) -> UIImage? {
         guard !key.isEmpty, let data = assets.data(for: key) else { return nil }
@@ -24,35 +26,72 @@ struct DialogOverlayView: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.55)
+            Color.black.opacity(0.62)
                 .ignoresSafeArea()
                 .onTapGesture {}
-            VStack(spacing: 22) {
-                if !presentation.request.title.isEmpty {
-                    Text(presentation.request.title)
-                        .font(.title3.bold())
-                        .foregroundColor(color(style.titleColor, fallback: .white))
+                .accessibilityHidden(true)
+            // Leave actions in reach when the script supplies several paragraphs.
+            // Very large accessibility labels can also scroll with the message.
+            let buttons = actions
+            ViewThatFits(in: .vertical) {
+                VStack(spacing: 18) {
+                    message
+                    buttons
                 }
-                Text(presentation.request.text)
-                    .font(.title3)
-                    .multilineTextAlignment(.center)
-                    .foregroundColor(color(style.textColor, fallback: .white))
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 18) {
-                    if presentation.request.type == "confirm" {
-                        dialogButton(presentation.request.cancelLabel.isEmpty ? "Cancelar" : presentation.request.cancelLabel,
-                                     imageKey: style.cancelImage, primary: false, action: onCancel)
+                .fixedSize(horizontal: false, vertical: true)
+                VStack(spacing: 16) {
+                    ScrollView { message }.frame(minHeight: 80)
+                    buttons
+                }
+                ScrollView {
+                    VStack(spacing: 18) {
+                        message
+                        buttons
                     }
-                    dialogButton(presentation.request.okLabel.isEmpty ? "OK" : presentation.request.okLabel,
-                                 imageKey: style.okImage, primary: true, action: onConfirm)
                 }
             }
-            .padding(.horizontal, 36)
-            .padding(.vertical, 28)
-            .frame(maxWidth: 560)
+            .padding(20)
+            .frame(maxWidth: 520)
             .background(dialogBackground)
             .shadow(color: .black.opacity(0.4), radius: 18, y: 6)
+            .padding(12)
+            .accessibilityAction(.escape) {
+                if request.type == "confirm" { onCancel() } else { onConfirm() }
+            }
+            .id(presentation.id)
         }
+    }
+
+    private var message: some View {
+        VStack(spacing: 10) {
+            if !request.title.isEmpty {
+                Text(request.title)
+                    .font(.title3.bold())
+                    .foregroundStyle(color(style.titleColor, fallback: .white))
+                    .accessibilityAddTraits(.isHeader)
+            }
+            Text(request.text)
+                .font(.body)
+                .foregroundStyle(color(style.textColor, fallback: .white))
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var actions: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 10))
+            : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            if request.type == "confirm" {
+                dialogButton(request.cancelLabel.isEmpty ? "Cancelar" : request.cancelLabel,
+                             imageKey: style.cancelImage, primary: false, action: onCancel)
+            }
+            dialogButton(request.okLabel.isEmpty ? "Aceptar" : request.okLabel,
+                         imageKey: style.okImage, primary: true, action: onConfirm)
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder
@@ -61,29 +100,33 @@ struct DialogOverlayView: View {
             Image(uiImage: frame)
                 .resizable()
         } else {
-            RoundedRectangle(cornerRadius: 18)
-                .fill(Color(white: 0.12).opacity(0.95))
-                .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.25), lineWidth: 1))
+            RoundedRectangle(cornerRadius: 16)
+                .fill(GameTheme.panel)
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.13), lineWidth: 1))
         }
     }
 
     private func dialogButton(_ title: String, imageKey: String, primary: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            ZStack {
-                if let background = image(imageKey) {
-                    Image(uiImage: background)
-                        .resizable()
-                        .frame(width: 180, height: 52)
-                } else {
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(primary ? Color.accentColor : Color.white.opacity(0.15))
-                        .frame(width: 180, height: 52)
+        let artwork = image(imageKey)
+        let useAccent = primary && artwork == nil && style.buttonColor.isEmpty
+        return Button(action: action) {
+            Text(title)
+                .font(.headline)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(color(style.buttonColor, fallback: useAccent ? GameTheme.ink : .white))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: artwork == nil ? .infinity : 180, minHeight: artwork == nil ? 48 : 52)
+                .background {
+                    if let artwork = artwork {
+                        Image(uiImage: artwork).resizable()
+                    } else {
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(useAccent ? GameTheme.accent : GameTheme.control)
+                    }
                 }
-                Text(title)
-                    .font(.headline)
-                    .foregroundColor(color(style.buttonColor, fallback: .white))
-            }
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GameButtonStyle())
     }
 }

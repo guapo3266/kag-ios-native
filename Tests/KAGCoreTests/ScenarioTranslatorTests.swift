@@ -52,6 +52,29 @@ final class ScenarioTranslatorTests: XCTestCase {
         XCTAssertEqual(translated.tags.first { $0.name == "name" }?.line, 1)
     }
 
+    func testTranslateSkipsScriptHTMLAndUnflushedFinalUnit() {
+        let memory = TranslationMemory(json: ["text": [["key": "字", "es-419": "Hola[r]mundo"]]], priority: ["es-419"])
+        let translator = ScenarioTranslator(memory: memory)
+        let original = KAGParser().parse("[iscript]\n字\n[endscript]\n[html]\n字\n[endhtml]\n字\n[s]\n字")
+        let units = translator.parseScene(original.tags)
+        XCTAssertEqual(units.script.map { $0.source }, ["字"])
+        XCTAssertEqual(units.html.map { $0.source }, ["字"])
+        XCTAssertEqual(units.text.map { $0.source }, ["字"])
+        let result = translator.translateWithReplacements(original)
+        XCTAssertEqual(result.replacements, [.init(start: 6, oldLength: 1, newLength: 3)])
+        XCTAssertEqual(result.scenario.tags.filter { $0.name == "text" }.map { $0.val }, ["字", "字", "Hola", "mundo", "字"])
+    }
+
+    func testNoTextDictionaryStillReindexesLabels() {
+        let translator = ScenarioTranslator(memory: TranslationMemory(json: [:], priority: []))
+        var original = KAGParser().parse("*label\nHola[p]\n[s]")
+        original.tags.insert(.text("Intro", line: 0), at: 0)
+        let result = translator.translateWithReplacements(original)
+        XCTAssertTrue(result.replacements.isEmpty)
+        XCTAssertEqual(result.scenario.labels, ["label": 1])
+        XCTAssertEqual(result.scenario.tags[1].pm["index"], "1")
+    }
+
     func testTranslateSplicesUnitsOfDifferentLengthsInOrder() throws {
         let json = """
         {

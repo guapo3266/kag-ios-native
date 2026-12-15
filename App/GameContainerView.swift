@@ -88,12 +88,43 @@ struct VideoOverlayView: UIViewRepresentable {
 
 struct GameContainerView: View {
     @ObservedObject var session: GameSession
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// Prefer the letterbox margin, leaving game choices and text unobstructed.
+    private var menuControl: some View {
+        GeometryReader { proxy in
+            let canvas = session.scene.size
+            let margin = (proxy.size.width - proxy.size.height * canvas.width / max(1, canvas.height)) / 2
+            Button {
+                HapticsManager.shared.buttonPress()
+                session.showMenu = true
+            } label: {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(GameTheme.accent)
+                    .frame(width: 44, height: 44)
+                    .background(GameTheme.panel.opacity(0.92), in: Circle())
+                    .overlay(Circle().strokeBorder(.white.opacity(0.22)))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(GameButtonStyle())
+            .accessibilityLabel("Abrir menú")
+            .padding(.trailing, margin >= 44 ? (margin - 44) / 2 : 8)
+            .padding(.bottom, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        }
+    }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             StageView(session: session)
-                .ignoresSafeArea()
+                .ignoresSafeArea(.keyboard)
+                .allowsHitTesting(!session.isOverlayPresented)
+
+            if session.showsMenuButton && !session.isOverlayPresented {
+                menuControl
+            }
 
             if session.showPerformance {
                 PerformanceOverlayView(session: session)
@@ -103,17 +134,32 @@ struct GameContainerView: View {
                 VStack {
                     HStack {
                         Spacer()
-                        Text(session.isSkipping ? "SALTAR ⏩" : "AUTO ▶")
+                        Label(session.isSkipping ? "SALTAR" : "AUTO",
+                              systemImage: session.isSkipping ? "forward.fill" : "play.fill")
                             .font(.caption.bold())
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
-                            .background(.black.opacity(0.55), in: Capsule())
-                            .foregroundColor(.white)
+                            .background(GameTheme.panel.opacity(0.94), in: Capsule())
+                            .foregroundColor(GameTheme.accent)
                             .padding(12)
                     }
                     Spacer()
                 }
                 .allowsHitTesting(false)
+            }
+
+            if let hint = session.buttonHint, !session.isOverlayPresented {
+                Text(hint.text)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(GameTheme.panel.opacity(0.96), in: RoundedRectangle(cornerRadius: 14))
+                    .padding(12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: hint.above ? .top : .bottom)
+                    .allowsHitTesting(false)
             }
 
             if let movie = session.movie {
@@ -148,16 +194,18 @@ struct GameContainerView: View {
                         .font(.callout)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(.black.opacity(0.75), in: Capsule())
+                        .multilineTextAlignment(.center)
+                        .background(GameTheme.panel.opacity(0.95), in: RoundedRectangle(cornerRadius: 14))
                         .foregroundColor(.white)
-                        .padding(.bottom, 28)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 12)
                 }
                 .allowsHitTesting(false)
                 .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: session.showMenu)
-        .animation(.easeInOut(duration: 0.2), value: session.toast)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: session.showMenu)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: session.toast)
         .sheet(isPresented: $session.showBacklog) {
             BacklogView(entries: session.backlogEntries) {
                 session.showBacklog = false

@@ -4,15 +4,6 @@ import KAGCore
 import SpriteKit
 import UIKit
 
-/// What a touch at a KAG coordinate hits.
-enum StageHitTarget: Equatable {
-    case button(String)
-    case clickable(String)
-    case link(String)
-    case edit(String)
-    case menuButton
-}
-
 /// Core Image compositor applying `[layermode]` CSS mix-blend modes over the world image
 /// (runs on the Metal-backed SpriteKit renderer through `SKEffectNode`).
 final class BlendCompositeFilter: CIFilter {
@@ -82,6 +73,19 @@ final class BlendCompositeFilter: CIFilter {
 
 /// One message window (`message0...`): frame / colour background, text bitmap, glyph.
 final class MessageLayerNode: SKNode {
+    // A clear followed by new text may arrive in one update. Equal lengths do
+    // not imply equal content, links or styles. The runs share storage until edited.
+    struct BitmapKey: Equatable {
+        let count: Int
+        let runs: [TextRun]
+        let bounds: KAGRect
+        let vertical: Bool
+        let lineSpacing: Double
+        let pitch: Double
+        let links: String
+        let scale: CGFloat
+    }
+
     let background = SKSpriteNode(color: .black, size: CGSize(width: 1, height: 1))
     /// Hosts the text bitmap; while typing its mask reveals the characters shown so far.
     let textCrop = SKCropNode()
@@ -89,7 +93,7 @@ final class MessageLayerNode: SKNode {
     let glyph: SKShapeNode
     let ptextRoot = SKNode()
     var backgroundSignature = ""
-    var textSignature = ""
+    var textSignature: BitmapKey?
     var caret = CGPoint.zero
     var linkRects: [String: [CGRect]] = [:]
     var fontSize: CGFloat = 27
@@ -203,11 +207,11 @@ final class KAGStageScene: SKScene {
     private var buttonNodes: [String: SKNode] = [:]
     private var buttonSignatures: [String: String] = [:]
     private var highlightedButton: String?
+    private var showingClickImage = false
     private var typing: [Int: TypingState] = [:]
     private let blendFilter = BlendCompositeFilter()
     private var blends: [BlendRuntime] = []
     private var lastUpdate: CFTimeInterval = 0
-    private var messagesHidden = false
     private var videoNode: SKVideoNode?
     private var videoPlayer: AVPlayer?
     private var videoLoader: PAKResourceLoader?
@@ -404,9 +408,9 @@ final class KAGStageScene: SKScene {
         }
         for node in messageNodes.values { node.removeFromParent() }
         messageNodes.removeAll()
+        linkHitAreas.removeAll()
         for index in state.fore.messages.indices {
             updateMessage(index)
-            renderMessageText(index, revealed: state.fore.messages[index].revealed)
             messageNodes[index]?.glyph.isHidden = !state.fore.messages[index].showGlyph
         }
         buttonNodes.removeAll()
@@ -794,9 +798,8 @@ final class KAGStageScene: SKScene {
                 node.background.colorBlendFactor = 1
                 node.background.alpha = CGFloat(m.opacity)
             }
-            node.textSignature = ""
-            renderMessageText(index, revealed: m.revealed)
         }
+        renderMessageText(index, revealed: m.revealed)
         reconcilePTexts(m.ptexts, in: node.ptextRoot)
         node.alpha = 1
     }
@@ -849,14 +852,20 @@ final class KAGStageScene: SKScene {
         } else {
             drawCount = requested
         }
-        let signature = "\(m.runs.count)|\(m.characterCount)|\(drawCount)|\(m.rect)|\(m.vertical)|"
-            + KAGStageScene.linkSignature(state.free.links)
-        if signature != node.textSignature {
+        let bounds = KAGRect(x: m.rect.x + m.marginLeft, y: m.rect.y + m.marginTop,
+                             width: max(1, m.rect.width - m.marginLeft - m.marginRight),
+                             height: max(1, m.rect.height - m.marginTop - m.marginBottom))
+        let signature = MessageLayerNode.BitmapKey(count: drawCount, runs: m.runs, bounds: bounds,
+                                                  vertical: m.vertical, lineSpacing: m.lineSpacing, pitch: m.pitch,
+                                                  links: KAGStageScene.linkSignature(state.free.links), scale: renderScale)
+        let needsReveal = typingState != nil && !m.vertical
+        if signature != node.textSignature || (needsReveal && node.reveal == nil) {
             node.textSignature = signature
-            let size = CGSize(width: max(1, m.rect.width - m.marginLeft - m.marginRight), height: max(1, m.rect.height - m.marginTop - m.marginBottom))
+            let size = CGSize(width: bounds.width, height: bounds.height)
             let linkColors = Dictionary(state.free.links.compactMap { link in link.color.map { (link.id, $0) } }, uniquingKeysWith: { _, last in last })
             let rendered = MessageTextRenderer.render(runs: m.runs, revealed: drawCount, size: size, lineSpacing: CGFloat(m.lineSpacing),
-                                                      pitch: CGFloat(m.pitch), vertical: m.vertical, scale: renderScale, linkColors: linkColors)
+                                                      pitch: CGFloat(m.pitch), vertical: m.vertical, scale: renderScale,
+                                                      linkColors: linkColors, withReveal: needsReveal)
             if let image = rendered.image {
                 node.textSprite.texture = SKTexture(image: image)
                 node.textSprite.size = image.size
@@ -865,13 +874,14 @@ final class KAGStageScene: SKScene {
                 node.textSprite.texture = nil
                 node.textSprite.isHidden = true
             }
-            node.textSprite.position = skPoint(m.rect.x + m.marginLeft, m.rect.y + m.marginTop)
+            node.textSprite.position = skPoint(bounds.x, bounds.y)
             node.reveal = rendered.image == nil ? nil : rendered.reveal
             node.caret = rendered.caret
+            let updateLinks = !node.linkRects.isEmpty || !rendered.linkRects.isEmpty
             node.linkRects = rendered.linkRects
             node.fontSize = CGFloat(m.runs.last?.font.size ?? 27)
             positionGlyph(node, message: m)
-            rebuildLinkHitAreas()
+            if updateLinks { rebuildLinkHitAreas() }
         }
         updateReveal(node, shown: typingState?.shown)
     }
@@ -918,7 +928,6 @@ final class KAGStageScene: SKScene {
         }
         typing[index] = TypingState(from: from, to: to, msPerChar: max(1, msPerChar), start: CACurrentMediaTime(), shown: from, completion: completion)
         updateMessage(index)
-        renderMessageText(index, revealed: from)
     }
 
     private func finishTyping(_ index: Int) {
@@ -1080,7 +1089,7 @@ final class KAGStageScene: SKScene {
     // MARK: Fix / free layers & buttons
 
     private func buttonSignature(_ b: ButtonState) -> String {
-        "\(b.graphic?.key ?? "")|\(b.text ?? "")|\(b.width ?? -1)|\(b.height ?? -1)|\(b.enterImage?.key ?? "")|\(b.exEnterImage?.key ?? "")"
+        "\(b.graphic?.key ?? "")|\(b.text ?? "")|\(b.width ?? -1)|\(b.height ?? -1)|\(b.enterImage?.key ?? "")|\(b.exEnterImage?.key ?? "")|\(b.clickImage?.key ?? "")|\(b.exClickImage?.key ?? "")"
     }
 
     private func makeButtonNode(_ b: ButtonState) -> SKNode {
@@ -1108,6 +1117,7 @@ final class KAGStageScene: SKScene {
         } else {
             normal = makeImageNode(b.graphic, width: b.width, height: b.height)
         }
+        container.userData = normal.userData ?? NSMutableDictionary(dictionary: ["w": size.width, "h": size.height])
         normal.name = "normal"
         container.addChild(normal)
         // The enter image is built on the first press (setHighlight): touch screens have no
@@ -1142,7 +1152,9 @@ final class KAGStageScene: SKScene {
                 resolved.position = skPoint(b.x, b.y)
             }
             resolved.isHidden = !b.visible
-            setHighlight(resolved, button: b, on: highlightedButton == b.id)
+            if highlightedButton == b.id {
+                setHighlight(resolved, button: b, on: true, pressed: showingClickImage)
+            }
         }
     }
 
@@ -1200,40 +1212,8 @@ final class KAGStageScene: SKScene {
         for (_, stale) in existing {
             stale.removeFromParent()
         }
-        let menu = fixNode.childNode(withName: "menu")
-        if state.menuButtonVisible {
-            if menu == nil {
-                let node = makeMenuButton()
-                node.zPosition = 3
-                fixNode.addChild(node)
-            }
-        } else {
-            menu?.removeFromParent()
-        }
         let freeIDs = Set(state.free.buttons.map { $0.id })
         removeStaleButtons(keep: keep.union(freeIDs))
-    }
-
-    private func makeMenuButton() -> SKNode {
-        let node = SKNode()
-        node.name = "menu"
-        let frame = menuButtonFrame
-        let bg = SKShapeNode(rect: CGRect(x: 0, y: -frame.height, width: frame.width, height: frame.height), cornerRadius: 12)
-        bg.fillColor = UIColor(white: 0, alpha: 0.45)
-        bg.strokeColor = UIColor(white: 1, alpha: 0.5)
-        node.addChild(bg)
-        for i in 0..<3 {
-            let bar = SKShapeNode(rect: CGRect(x: 14, y: -18 - CGFloat(i) * 12, width: frame.width - 28, height: 4), cornerRadius: 2)
-            bar.fillColor = .white
-            bar.strokeColor = .clear
-            node.addChild(bar)
-        }
-        node.position = skPoint(frame.x, frame.y)
-        return node
-    }
-
-    var menuButtonFrame: KAGRect {
-        KAGRect(x: Double(logical.width) - 80, y: Double(logical.height) - 80, width: 64, height: 56)
     }
 
     private func reconcileFree() {
@@ -1241,34 +1221,34 @@ final class KAGStageScene: SKScene {
         freeNode.isHidden = !state.free.visible
         var keep = Set<String>()
         syncButtons(state.free.buttons, into: freeNode, keep: &keep)
-        var existingEdits: [String: SKNode] = [:]
+        var existingControls: [String: SKNode] = [:]
         for child in freeNode.children {
             guard let name = child.name else { continue }
-            if name.hasPrefix("clickable:") {
-                child.removeFromParent()
-            } else if name.hasPrefix("edit:") {
-                existingEdits[name] = child
+            if name.hasPrefix("clickable:") || name.hasPrefix("edit:") {
+                existingControls[name] = child
             }
         }
         // Clickables and edit boxes stay above the free buttons (z 1 / 2).
         for c in state.free.clickables {
+            // A clickable never changes after creation. A restore rebuilds the whole scene.
+            let key = "clickable:" + c.id
+            if existingControls.removeValue(forKey: key) != nil { continue }
             let sprite = SKSpriteNode(color: c.color?.uiColor ?? .clear, size: CGSize(width: c.rect.width, height: c.rect.height))
             sprite.anchorPoint = CGPoint(x: 0, y: 1)
             sprite.alpha = c.color == nil ? 0.001 : CGFloat(c.opacity)
             sprite.position = skPoint(c.rect.x, c.rect.y)
-            sprite.name = "clickable:" + c.id
+            sprite.name = key
             sprite.zPosition = 1
             freeNode.addChild(sprite)
         }
         for e in state.free.edits {
             let key = "edit:" + e.id
             let signature = "\(e.rect)|\(e.value)|\(e.placeholder)|\(e.fontSize)|\(e.color.hexString)|\(e.face)"
-            if let cached = existingEdits[key], (cached.userData?["sig"] as? String) == signature {
-                existingEdits[key] = nil
+            let cached = existingControls.removeValue(forKey: key)
+            if let cached = cached, (cached.userData?["sig"] as? String) == signature {
                 continue
             }
-            existingEdits[key]?.removeFromParent()
-            existingEdits[key] = nil
+            cached?.removeFromParent()
             let node = SKNode()
             node.name = key
             node.zPosition = 2
@@ -1290,7 +1270,7 @@ final class KAGStageScene: SKScene {
             node.position = skPoint(e.rect.x, e.rect.y)
             freeNode.addChild(node)
         }
-        for (_, stale) in existingEdits {
+        for (_, stale) in existingControls {
             stale.removeFromParent()
         }
         let fixIDs = Set(state.fix.buttons.map { $0.id })
@@ -1305,42 +1285,32 @@ final class KAGStageScene: SKScene {
         }
     }
 
-    private func setHighlight(_ node: SKNode, button: ButtonState?, on: Bool) {
-        if on, node.childNode(withName: "hover") == nil, let b = button, let enter = b.exEnterImage ?? b.enterImage {
-            let size = b.size
-            let hover = makeImageNode(enter, width: size.width, height: size.height)
-            hover.name = "hover"
-            hover.isHidden = true
-            node.addChild(hover)
+    /// Keep the click image separate so a quick tap never replaces the long-press preview.
+    private func setHighlight(_ node: SKNode, button: ButtonState?, on: Bool, pressed: Bool = false) {
+        let click = pressed ? (button?.exClickImage ?? button?.clickImage) : nil
+        let image = on ? (click ?? button?.exEnterImage ?? button?.enterImage) : nil
+        let name = click == nil ? "hover" : "pressed"
+        if let image, let button, node.childNode(withName: name) == nil {
+            let size = button.size
+            let sprite = makeImageNode(image, width: size.width, height: size.height)
+            sprite.name = name
+            node.addChild(sprite)
         }
-        if let hover = node.childNode(withName: "hover") {
-            hover.isHidden = !on
-            node.childNode(withName: "normal")?.isHidden = on
-        } else {
-            node.alpha = on ? 0.8 : 1
-        }
+        node.childNode(withName: "pressed")?.isHidden = click == nil
+        node.childNode(withName: "hover")?.isHidden = click != nil || image == nil
+        node.childNode(withName: "normal")?.isHidden = image != nil
+        node.alpha = on && image == nil ? 0.8 : 1
     }
 
-    /// Long-press / touch-down feedback (enter image).
-    func setButtonHighlighted(_ id: String?) {
+    func setButtonHighlighted(_ id: String?, pressed: Bool = false) {
         if let previous = highlightedButton, let node = buttonNodes[previous] {
             setHighlight(node, button: nil, on: false)
         }
         highlightedButton = id
-        if let id = id, let node = buttonNodes[id] {
-            setHighlight(node, button: stateProvider().button(id: id), on: true)
+        showingClickImage = pressed
+        if let id, let node = buttonNodes[id] {
+            setHighlight(node, button: stateProvider().button(id: id), on: true, pressed: pressed)
         }
-    }
-
-    func setButtonClickImage(_ id: String) {
-        let state = stateProvider()
-        guard let button = state.button(id: id), let click = button.exClickImage ?? button.clickImage, let node = buttonNodes[id] else { return }
-        let size = button.size
-        let image = makeImageNode(click, width: size.width, height: size.height)
-        image.name = "hover"
-        node.childNode(withName: "hover")?.removeFromParent()
-        node.addChild(image)
-        setHighlight(node, button: nil, on: true)
     }
 
     // MARK: Tooltip (button_ex tip)
@@ -1352,7 +1322,7 @@ final class KAGStageScene: SKScene {
         let tipImage = makeImageNode(tip.image, width: nil, height: nil)
         let tw = (tipImage.userData?["w"] as? Double) ?? tip.image.naturalWidth ?? 0
         let th = (tipImage.userData?["h"] as? Double) ?? tip.image.naturalHeight ?? 0
-        let frame = button.frame
+        let frame = displayedFrame(button)
         var x = tip.x
         var y = tip.y
         switch tip.position {
@@ -1371,6 +1341,11 @@ final class KAGStageScene: SKScene {
         default:
             break
         }
+        let width = Double(logical.width), height = Double(logical.height)
+        let scale = min(1, width / max(1, tw), height / max(1, th))
+        tipImage.setScale(CGFloat(scale))
+        x = min(max(0, x), max(0, width - tw * scale))
+        y = min(max(0, y), max(0, height - th * scale))
         tipImage.position = skPoint(x, y)
         tipNode.addChild(tipImage)
         if tip.fade > 0 {
@@ -1382,7 +1357,6 @@ final class KAGStageScene: SKScene {
     // MARK: Message visibility (two-finger tap / [hidemessage])
 
     func setMessagesHidden(_ hidden: Bool) {
-        messagesHidden = hidden
         messagesRoot.isHidden = hidden
         fixNode.isHidden = hidden
         tipNode.isHidden = hidden
@@ -1391,7 +1365,7 @@ final class KAGStageScene: SKScene {
     // MARK: Transitions and effects
 
     private func transition(duration: Double) {
-        let snapshot = view?.texture(from: content)
+        let snapshot = duration > 0 ? view?.texture(from: content) : nil
         let state = stateProvider()
         backgroundSignature = ""
         updateBackground(duration: 0)
@@ -1400,7 +1374,6 @@ final class KAGStageScene: SKScene {
         }
         for index in state.fore.messages.indices {
             updateMessage(index)
-            renderMessageText(index, revealed: state.fore.messages[index].revealed)
         }
         guard let texture = snapshot, duration > 0 else { return }
         let sprite = SKSpriteNode(texture: texture, size: logical)
@@ -1605,37 +1578,22 @@ final class KAGStageScene: SKScene {
 
     // MARK: Hit testing
 
-    func hitTarget(atKAG point: CGPoint) -> StageHitTarget? {
-        let state = stateProvider()
-        let x = Double(point.x)
-        let y = Double(point.y)
-        if !messagesHidden {
-            if state.menuButtonVisible && menuButtonFrame.contains(x: x, y: y) {
-                return .menuButton
-            }
-            for b in state.fix.buttons.sorted(by: { $0.order > $1.order }) where b.visible && b.frame.contains(x: x, y: y) {
-                return .button(b.id)
-            }
-        }
-        if state.free.visible {
-            for b in state.free.buttons.sorted(by: { $0.order > $1.order }) where b.visible && b.frame.contains(x: x, y: y) {
-                return .button(b.id)
-            }
-            for e in state.free.edits where e.rect.contains(x: x, y: y) {
-                return .edit(e.id)
-            }
-            for c in state.free.clickables.reversed() where c.rect.contains(x: x, y: y) {
-                return .clickable(c.id)
-            }
-            for area in linkHitAreas where area.rect.contains(x: x, y: y) {
-                return .link(area.id)
-            }
-        }
-        return nil
+    /// Buttons are anchored at their top left. Use the current position and scale during
+    /// animations, and the original untrimmed image size even for cropped textures.
+    private func displayedFrame(_ button: ButtonState) -> KAGRect {
+        guard let node = buttonNodes[button.id] else { return button.frame }
+        let origin = kagPoint(fromScene: node.position)
+        let w = (node.userData?["w"] as? Double ?? button.size.width) * Double(node.xScale)
+        let h = (node.userData?["h"] as? Double ?? button.size.height) * Double(node.yScale)
+        return KAGRect(x: Double(origin.x) + min(0, w), y: Double(origin.y) + min(0, h),
+                       width: abs(w), height: abs(h))
     }
 
-    func buttonFrame(_ id: String) -> KAGRect? {
-        stateProvider().button(id: id)?.frame
+    func hitTarget(atKAG point: CGPoint) -> StageHitTarget? {
+        let viewport = view?.bounds.size ?? logical
+        return stateProvider().hitTarget(x: Double(point.x), y: Double(point.y),
+                                         viewWidth: Double(viewport.width), viewHeight: Double(viewport.height),
+                                         linkHitAreas: linkHitAreas, displayedFrame: displayedFrame)
     }
 
     /// Thumbnail of the current frame for save slots.

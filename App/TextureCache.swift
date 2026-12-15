@@ -2,11 +2,25 @@ import KAGCore
 import SpriteKit
 import UIKit
 
-/// LRU cache of decoded `SKTexture`s keyed by asset key. Cost is the decoded RGBA size of
+/// LRU cache of decoded `SKTexture`s. Cost is the decoded RGBA size of
 /// the (alpha-trimmed) payload; everything is evicted on memory warnings. Textures still
 /// referenced by on-screen nodes stay alive through the nodes themselves.
 /// Used from the main thread only (owned by the SpriteKit scene).
 final class TextureCache: NSObject {
+    // A cache belongs to one mounted game. Multiple paths in a PAK can point to
+    // the same bytes, even with different crop offsets. Placement stays on ImageRef.
+    private enum Key: Hashable {
+        case payload(offset: UInt64, length: UInt64)
+        case path(String)
+    }
+
+    private func cacheKey(_ path: String) -> Key {
+        if let pak = assets as? PAKArchive, let entry = pak.rawEntry(forKey: path) {
+            return .payload(offset: entry.offset, length: entry.length)
+        }
+        return .path(path)
+    }
+
     private struct Entry {
         let texture: SKTexture
         let image: UIImage
@@ -16,7 +30,7 @@ final class TextureCache: NSObject {
 
     let assets: AssetProvider
     let costLimit: Int
-    private var entries: [String: Entry] = [:]
+    private var entries: [Key: Entry] = [:]
     private var clock: UInt64 = 0
     private(set) var totalCost = 0
 
@@ -52,32 +66,48 @@ final class TextureCache: NSObject {
 
     func preload(_ keys: [String]) {
         prefetch(keys)
-        let textures = keys.compactMap { entry(for: $0)?.texture }
+        var seen = Set<Key>()
+        let textures = keys.compactMap { path -> SKTexture? in
+            guard seen.insert(cacheKey(path)).inserted else { return nil }
+            return entry(for: path)?.texture
+        }
         SKTexture.preload(textures) {}
     }
 
-    /// Decodes every key that is not cached yet in parallel, so a character with dozens of
-    /// layers or a screen full of buttons costs one batch on all cores instead of one PNG
-    /// decode after another on the main thread.
+    /// Decode each missing payload once, in bounded batches so a large menu
+    /// doesn't retain every decoded bitmap in a temporary array during eviction.
     func prefetch(_ keys: [String]) {
-        var seen = Set<String>()
-        let missing = keys.filter { entries[$0] == nil && seen.insert($0).inserted }
+        guard keys.count > 1 else { return }
+        var seen = Set<Key>()
+        let missing = keys.compactMap { path -> (key: Key, path: String)? in
+            let key = cacheKey(path)
+            guard entries[key] == nil, seen.insert(key).inserted else { return nil }
+            return (key, path)
+        }
         guard missing.count > 1 else { return }
         let start = CACurrentMediaTime()
         defer {
             PerformanceMonitor.shared.add("imágenes", count: missing.count, seconds: CACurrentMediaTime() - start)
         }
+        let batchSize = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        for start in stride(from: 0, to: missing.count, by: batchSize) {
+            decodeBatch(missing[start..<min(start + batchSize, missing.count)])
+        }
+    }
+
+    private func decodeBatch(_ batch: ArraySlice<(key: Key, path: String)>) {
         let assets = self.assets
-        var decoded = [UIImage?](repeating: nil, count: missing.count)
+        var decoded = [UIImage?](repeating: nil, count: batch.count)
         decoded.withUnsafeMutableBufferPointer { buffer in
             guard let slots = buffer.baseAddress else { return }
-            DispatchQueue.concurrentPerform(iterations: missing.count) { index in
-                slots[index] = TextureCache.decode(assets.data(for: missing[index]))
+            DispatchQueue.concurrentPerform(iterations: batch.count) { index in
+                let path = batch[batch.startIndex + index].path
+                slots[index] = TextureCache.decode(assets.data(for: path))
             }
         }
-        for (index, key) in missing.enumerated() {
-            guard entries[key] == nil, let image = decoded[index] else { continue }
-            insert(key, image: image)
+        for (index, source) in batch.enumerated() {
+            guard let image = decoded[index] else { continue }
+            insert(source.key, image: image)
         }
     }
 
@@ -104,7 +134,8 @@ final class TextureCache: NSObject {
         }
     }
 
-    private func entry(for key: String) -> Entry? {
+    private func entry(for path: String) -> Entry? {
+        let key = cacheKey(path)
         clock += 1
         if var existing = entries[key] {
             existing.lastUse = clock
@@ -112,14 +143,14 @@ final class TextureCache: NSObject {
             return existing
         }
         let start = CACurrentMediaTime()
-        guard let image = TextureCache.decode(assets.data(for: key)) else { return nil }
+        guard let image = TextureCache.decode(assets.data(for: path)) else { return nil }
         let entry = insert(key, image: image)
         PerformanceMonitor.shared.add("imágenes", seconds: CACurrentMediaTime() - start)
         return entry
     }
 
     @discardableResult
-    private func insert(_ key: String, image: UIImage) -> Entry {
+    private func insert(_ key: Key, image: UIImage) -> Entry {
         clock += 1
         let texture = SKTexture(image: image)
         texture.filteringMode = .linear

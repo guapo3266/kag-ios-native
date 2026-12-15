@@ -18,6 +18,9 @@ public final class KAGRuntimeVM {
         public var translationLanguages: [String]
         /// Activate the translation dictionary even if the game never loads the plugin.
         public var forceTranslation: Bool
+        /// For renderers that read the latest stage state, refresh each dirty layer only
+        /// once per synchronous burst. Other drivers still receive every event by default.
+        public var coalesceStageUpdates = false
 
         public init(firstScenario: String = "first.ks", translationLanguages: [String] = ["es-419", "en-US"], forceTranslation: Bool = false) {
             self.firstScenario = firstScenario
@@ -146,7 +149,8 @@ public final class KAGRuntimeVM {
     var waitingForQuake = false
     var autoToken = 0
     var idCounter = 0
-    var pendingScriptTags: [(String, KAGParams)] = []
+    var pendingScriptTags: ArraySlice<(String, KAGParams)> = []
+    private var pendingStageUpdates: [StageEvent] = []
     var pendingTranslateResume = false
     var translateResumeOrigin: (String, Int)?
     var waitCancel: (() -> Void)?
@@ -176,7 +180,7 @@ public final class KAGRuntimeVM {
     private func wireEngine() {
         engine.onLog = { [weak self] message in self?.log(.info, "[js] " + message) }
         engine.onError = { [weak self] message in self?.log(.error, "[js] " + message) }
-        engine.onAlert = { [weak self] message in self?.uiDriver?(.alert(message), { _ in }) }
+        engine.onAlert = { [weak self] message in self?.requestUI(.alert(message)) { _ in } }
         engine.onSystemVariablesChanged = { [weak self] in
             self?.noteSystemVariablesChanged()
         }
@@ -303,6 +307,7 @@ public final class KAGRuntimeVM {
                     }
                 }
             }
+            flushStageUpdates()
             stepCount = 0
         } while needsRun && canStep
     }
@@ -312,10 +317,13 @@ public final class KAGRuntimeVM {
     }
 
     func drainScriptTags() {
-        while !pendingScriptTags.isEmpty {
-            let (name, pm) = pendingScriptTags.removeFirst()
+        guard !pendingScriptTags.isEmpty else { return }
+        // A script can enqueue thousands of tags, including more while this loop runs.
+        // Pop a slice in FIFO order without shifting its tail on every iteration.
+        while let (name, pm) = pendingScriptTags.popFirst() {
             startTag(name, pm)
         }
+        pendingScriptTags = [] // Release the consumed slice's backing storage.
     }
 
     // MARK: Async helpers
@@ -335,6 +343,7 @@ public final class KAGRuntimeVM {
     }
 
     func schedule(_ milliseconds: Double, _ block: @escaping () -> Void) {
+        flushStageUpdates()
         if let timer = timerDriver {
             timer(max(0, milliseconds), block)
         } else {
@@ -342,7 +351,32 @@ public final class KAGRuntimeVM {
         }
     }
 
+    /// Only state refreshes without callbacks may be folded together. Keep first-seen
+    /// order, and deliver them before effects, snapshots and the next wait for input.
+    func flushStageUpdates() {
+        guard !pendingStageUpdates.isEmpty else { return }
+        let updates = pendingStageUpdates
+        pendingStageUpdates = []
+        for event in updates {
+            stageDriver?(event, {})
+        }
+    }
+
     func emit(_ event: StageEvent, completion: (() -> Void)? = nil) {
+        if running, options.coalesceStageUpdates, completion == nil, stageDriver != nil {
+            switch event {
+            case .freeLayer, .fixLayer, .message, .messageText, .layer(_, 0):
+                if pendingStageUpdates.contains(event) {
+                    counters.coalescedUpdates += 1
+                } else {
+                    pendingStageUpdates.append(event)
+                }
+                return
+            default:
+                break
+            }
+        }
+        flushStageUpdates()
         if let driver = stageDriver {
             driver(event) { completion?() }
         } else {
@@ -369,6 +403,7 @@ public final class KAGRuntimeVM {
     }
 
     func requestUI(_ request: UIRequest, completion: @escaping (UIResponse) -> Void) {
+        flushStageUpdates()
         if let driver = uiDriver {
             driver(request, completion)
         } else {
@@ -453,7 +488,9 @@ public final class KAGRuntimeVM {
     func startTag(_ name: String, _ params: KAGParams) {
         var pm = params
         translator?.applyTagHooks(name: name, pm: &pm)
-        pm["_tag"] = name
+        // Only these handlers expose or enumerate arbitrary attributes. Adding
+        // _tag to every instruction would copy each cached parameter dictionary.
+        if name == "plugin" || name == "chara_part" { pm["_tag"] = name }
         execute(name, pm)
     }
 
@@ -473,6 +510,7 @@ public final class KAGRuntimeVM {
             }
             pm = engine.params(from: mp)
         }
+        guard pm.containsEntity else { return }
         for (key, value) in pm.pairs {
             guard let first = value.first else { continue }
             if first == "&" {
@@ -847,6 +885,7 @@ public final class KAGRuntimeVM {
             scenarioCache.removeAll()
             activateTranslation()
         }
+        pendingStageUpdates.removeAll() // The full rebuild supersedes the previous scene.
         stage = rt.stage
         emit(.rebuild)
         uiDriver?(.titleChanged(title), { _ in })

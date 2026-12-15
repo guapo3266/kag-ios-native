@@ -5,6 +5,8 @@ import Foundation
 public struct PerformanceCounters: Equatable {
     /// Tags executed by the run loop (macro bodies included).
     public var tags = 0
+    /// Redundant layer refreshes skipped within synchronous bursts.
+    public var coalescedUpdates = 0
     /// Calls into JavaScriptCore (`[eval]`, `[iscript]`, `cond`, `&expr`, `[emb]`...) and the
     /// time spent inside them.
     public var scriptCalls = 0

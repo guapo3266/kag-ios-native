@@ -26,6 +26,8 @@ python3 tools/verify_pak.py assets.pak --app-dir path/to/resources/app --patch-z
 
 * `--translate-es` caches translations in `.translation_cache.json` (resumable) and never touches the
   `branch`, `eval` or `script` dictionary sections (their string literals take part in comparisons).
+  During long runs, completed batches are checkpointed every five seconds as results arrive,
+  and again on exit. A forced termination can lose results since the last checkpoint.
   Without network access entries fall back to `en-US`.
 * Inside tags only the human text of `tx1`, `tx2`, `tx`, `text` and `hint` attributes is translated
   (`[tx_img tx1='Name:' ]`, `&'Label '` string literals); `%params`, JavaScript paths, file names,
@@ -46,11 +48,42 @@ xcodebuild build -project KAGNativeiOS.xcodeproj -scheme KAGNativeiOS -configura
 Put `assets.pak` in `App/Resources/` to bundle it. Otherwise the app starts with an import screen
 (Files app, copy or link in place) and also picks up `assets.pak` copied into its Documents folder
 through Finder file sharing. When both an imported copy and a Documents copy exist, the most recently
-written or placed one is used; the in-game menu entry "Cambiar assets.pak" returns to the selector.
+written or placed one is used; the in-game menu entry "Cambiar juego" returns to the selector.
 
-## Gestures
+## Measuring performance
 
-* Tap: advance `[l]`/`[p]`, finish the current line, or press a button.
-* Swipe up: backlog.
-* Two-finger tap: hide/show the message window and fix buttons.
-* Long press on a button: preview its `enterimg` and `button_ex` tip; release inside the button to activate.
+Use a three-finger tap in the game to open the performance overlay. Since build `rendimiento-4`,
+`Actualizaciones de escena evitadas` counts redundant layer refreshes skipped since the last tap.
+Compare the longest frame and main-thread time on the same device, scene and save slot. The app
+enables `KAGRuntimeVM.Options.coalesceStageUpdates` for SpriteKit. The default for custom drivers
+preserves individual events.
+
+To time the offline packer and verifier, run the following commands with Pillow installed.
+The first uses the unmodified demo. The second adds identical sprites in a temporary directory
+to measure how much work deduplication saves. Both check trimmed pixels and report median times.
+
+```bash
+python3 tools/benchmark_assets.py --rounds 7
+python3 tools/benchmark_assets.py --copies 64 --rounds 3
+```
+
+## Landscape controls
+
+Gameplay keeps the game's aspect ratio inside the available safe area. The native menu button
+uses the side margin when it fits. At normal text sizes the menu shows three columns on an
+iPhone 12 in landscape. With larger text or less room it switches to fewer columns and scrolls.
+The menu button follows `[showmenubutton]` and `[hidemenubutton]`. The swipe shortcut is independent.
+
+Small scene controls get a 44-point touch target without scaling their artwork. A direct hit
+takes priority over a neighbouring control's padding. Between controls the nearest edge wins.
+The same rule applies when releasing a long press.
+
+### Gestures
+
+* Tap to advance the text, finish the current line or press a button.
+* Swipe down from inside the scene to open the menu.
+* Swipe up to read the backlog.
+* Tap with two fingers to hide or show the message window and fixed buttons.
+* Tap with three fingers to toggle the performance overlay.
+* Hold a button to preview its artwork and tip or text hint. Release inside the button to
+  activate it or outside to cancel.

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.dirname(HERE)
@@ -275,6 +276,30 @@ class AttributeTranslationTests(unittest.TestCase):
 
 
 class TranslationCacheTests(unittest.TestCase):
+    def test_quick_batches_share_a_single_disk_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cache.json")
+            cache = pa.TranslationCache(path)
+            tr = pa.Translator(fake_spanish, cache, batch_size=1)
+            with mock.patch.object(pa.time, "monotonic", return_value=0), \
+                    mock.patch.object(cache, "flush", wraps=cache.flush) as flush:
+                tr.translate_plain(["Hello", "System", "Hello again"])
+                flush.assert_called_once()
+            self.assertEqual(pa.TranslationCache(path).get("Hello again"), "Hola again")
+
+    def test_interrupt_saves_completed_batches(self):
+        def stop_after_first(jobs):
+            yield next(iter(jobs))
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cache.json")
+            tr = pa.Translator(fake_spanish, pa.TranslationCache(path), batch_size=1)
+            with mock.patch.object(pa.futures, "as_completed", stop_after_first):
+                with self.assertRaises(KeyboardInterrupt):
+                    tr.translate_plain(["Hello", "System"])
+            self.assertEqual(pa.TranslationCache(path).get("Hello"), "Hola")
+
     def test_old_cache_drops_only_untranslated_identity_entries(self):
         tmp = tempfile.mkdtemp()
         try:
@@ -331,6 +356,30 @@ class TrimTests(unittest.TestCase):
         self.assertEqual((info.crop_x, info.crop_y, info.crop_w, info.crop_h), (0, 0, 1, 1))
         self.assertEqual((info.orig_w, info.orig_h), (16, 16))
 
+    def test_hidden_color_does_not_expand_alpha_bounds(self):
+        for channels in (2, 4):
+            with self.subTest(channels=channels):
+                hidden = bytes([255] * (channels - 1) + [0])
+                visible = bytes([0] * (channels - 1) + [1])
+                data = pa.encode_png_rgba(3, 1, [hidden + visible + hidden], channels)
+                _, info = pa.trim_png(data)
+                self.assertEqual((info.crop_x, info.crop_y, info.crop_w, info.crop_h), (1, 0, 1, 1))
+
+    @unittest.skipUnless(pa.HAVE_PIL, "pixel comparison requires Pillow")
+    def test_verifier_checks_pixels_inside_and_outside_crop(self):
+        hidden = bytes([123, 23, 34, 0])
+        visible = bytes([5, 6, 7, 1])
+        src = pa.encode_png_rgba(4, 1, [hidden + visible + hidden + visible])
+
+        def compare(row, x=1):
+            w = len(row) // 4
+            return verify_pak._compare_crop(src, pa.encode_png_rgba(w, 1, [row]), 4, 1, x, 0, w, 1)
+
+        self.assertIsNone(compare(visible + bytes(4) + visible))
+        self.assertIn("alpha channel", compare(visible))
+        self.assertIn("alpha channel", compare(visible * 3))
+        self.assertIn("visible pixel 3", compare(visible + hidden + bytes([5, 6, 8, 1])))
+
     def test_zlib_fallback_matches(self):
         data = self._rows_png(24, 20, (3, 4, 10, 18))
         saved = pa.HAVE_PIL
@@ -346,6 +395,31 @@ class TrimTests(unittest.TestCase):
 
 
 class EndToEndTests(unittest.TestCase):
+    def test_reused_png_preserves_paths_stats_and_per_source_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "data", "fgimage")
+            os.makedirs(folder)
+            for name in ("A.png", "B.png"):
+                with open(os.path.join(folder, name), "wb") as fh:
+                    fh.write(pa.encode_png_rgba(4, 2, [bytes(16)] * 2))
+            pak = os.path.join(tmp, "test.pak")
+            with mock.patch.object(pa, "trim_png", wraps=pa.trim_png) as trim:
+                report = pa.build(pa.BuildOptions(tmp, pak, transcode=False, quiet=True))
+                trim.assert_called_once()
+            self.assertEqual((report.trimmed, report.transparent), (2, 2))
+            self.assertEqual((report.vram_before, report.vram_after), (64, 8))
+            entries = verify_pak.PakReader(pak).entries
+            self.assertEqual(entries["fgimage/b.png"]["realPath"], "fgimage/B.png")
+            self.assertEqual(entries["fgimage/a.png"]["offset"], entries["fgimage/b.png"]["offset"])
+            if pa.HAVE_PIL:
+                # A second logical source can change even if it shares the same PAK offset.
+                with open(os.path.join(folder, "B.png"), "wb") as fh:
+                    fh.write(pa.encode_png_rgba(4, 2, [bytes(16), bytes(15) + b"\xff"]))
+                with mock.patch.object(pa, "stage_app_dir", wraps=pa.stage_app_dir) as stage:
+                    errors = verify_pak.verify(pak, tmp, verbose=False)
+                    stage.assert_called_once()
+                self.assertEqual(errors, ["fgimage/b.png: alpha channel differs after reconstruction"])
+
     def test_pack_fixture_with_patch_and_translation(self):
         tmp = tempfile.mkdtemp()
         try:

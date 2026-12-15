@@ -4,6 +4,14 @@ import JavaScriptCore
 
 extension KAGRuntimeVM {
     func executeStageTag(_ name: String, _ pm: KAGParams) {
+        // These tags replace the foreground or write animation endpoints into the
+        // model *before* emitting their events. Render the previous state first.
+        switch name {
+        case "trans", "anim", "chara_move", "chara_show", "chara_hide", "mtext":
+            flushStageUpdates()
+        default:
+            break
+        }
         switch name {
         // Layers & images
         case "layopt": tagLayopt(pm)
@@ -154,6 +162,13 @@ extension KAGRuntimeVM {
 
     // MARK: Layers
 
+    /// A fade needs both the old sprites and the new ones, even with wait=false.
+    private func layerChangeTime(_ pm: KAGParams, default defaultValue: Double = 0) -> Double {
+        let time = effectTime(pm.string("time"), default: defaultValue)
+        if time > 0 { flushStageUpdates() }
+        return time
+    }
+
     func tagLayopt(_ pm: KAGParams) {
         let layer = pm.string("layer", default: "0")
         let page = pm.string("page", default: "fore")
@@ -184,7 +199,7 @@ extension KAGRuntimeVM {
     func tagImage(_ pm: KAGParams) {
         let layer = pm.string("layer", default: "base")
         let page = pm.string("page", default: "fore")
-        let time = effectTime(pm.string("time"), default: 0)
+        let time = layerChangeTime(pm)
         let wait = pm.string("wait", default: "true") == "true"
         if layer == "base" {
             guard let image = resolveImage(pm.string("storage"), folder: pm.nonEmpty("folder") ?? "bgimage") else { return }
@@ -226,7 +241,7 @@ extension KAGRuntimeVM {
     func tagFreeimage(_ pm: KAGParams) {
         let layer = pm.string("layer", default: "base")
         let page = pm.string("page", default: "fore")
-        let time = effectTime(pm.string("time"), default: 0)
+        let time = layerChangeTime(pm)
         let wait = pm.string("wait", default: "true") == "true"
         stage.withPage(page) { p in
             if layer == "base" {
@@ -244,7 +259,7 @@ extension KAGRuntimeVM {
         let layer = pm.string("layer", default: "0")
         let page = pm.string("page", default: "fore")
         let name = pm.string("name")
-        let time = effectTime(pm.string("time"), default: 0)
+        let time = layerChangeTime(pm)
         let wait = pm.string("wait", default: "true") == "true"
         guard !name.isEmpty else { return }
         if layer == "fix" {
@@ -379,7 +394,7 @@ extension KAGRuntimeVM {
             id: nextID("ptext"), names: names, layer: layer, x: number(pm, ["x", "left"]) ?? 0, y: number(pm, ["y", "top"]) ?? 0,
             width: number(pm, ["width"]), text: text, font: font, align: pm.string("align", default: "left"),
             zIndex: pm.int("zindex", default: 1), order: stage.nextOrder(), opacity: 1, visible: true)
-        let time = effectTime(pm.string("time"), default: 0)
+        let time = layerChangeTime(pm)
         if layer == "fix" {
             stage.fix.ptexts.append(item)
             emit(.fixLayer)
@@ -696,7 +711,7 @@ extension KAGRuntimeVM {
     func tagCharaHideAll(_ pm: KAGParams) {
         let layer = pm.string("layer", default: "0")
         let page = pm.string("page", default: "fore")
-        let time = effectTime(pm.string("time"), default: 1000)
+        let time = layerChangeTime(pm, default: 1000)
         var names: [String] = []
         stage.withPage(page) { p in
             if let idx = p.layerIndex(layer) {
@@ -748,6 +763,7 @@ extension KAGRuntimeVM {
         guard let base = resolveImage(storage, folder: "fgimage") else { return }
         let (width, height) = charaDisplaySize(def, base: base)
         let reflect = def.reflect
+        let time = layerChangeTime(pm, default: 600)
         let layer = updateCharaOnStage(name) { chara in
             chara.base = base
             chara.width = width
@@ -755,7 +771,6 @@ extension KAGRuntimeVM {
             chara.reflect = reflect
         }
         if let layer = layer {
-            let time = effectTime(pm.string("time"), default: 600)
             emitLayer(layer, page: "fore", duration: time, wait: pm.string("wait", default: "true") == "true")
         }
     }
@@ -818,6 +833,7 @@ extension KAGRuntimeVM {
         for (key, change) in changes {
             resolved[key] = (change.storage == "none" ? nil : resolveImage(change.storage, folder: "fgimage"), change.zIndex)
         }
+        let time = layerChangeTime(pm)
         let layer = updateCharaOnStage(name) { chara in
             for i in chara.parts.indices {
                 if let change = resolved[chara.parts[i].part] {
@@ -827,7 +843,6 @@ extension KAGRuntimeVM {
             }
         }
         if let layer = layer {
-            let time = effectTime(pm.string("time"), default: 0)
             emitLayer(layer, page: "fore", duration: time, wait: pm.string("wait", default: "true") == "true")
         }
     }

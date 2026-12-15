@@ -239,11 +239,13 @@ public struct ButtonState: Codable, Equatable {
     public var exClickImage: ImageRef?
     public var disableExp: String
 
-    /// Effective size: explicit width/height or the graphic's natural size.
+    /// Match SpriteKit's proportional sizing when a script specifies just one dimension.
     public var size: (width: Double, height: Double) {
-        let w = width ?? graphic?.naturalWidth ?? 200
-        let h = height ?? graphic?.naturalHeight ?? 50
-        return (w, h)
+        if let w = graphic?.naturalWidth, let h = graphic?.naturalHeight, w > 0, h > 0 {
+            if let width, height == nil { return (width, h * width / w) }
+            if let height, width == nil { return (w * height / h, height) }
+        }
+        return (width ?? graphic?.naturalWidth ?? 200, height ?? graphic?.naturalHeight ?? 50)
     }
 
     public var frame: KAGRect {

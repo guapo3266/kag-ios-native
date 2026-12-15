@@ -47,6 +47,9 @@ public struct KAGParams: Equatable, Codable, Sequence {
 
     /// Keys in JavaScript `for...in` enumeration order.
     public var keys: [String] {
+        // Ordinary KAG attributes already have the right order. Share the array
+        // instead of allocating and sorting temporary arrays on every read.
+        guard order.contains(where: KAGParams.isArrayIndex) else { return order }
         let indexKeys = order.filter(KAGParams.isArrayIndex).sorted { (UInt64($0) ?? 0) < (UInt64($1) ?? 0) }
         let otherKeys = order.filter { !KAGParams.isArrayIndex($0) }
         return indexKeys + otherKeys
@@ -57,6 +60,14 @@ public struct KAGParams: Equatable, Codable, Sequence {
     }
 
     public var dictionary: [String: String] { storage }
+
+    /// Most tags only contain literals. Avoid building ordered pairs for these tags.
+    var containsEntity: Bool {
+        storage.values.contains { value in
+            guard let first = value.utf8.first else { return false }
+            return first == 0x25 || first == 0x26 // %param or &expression
+        }
+    }
 
     public func makeIterator() -> IndexingIterator<[Element]> {
         pairs.makeIterator()
@@ -104,10 +115,10 @@ public struct KAGParams: Equatable, Codable, Sequence {
     }
 
     static func isArrayIndex(_ key: String) -> Bool {
-        guard !key.isEmpty, key.count <= 10, key.allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
-        if key.count > 1 && key.hasPrefix("0") { return false }
-        guard let value = UInt64(key) else { return false }
-        return value < 4_294_967_295
+        guard let first = key.utf8.first, (48...57).contains(first), key.utf8.count <= 10 else { return false }
+        if first == 48 { return key.utf8.count == 1 }
+        guard let value = UInt32(key) else { return false }
+        return value != UInt32.max
     }
 
     public static func == (lhs: KAGParams, rhs: KAGParams) -> Bool {
@@ -124,6 +135,7 @@ public struct KAGParams: Equatable, Codable, Sequence {
 public enum JSNumber {
     /// `parseInt(str)` with radix auto-detection (`0x` prefix -> hexadecimal).
     public static func parseInt(_ string: String) -> Int? {
+        if string.utf8.count <= 15, let number = Int(string) { return number }
         var scalars = Substring(string.trimmingCharacters(in: KAGText.jsWhitespace))
         var sign = 1
         if scalars.hasPrefix("-") {
@@ -151,6 +163,11 @@ public enum JSNumber {
 
     /// `parseFloat(str)`: longest leading decimal literal.
     public static func parseFloat(_ string: String) -> Double? {
+        // The common case is an integer coordinate or duration. This length
+        // bound keeps the conversion exact, including the fallback for "-0".
+        if string.utf8.count <= 15, let number = Int(string), number != 0 || !string.hasPrefix("-") {
+            return Double(number)
+        }
         let trimmed = string.trimmingCharacters(in: KAGText.jsWhitespace)
         var end = trimmed.startIndex
         var seenDigit = false

@@ -251,6 +251,7 @@ struct PAKBootstrapView: View {
     @StateObject private var library = PAKLibrary()
     @State private var showImporter = false
     @State private var linkMode = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var allowedTypes: [UTType] {
         var types: [UTType] = []
@@ -294,80 +295,110 @@ struct PAKBootstrapView: View {
 
     private var onboarding: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.08, green: 0.07, blue: 0.14), Color(red: 0.18, green: 0.12, blue: 0.24)],
+            LinearGradient(colors: [GameTheme.panel, GameTheme.background],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
-            VStack(spacing: 22) {
-                Image(systemName: "books.vertical.fill")
-                    .font(.system(size: 54))
-                    .foregroundColor(.white.opacity(0.9))
-                Text("KAG Native")
-                    .font(.largeTitle.bold())
-                    .foregroundColor(.white)
-                Text("Compilación \(BuildInfo.label)")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.55))
-                switch library.phase {
-                case .searching:
-                    ProgressView("Buscando assets.pak…")
-                        .tint(.white)
-                        .foregroundColor(.white)
-                case .importing(let message):
-                    ProgressView(message)
-                        .tint(.white)
-                        .foregroundColor(.white)
-                case .needsImport(let message):
-                    importPanel(message: message)
-                case .ready:
-                    ProgressView()
-                        .tint(.white)
+            GeometryReader { proxy in
+                // Measure the usable space, leaving the notch and home indicator clear.
+                let wide = proxy.size.width >= 600 && typeSize < .xxLarge
+                let layout = wide
+                    ? AnyLayout(HStackLayout(spacing: 32))
+                    : AnyLayout(VStackLayout(spacing: 20))
+                ScrollView {
+                    layout {
+                        introduction
+                        importStatus
+                    }
+                    .frame(maxWidth: wide ? 820 : 480)
+                    .frame(maxWidth: .infinity, minHeight: max(0, proxy.size.height - 32))
+                    .padding(16)
                 }
             }
-            .padding(32)
-            .frame(maxWidth: 640)
         }
         .preferredColorScheme(.dark)
     }
 
-    @ViewBuilder
-    private func importPanel(message: String?) -> some View {
-        Text("Importa el archivo assets.pak generado con tools/pack_assets.py desde la app Archivos.")
-            .multilineTextAlignment(.center)
-            .foregroundColor(.white.opacity(0.85))
-        if let message = message {
-            Text(message)
-                .font(.callout)
+    private var introduction: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Image(systemName: "books.vertical.fill")
+                .font(.system(size: 36, weight: .medium))
+                .foregroundStyle(GameTheme.accent)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("KAG Native")
+                    .font(.largeTitle.bold())
+                    .foregroundStyle(.white)
+                    .accessibilityAddTraits(.isHeader)
+                Text("Compilación \(BuildInfo.label)")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.68))
+            }
+            if case .needsImport = library.phase {
+                Text("Elige el archivo **assets.pak** de tu juego en la app Archivos.")
+                    .font(.body)
+                    .foregroundStyle(.white)
+                Text("También puedes copiarlo a la carpeta de la app desde Finder o iTunes y volver a buscarlo.")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.72))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var importStatus: some View {
+        VStack(spacing: 12) {
+            switch library.phase {
+            case .searching:
+                ProgressView("Buscando assets.pak…")
+            case .importing(let message):
+                ProgressView(message)
+            case .needsImport(let message):
+                if let message = message {
+                    Text(message)
+                        .font(.callout)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                importButton("Copiar a la app", icon: "square.and.arrow.down", link: false)
+                importButton("Vincular sin copiar", icon: "link", link: true)
+                Button {
+                    HapticsManager.shared.buttonPress()
+                    library.locate()
+                } label: {
+                    Label("Buscar de nuevo", systemImage: "arrow.clockwise")
+                        .font(.body.weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(GameTheme.accent)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(GameButtonStyle())
+            case .ready:
+                ProgressView()
+            }
+        }
+        .foregroundStyle(.white)
+        .tint(GameTheme.accent)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func importButton(_ title: String, icon: String, link: Bool) -> some View {
+        Button {
+            HapticsManager.shared.buttonPress()
+            linkMode = link
+            showImporter = true
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.headline)
                 .multilineTextAlignment(.center)
-                .foregroundColor(.orange)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: 52)
+                .foregroundStyle(link ? Color.white : GameTheme.ink)
+                .background(link ? GameTheme.control : GameTheme.accent, in: RoundedRectangle(cornerRadius: 14))
+                .contentShape(Rectangle())
         }
-        HStack(spacing: 16) {
-            Button {
-                HapticsManager.shared.buttonPress()
-                linkMode = false
-                showImporter = true
-            } label: {
-                Label("Copiar a la app", systemImage: "square.and.arrow.down")
-                    .frame(minWidth: 200, minHeight: 44)
-            }
-            .buttonStyle(.borderedProminent)
-            Button {
-                HapticsManager.shared.buttonPress()
-                linkMode = true
-                showImporter = true
-            } label: {
-                Label("Vincular sin copiar", systemImage: "link")
-                    .frame(minWidth: 200, minHeight: 44)
-            }
-            .buttonStyle(.bordered)
-            .tint(.white)
-        }
-        Text("También puedes copiar assets.pak a la carpeta de la app con el Finder o iTunes (Compartir archivos) y volver a abrirla.")
-            .font(.footnote)
-            .multilineTextAlignment(.center)
-            .foregroundColor(.white.opacity(0.6))
-        Button("Buscar de nuevo") {
-            library.locate()
-        }
-        .foregroundColor(.white)
+        .buttonStyle(GameButtonStyle())
+        .accessibilityHint(link ? "Conserva el archivo en su ubicación original." : "Guarda una copia dentro de la app.")
     }
 }
