@@ -1,6 +1,10 @@
 /*
 	see copyright notice in squirrel.h
 */
+// DieselCore patch: include standard headers before sqpcheader.h (sqobject.h defines `type(obj)`).
+#include <stdlib.h>
+#include <stdarg.h>
+#include <ctype.h>
 #include "sqpcheader.h"
 #include "sqvm.h"
 #include "sqstring.h"
@@ -9,9 +13,6 @@
 #include "sqfuncproto.h"
 #include "sqclosure.h"
 #include "sqclass.h"
-#include <stdlib.h>
-#include <stdarg.h>
-#include <ctype.h>
 
 bool str2num(const SQChar *s,SQObjectPtr &res)
 {

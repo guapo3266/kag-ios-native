@@ -1,9 +1,10 @@
 /*
 	see copyright notice in squirrel.h
 */
-#include "sqpcheader.h"
+// DieselCore patch: include C/C++ standard headers before sqpcheader.h (sqobject.h defines `type(obj)`).
 #include <math.h>
 #include <stdlib.h>
+#include "sqpcheader.h"
 #include "sqopcodes.h"
 #include "sqfuncproto.h"
 #include "sqvm.h"

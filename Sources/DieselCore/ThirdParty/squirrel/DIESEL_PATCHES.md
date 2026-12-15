@@ -23,6 +23,7 @@ would change the bytecode layout.
 | `squirrel/sqcompiler.cpp` | Constants built by the compiler start from a zeroed raw view (two places), so equal constants compare equal. |
 | `squirrel/sqapi.cpp` | `sq_newthread` copies the parent VM's foreign pointer: coroutines and tasks reach the host (DieselVM) like the main thread. |
 | `squirrel/sqbaselib.cpp` | `thread_call` passes `SQTrue` for `raiseerror` (matching `thread_wakeup`) so coroutine startup errors invoke the VM error handler and surface their inner stack trace instead of silently swallowing it. |
+| `squirrel/sqpcheader.h`, `sqvm.cpp`, `sqbaselib.cpp`, `sqcompiler.cpp`, `sqdebug.cpp`, `sqlexer.cpp` | Include standard C/C++ headers (`<math.h>`, `<stdlib.h>`, `<ctype.h>`, `<stdarg.h>`, `<setjmp.h>`) before `sqobject.h` defines the `type(obj)` macro, avoiding macro expansion collisions inside modern libc++ headers (such as `<limits>` pulled in by `<math.h>`). |
 
 ## Files left out
 
