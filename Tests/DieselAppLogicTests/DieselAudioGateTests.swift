@@ -81,4 +81,27 @@ final class DieselAudioGateTests: XCTestCase {
         gate.userResumed()
         XCTAssertFalse(gate.suspended)
     }
+
+    /// A transient engine start failure enters the rate-limited retry path without locking into awaitingUser.
+    func testTransientStartFailureRetriesWithoutAwaitingUser() {
+        var gate = DieselAudioGate()
+        gate.transientStartFailed()
+        XCTAssertTrue(gate.suspended)
+        XCTAssertFalse(gate.awaitingUser)
+        guard let token = gate.reclaimToken(now: 10, force: false) else { return XCTFail("expected reclaim token") }
+        XCTAssertTrue(gate.reclaimFinished(token: token, activated: true))
+        XCTAssertFalse(gate.suspended)
+        XCTAssertFalse(gate.awaitingUser)
+    }
+
+    /// Lip-sync pulse maps normalized RMS amplitude (0..1) to 16-bit PCM scale (0..32767).
+    func testPulseLevelScaling() {
+        XCTAssertEqual(DieselAudioGate.pulseLevel(forAmplitude: 0), 0)
+        XCTAssertEqual(DieselAudioGate.pulseLevel(forAmplitude: -0.5), 0)
+        XCTAssertEqual(DieselAudioGate.pulseLevel(forAmplitude: .nan), 0)
+        XCTAssertEqual(DieselAudioGate.pulseLevel(forAmplitude: 1.0), 32767.0, accuracy: 0.01)
+        XCTAssertEqual(DieselAudioGate.pulseLevel(forAmplitude: 2.0), 32767.0, accuracy: 0.01)
+        XCTAssertGreaterThan(DieselAudioGate.pulseLevel(forAmplitude: 0.1), 3000.0)
+        XCTAssertGreaterThan(DieselAudioGate.pulseLevel(forAmplitude: 0.02), 600.0)
+    }
 }

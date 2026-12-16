@@ -32,14 +32,20 @@ final class DieselTextureCache {
             inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
         }
     }
-    private var stamps: [String: FileStamp] = [:]
+    /// Sandbox files (save thumbnails) are re-checked on disk at most every `fileCheckFrames`
+    /// frames; writes made by the app itself invalidate their key right away.
+    private var stamps: [String: (stamp: FileStamp, checkedFrame: Int)] = [:]
+    private let fileCheckFrames = 30
     private var cache: [String: (image: Image, cost: Int, lastUse: Int)] = [:]
-    /// A decode running on `queue`. The worker sets `cgImage` before leaving `group`, so the main
-    /// thread may read it after `group.wait()` or in the completion the worker posts afterwards.
+    /// A decode running on `decoders`. The worker sets `cgImage` before leaving `group`, so the
+    /// main thread may read it after `group.wait()` or in the completion the worker posts
+    /// afterwards. `texture` is set on the main thread once the bitmap is handed to SpriteKit, so
+    /// an urgent request in the meantime reuses that texture instead of uploading it twice.
     private final class Decode {
         let entry: DSLPakEntry
         let group = DispatchGroup()
         var cgImage: CGImage?
+        var texture: SKTexture?
 
         init(entry: DSLPakEntry) {
             self.entry = entry
@@ -50,8 +56,16 @@ final class DieselTextureCache {
     private var failed: Set<String> = []
     private var totalCost = 0
     private var frame = 0
-    private let queue = DispatchQueue(label: "diesel.textures", qos: .userInitiated, attributes: .concurrent)
-    var budget = 192 << 20
+    /// At most two images decode at once: each decoded bitmap is a full-size buffer, and a scene
+    /// change can request dozens of images in the same frame.
+    private let decoders: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "diesel.textures"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
+    var budget = 128 << 20
     /// Urgent requests for payloads up to this size decode synchronously (no blank frame); bigger
     /// ones, and every non-urgent request, decode in the background.
     var syncLimit = 1_500_000
@@ -106,22 +120,28 @@ final class DieselTextureCache {
         }
     }
 
+    /// Sandbox file keys: drops the cached image when the file changed on disk (checked at most
+    /// every `fileCheckFrames` frames per key). Returns false when the file is gone.
+    private func refreshFileStamp(_ key: String) -> Bool {
+        if let known = stamps[key], frame - known.checkedFrame < fileCheckFrames, frame >= known.checkedFrame {
+            return true
+        }
+        guard let stamp = FileStamp(String(key.dropFirst(7))) else {
+            invalidate(key)
+            return false
+        }
+        if stamps[key]?.stamp != stamp { invalidate(key) }
+        stamps[key] = (stamp, frame)
+        return true
+    }
+
     /// The image for an archive key or sandboxed file:// URL, or nil while decoding (or missing).
     /// `urgent`: the caller draws it this frame and a blank would be visible, so payloads up to
     /// `syncLimit` are decoded on the spot (or the decode already running is awaited). Otherwise
     /// (nearly invisible items) the decode and the GPU upload run in the background and the image
     /// is returned a frame or two later, without blocking the main thread.
     func image(_ key: String, urgent: Bool = true) -> Image? {
-        if key.hasPrefix("file://") {
-            guard let stamp = FileStamp(String(key.dropFirst(7))) else {
-                invalidate(key)
-                return nil
-            }
-            if stamps[key] != stamp {
-                invalidate(key)
-                stamps[key] = stamp
-            }
-        }
+        if key.hasPrefix("file://"), !refreshFileStamp(key) { return nil }
         if var hit = cache[key] {
             hit.lastUse = frame
             cache[key] = hit
@@ -146,12 +166,13 @@ final class DieselTextureCache {
         if failed.contains(key) { return nil }
         if let running = pending[key] {
             guard urgent, running.entry.length <= UInt64(syncLimit) else { return nil }
-            // Needed now: wait for the decode already in flight rather than decoding it twice.
+            // Needed now: wait for the decode already in flight rather than decoding it twice,
+            // and reuse its texture if SpriteKit already has it.
             let begin = CACurrentMediaTime()
             running.group.wait()
             decodeSeconds += CACurrentMediaTime() - begin
             decodeCount += 1
-            return publish(key, running, texture: nil)
+            return publish(key, running, texture: running.texture)
         }
         guard let entry = archive.entry(forPath: key) else {
             failed.insert(key)
@@ -185,7 +206,7 @@ final class DieselTextureCache {
         pending[key] = decode
         let archive = self.archive
         decode.group.enter()
-        queue.async { [weak self] in
+        decoders.addOperation { [weak self] in
             decode.cgImage = archive.data(for: entry).flatMap(DieselTextureCache.decode)
             decode.group.leave()
             DispatchQueue.main.async {
@@ -196,6 +217,7 @@ final class DieselTextureCache {
                     return
                 }
                 let texture = SKTexture(cgImage: cgImage)
+                decode.texture = texture
                 texture.preload { [weak self] in
                     DispatchQueue.main.async {
                         self?.publish(key, decode, texture: texture)
@@ -243,175 +265,292 @@ final class DieselTextureCache {
 
 // MARK: - Effects shader
 
-/// SpriteKit shares a program and its texture uniforms across nodes with the same inputs.
-/// Use texture identity so replacement files also replace any cached sampler.
+/// Feature groups of the effects shader. A program declares only the vec4 attributes of the
+/// groups it uses, never more than `DieselShaderCache.maxAttributes` (each one is also a
+/// varying, and the GPU interpolates a limited number of them into the fragment shader).
+struct DieselShaderVariant: Hashable {
+    var misc = false     // rule transition and / or UV scroll (a_misc)
+    var color = false    // colour matrix (a_col0..2)
+    var mask = false     // u_mask texture present (a_msk0..1)
+    var wave = false     // ripple and raster (a_wav0..2)
+    var rare = false     // lens, radial / directional blur, colour level (a_rar0..2)
+    var rule = false     // u_rule texture present (needs misc)
+    var scroll = false   // UV scroll (needs misc)
+    var map = false      // u_displacement texture present
+    var overlay = false  // BLEND_MODE_OVERLAY: drawn with .multiplyX2 around neutral grey
+
+    var attributeCount: Int {
+        4 + (misc ? 1 : 0) + (color ? 3 : 0) + (mask ? 2 : 0) + (wave ? 3 : 0) + (rare ? 3 : 0)
+    }
+
+    var attributeNames: [String] {
+        var names = ["a_rect", "a_content", "a_tint", "a_aux"]
+        if misc { names.append("a_misc") }
+        if color { names += ["a_col0", "a_col1", "a_col2"] }
+        if mask { names += ["a_msk0", "a_msk1"] }
+        if wave { names += ["a_wav0", "a_wav1", "a_wav2"] }
+        if rare { names += ["a_rar0", "a_rar1", "a_rar2"] }
+        return names
+    }
+}
+
+/// SpriteKit shares a compiled program across SKShaders with the same source; texture uniforms
+/// are per shader, so shaders are cached by variant and texture identity (replacement files also
+/// replace any cached sampler), least recently used out first.
+///
+/// Effects run in `shape` space: the item's whole source rectangle as a unit square (y up), so
+/// centres and amplitudes do not move when the packer trimmed the image or the source is cropped.
+/// Per-node attributes (vec4):
+///   a_rect    texture sub-rectangle of the drawn pixels (texture UV, y up)
+///   a_content drawn pixels inside the source rectangle (shape units)
+///   a_tint    colour and alpha
+///   a_aux     one source pixel in shape units (x, y), blur radius and displacement (pixels)
+///   a_misc    rule progress, rule vagueness (-1 - v when reversed), UV scroll (shape units)
+///   a_col0..2 rows of the affine colour matrix (hue, saturation, monochrome, sepia, negaposi,
+///             balance, brightness, shading tint and glow folded together)
+///   a_msk0..1 affine map from shape to mask texture UV; a_msk0.w = mask alpha, plus 2 when the
+///             mask silhouette is its alpha (setDiffuseOnly) instead of its luminance
+///   a_wav0    ripple amplitude (pixels), frequency, phase, centre x
+///   a_wav1    ripple centre y, raster amplitude (pixels), frequency, phase
+///   a_wav2    raster axis (cos, sin)
+///   a_rar0    lens, radial blur, directional blur (pixels, x and y)
+///   a_rar1    lens centre and radii (shape units)
+///   a_rar2    colour level low, high, gamma
 final class DieselShaderCache {
+    static let maxAttributes = 12
+    static let capacity = 64
+
     private struct Inputs: Hashable {
+        let variant: DieselShaderVariant
         let rule: ObjectIdentifier?
         let mask: ObjectIdentifier?
         let map: ObjectIdentifier?
     }
-    private var shaders: [Inputs: SKShader] = [:]
+    private var shaders: [Inputs: (shader: SKShader, lastUse: Int)] = [:]
+    private var useCounter = 0
 
-    static let attributeNames = ["a_rect", "a_tint", "a_fx0", "a_fx1", "a_fx2", "a_fx3", "a_wave", "a_misc",
-                                 "a_shade", "a_rule", "a_warp", "a_sampling", "a_mapRect", "a_content",
-                                 "a_mono", "a_lens", "a_wave2"]
+    var count: Int { shaders.count }
 
-    private static func source(rule: Bool, mask: Bool, map: Bool) -> String {
+    static func source(_ v: DieselShaderVariant) -> String {
         var s = """
         void main() {
+            vec2 contentSize = max(a_content.zw, vec2(0.00001));
             vec2 local = (v_tex_coord - a_rect.xy) / max(a_rect.zw, vec2(0.00001));
             vec2 shape = a_content.xy + local * a_content.zw;
-            if (a_warp.x != 0.0) {
-                vec2 radius = local - a_lens.xy;
-                if (a_lens.z > 0.0 && a_lens.w > 0.0) {
-                    vec2 norm = radius / a_lens.zw;
-                    float r2 = dot(norm, norm);
-                    if (r2 < 1.0) {
-                        local += radius * (1.0 - r2) * a_warp.x;
-                    }
-                } else {
-                    local += radius * dot(radius, radius) * a_warp.x;
-                }
-            }
+            vec2 px = max(a_aux.xy, vec2(0.0000001));
+            vec2 pxUV = px * a_rect.zw / contentSize;
+            vec2 p = shape;
 
         """
-        if map {
+        if v.rare {
             s += """
-                vec2 mapUV = (shape - a_mapRect.xy) / a_mapRect.zw;
-                if (mapUV.x >= 0.0 && mapUV.x <= 1.0 && mapUV.y >= 0.0 && mapUV.y <= 1.0) {
-                    vec4 offsetColor = texture2D(u_displacement, mapUV);
-                    local += (offsetColor.rg * 2.0 - vec2(offsetColor.a)) * a_sampling.zw;
+                if (a_rar0.x != 0.0) {
+                    vec2 radius = p - a_rar1.xy;
+                    if (a_rar1.z > 0.0 && a_rar1.w > 0.0) {
+                        vec2 norm = radius / a_rar1.zw;
+                        float r2 = dot(norm, norm);
+                        if (r2 < 1.0) {
+                            p += radius * (1.0 - r2) * a_rar0.x;
+                        }
+                    } else {
+                        p += radius * dot(radius, radius) * a_rar0.x;
+                    }
                 }
 
             """
         }
+        if v.map {
+            s += """
+                vec2 mapUV = (shape - u_mapRect.xy) / max(u_mapRect.zw, vec2(0.00001));
+                if (mapUV.x >= 0.0 && mapUV.x <= 1.0 && mapUV.y >= 0.0 && mapUV.y <= 1.0) {
+                    vec4 offsetColor = texture2D(u_displacement, mapUV);
+                    p += (offsetColor.rg * 2.0 - vec2(offsetColor.a)) * vec2(1.0, -1.0) * a_aux.w * px;
+                }
+
+            """
+        }
+        if v.wave {
+            s += """
+                if (a_wav0.x != 0.0) {
+                    vec2 rd = (p - vec2(a_wav0.w, a_wav1.x)) / px;
+                    float dist = length(rd);
+                    vec2 dir = dist > 0.0001 ? rd / dist : vec2(1.0, 0.0);
+                    p += dir * px * sin(dist * px.x * a_wav0.y * 6.2831853 - a_wav0.z) * a_wav0.x;
+                }
+                if (a_wav1.y != 0.0) {
+                    vec2 axis = a_wav2.xy;
+                    vec2 perp = vec2(axis.y, -axis.x);
+                    float coord = dot(p - vec2(0.5), axis);
+                    p += perp * px * sin(coord * a_wav1.z * 6.2831853 + a_wav1.w) * a_wav1.y;
+                }
+
+            """
+        }
+        if v.scroll {
+            s += """
+                p = fract(p + a_misc.zw);
+
+            """
+        }
         s += """
-            if (a_wave.x != 0.0) {
-                vec2 rd = local - a_wave2.xy;
-                float dist = length(rd);
-                vec2 dir = dist > 0.0001 ? rd / dist : vec2(1.0, 0.0);
-                local += dir * sin(dist * a_wave.y * 6.2831853 - a_wave.z) * a_wave.x;
-            }
-            if (a_wave.w != 0.0) {
-                vec2 axis = a_wave2.zw;
-                vec2 perp = vec2(axis.y, -axis.x);
-                float coord = dot(local - vec2(0.5), axis);
-                local += perp * sin(coord * a_misc.x * 6.2831853 + a_misc.y) * a_wave.w;
-            }
-            if (a_misc.z != 0.0 || a_misc.w != 0.0) {
-                local = fract(local + a_misc.zw);
-            } else {
-                local = clamp(local, 0.0, 1.0);
-            }
-            vec2 uv = a_rect.xy + local * a_rect.zw;
-            vec2 insetUV = min(a_sampling.xy, a_rect.zw * 0.5);
+            p = clamp(p, 0.0, 1.0);
+            vec2 l = (p - a_content.xy) / contentSize;
+            vec2 inside = step(vec2(-0.0005), l) * step(l, vec2(1.0005));
+            l = clamp(l, 0.0, 1.0);
+            vec2 uv = a_rect.xy + l * a_rect.zw;
+            vec2 insetUV = min(pxUV * 0.5, a_rect.zw * 0.5);
             vec2 lowUV = a_rect.xy + insetUV;
             vec2 highUV = a_rect.xy + a_rect.zw - insetUV;
             vec4 c = texture2D(u_texture, clamp(uv, lowUV, highUV));
-            if (a_warp.y != 0.0 || a_warp.z != 0.0 || a_warp.w != 0.0) {
-                vec2 zoom = (vec2(0.5) - local) * a_warp.y * a_rect.zw;
-                vec2 direction = a_warp.zw * a_rect.zw;
-                vec4 sum = vec4(0.0);
-                for (int i = 0; i < 9; ++i) {
-                    float t = float(i) * 0.125;
-                    vec2 sampleUV = uv + zoom * t + direction * (t - 0.5);
-                    sum += texture2D(u_texture, clamp(sampleUV, lowUV, highUV));
+
+        """
+        if v.rare {
+            s += """
+                if (a_rar0.y != 0.0 || a_rar0.z != 0.0 || a_rar0.w != 0.0) {
+                    vec2 zoom = (vec2(0.5) - p) * a_rar0.y * a_rect.zw / contentSize;
+                    vec2 direction = a_rar0.zw * pxUV;
+                    vec4 sum = vec4(0.0);
+                    for (int i = 0; i < 9; ++i) {
+                        float t = float(i) * 0.125;
+                        vec2 sampleUV = uv + zoom * t + direction * (t - 0.5);
+                        sum += texture2D(u_texture, clamp(sampleUV, lowUV, highUV));
+                    }
+                    c = sum / 9.0;
                 }
-                c = sum / 9.0;
+
+            """
+        }
+        // Blur / shading: the centre plus an inner and an outer ring of eight taps (weights 4,
+        // 2 and 1, 28 in all), so wide radii stay smooth instead of showing doubled copies.
+        s += """
+            if (a_aux.z > 0.0) {
+                vec2 d = a_aux.z * 0.7 * pxUV;
+                vec4 sum = c * 4.0;
+                for (int i = 0; i < 8; ++i) {
+                    float ang = float(i) * 0.78539816;
+                    vec2 offset = vec2(cos(ang), sin(ang)) * d;
+                    sum += texture2D(u_texture, clamp(uv + offset * 0.5, lowUV, highUV)) * 2.0;
+                    sum += texture2D(u_texture, clamp(uv + offset, lowUV, highUV));
+                }
+                c = sum / 28.0;
             }
-            if (a_fx3.z > 0.0 || a_fx3.w > 0.0) {
-                vec2 d = a_fx3.zw;
-                c *= 4.0;
-                c += (texture2D(u_texture, clamp(uv + vec2(d.x, 0.0), lowUV, highUV))
-                    + texture2D(u_texture, clamp(uv - vec2(d.x, 0.0), lowUV, highUV))
-                    + texture2D(u_texture, clamp(uv + vec2(0.0, d.y), lowUV, highUV))
-                    + texture2D(u_texture, clamp(uv - vec2(0.0, d.y), lowUV, highUV))) * 2.0;
-                c += texture2D(u_texture, clamp(uv + d, lowUV, highUV))
-                    + texture2D(u_texture, clamp(uv - d, lowUV, highUV))
-                    + texture2D(u_texture, clamp(uv + vec2(d.x, -d.y), lowUV, highUV))
-                    + texture2D(u_texture, clamp(uv + vec2(-d.x, d.y), lowUV, highUV));
-                c /= 16.0;
-            }
-            float alpha = c.a;
-            vec3 rgb = alpha > 0.0001 ? c.rgb / alpha : vec3(0.0);
-            float lo = a_fx3.x;
-            float hi = a_fx3.y > 0.0 ? a_fx3.y : 1.0;
-            float gm = a_fx2.w > 0.0 ? a_fx2.w : 1.0;
-            if (lo != 0.0 || hi != 1.0 || gm != 1.0) {
-                rgb = clamp((rgb - vec3(lo)) / max(hi - lo, 0.001), 0.0, 1.0);
-                rgb = pow(rgb, vec3(1.0 / gm));
-            }
-            if (a_fx1.y != 0.0) {
-                float yv = dot(rgb, vec3(0.299, 0.587, 0.114));
-                float iv = dot(rgb, vec3(0.596, -0.274, -0.322));
-                float qv = dot(rgb, vec3(0.211, -0.523, 0.312));
-                float cs = cos(a_fx1.y);
-                float sn = sin(a_fx1.y);
-                float i2 = iv * cs - qv * sn;
-                float q2 = iv * sn + qv * cs;
-                rgb = vec3(yv + 0.956 * i2 + 0.621 * q2, yv - 0.272 * i2 - 0.647 * q2, yv - 1.106 * i2 + 1.703 * q2);
-            }
-            float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
-            rgb = mix(vec3(lum), rgb, 1.0 + a_fx1.x);
-            vec3 mono = clamp(vec3(lum + 1.402 * a_mono.y,
-                                   lum - 0.344136 * a_mono.x - 0.714136 * a_mono.y,
-                                   lum + 1.772 * a_mono.x), 0.0, 1.0);
-            rgb = mix(rgb, mono, a_fx0.x);
-            vec3 sepia = vec3(dot(rgb, vec3(0.393, 0.769, 0.189)), dot(rgb, vec3(0.349, 0.686, 0.168)),
-                              dot(rgb, vec3(0.272, 0.534, 0.131)));
-            rgb = mix(rgb, sepia, a_fx0.y);
-            rgb = mix(rgb, vec3(1.0) - rgb, a_fx0.z);
-            rgb += a_fx2.xyz + vec3(a_fx0.w);
-            if (a_shade.w > 0.5) {
-                rgb = mix(rgb, rgb * a_shade.xyz, a_fx1.w);
-            }
-            rgb += rgb * a_fx1.z;
+            float alpha = c.a * inside.x * inside.y;
+            vec3 rgb = c.a > 0.0001 ? c.rgb / c.a : vec3(0.0);
+
+        """
+        if v.rare {
+            s += """
+                float lo = a_rar2.x;
+                float hi = a_rar2.y > 0.0 ? a_rar2.y : 1.0;
+                float gm = a_rar2.z > 0.0 ? a_rar2.z : 1.0;
+                if (lo != 0.0 || hi != 1.0 || gm != 1.0) {
+                    rgb = clamp((rgb - vec3(lo)) / max(hi - lo, 0.001), 0.0, 1.0);
+                    rgb = pow(rgb, vec3(1.0 / gm));
+                }
+
+            """
+        }
+        if v.color {
+            s += """
+                vec4 rgb1 = vec4(rgb, 1.0);
+                rgb = vec3(dot(a_col0, rgb1), dot(a_col1, rgb1), dot(a_col2, rgb1));
+
+            """
+        }
+        s += """
             rgb = clamp(rgb, 0.0, 1.0) * a_tint.xyz;
             alpha *= a_tint.w;
 
         """
-        if rule {
+        if v.rule {
             s += """
-                float r = texture2D(u_rule, shape).r;
-                if (a_rule.z > 0.5) { r = 1.0 - r; }
-                float v = max(a_rule.y, 0.001);
-                alpha *= clamp((a_rule.x * (1.0 + a_rule.y) - r) / v, 0.0, 1.0);
+                vec2 ruleUV = (shape - u_ruleCrop.xy) / max(u_ruleCrop.zw, vec2(0.00001));
+                vec2 ruleIn = step(vec2(0.0), ruleUV) * step(ruleUV, vec2(1.0));
+                float r = texture2D(u_rule, clamp(ruleUV, 0.0, 1.0)).r * ruleIn.x * ruleIn.y;
+                float vague = a_misc.y;
+                if (vague < 0.0) {
+                    vague = -vague - 1.0;
+                    r = 1.0 - r;
+                }
+                float soft = max(vague, 0.001);
+                alpha *= clamp((a_misc.x * (1.0 + vague) - r) / soft, 0.0, 1.0);
 
             """
         }
-        if mask {
+        if v.mask {
             s += """
-                vec4 m = texture2D(u_mask, shape);
-                alpha *= dot(m.rgb, vec3(0.299, 0.587, 0.114));
+                vec3 shape1 = vec3(shape, 1.0);
+                vec2 maskUV = vec2(dot(a_msk0.xyz, shape1), dot(a_msk1.xyz, shape1));
+                vec2 maskIn = step(vec2(0.0), maskUV) * step(maskUV, vec2(1.0));
+                vec4 m = texture2D(u_mask, clamp(maskUV, 0.0, 1.0));
+                float silhouette = a_msk0.w >= 1.5 ? 1.0 : 0.0;
+                float maskAlpha = a_msk0.w - 2.0 * silhouette;
+                float cover = silhouette > 0.5 ? m.a : dot(m.rgb, vec3(0.299, 0.587, 0.114));
+                alpha *= cover * maskAlpha * maskIn.x * maskIn.y;
 
             """
         }
-        s += """
-            gl_FragColor = vec4(rgb * alpha, alpha);
+        if v.overlay {
+            // A sprite cannot read the colour below it: the node draws with .multiplyX2
+            // (2 * source * destination), so grey 0.5 leaves the destination unchanged.
+            s += """
+                gl_FragColor = vec4(mix(vec3(0.5), rgb, clamp(alpha, 0.0, 1.0)), 1.0);
+            }
+            """
+        } else {
+            s += """
+                gl_FragColor = vec4(rgb * alpha, alpha);
+            }
+            """
         }
-        """
         return s
     }
 
-    func shader(rule: SKTexture?, mask: SKTexture?, map: SKTexture?) -> SKShader {
-        let key = Inputs(rule: rule.map { ObjectIdentifier($0) }, mask: mask.map { ObjectIdentifier($0) },
-                         map: map.map { ObjectIdentifier($0) })
-        if let shader = shaders[key] { return shader }
-        let shader = Self.makeShader(rule: rule, mask: mask, map: map)
-        if shaders.count >= 64, let victim = shaders.keys.first { shaders.removeValue(forKey: victim) }
-        shaders[key] = shader
+    private static func cropVector(_ rect: CGRect?) -> SIMD4<Float> {
+        guard let r = rect else { return SIMD4<Float>(0, 0, 1, 1) }
+        return SIMD4<Float>(Float(r.minX), Float(r.minY), Float(r.width), Float(r.height))
+    }
+
+    /// The shader for `variant`. Its rule / mask / map flags must match the textures passed.
+    func shader(_ variant: DieselShaderVariant, rule: DieselTextureCache.Image?, mask: SKTexture?,
+                map: DieselTextureCache.Image?) -> SKShader {
+        useCounter &+= 1
+        let key = Inputs(variant: variant,
+                         rule: rule.map { ObjectIdentifier($0.texture) },
+                         mask: mask.map { ObjectIdentifier($0) },
+                         map: map.map { ObjectIdentifier($0.texture) })
+        if var hit = shaders[key] {
+            hit.lastUse = useCounter
+            shaders[key] = hit
+            return hit.shader
+        }
+        let shader = Self.makeShader(variant, rule: rule?.texture, ruleCrop: rule?.unitCrop, mask: mask,
+                                     map: map?.texture, mapCrop: map?.unitCrop)
+        if shaders.count >= Self.capacity,
+           let victim = shaders.min(by: { $0.value.lastUse < $1.value.lastUse })?.key {
+            shaders.removeValue(forKey: victim)
+        }
+        shaders[key] = (shader, useCounter)
         return shader
     }
 
-    private static func makeShader(rule: SKTexture?, mask: SKTexture?, map: SKTexture?) -> SKShader {
-        let shader = SKShader(source: source(rule: rule != nil, mask: mask != nil, map: map != nil))
+    private static func makeShader(_ variant: DieselShaderVariant, rule: SKTexture?, ruleCrop: CGRect?,
+                                   mask: SKTexture?, map: SKTexture?, mapCrop: CGRect?) -> SKShader {
+        let shader = SKShader(source: source(variant))
         var uniforms: [SKUniform] = []
-        if let rule = rule { uniforms.append(SKUniform(name: "u_rule", texture: rule)) }
-        if let mask = mask { uniforms.append(SKUniform(name: "u_mask", texture: mask)) }
-        if let map { uniforms.append(SKUniform(name: "u_displacement", texture: map)) }
+        if variant.rule, let rule {
+            uniforms.append(SKUniform(name: "u_rule", texture: rule))
+            uniforms.append(SKUniform(name: "u_ruleCrop", vectorFloat4: cropVector(ruleCrop)))
+        }
+        if variant.mask, let mask {
+            uniforms.append(SKUniform(name: "u_mask", texture: mask))
+        }
+        if variant.map, let map {
+            uniforms.append(SKUniform(name: "u_displacement", texture: map))
+            uniforms.append(SKUniform(name: "u_mapRect", vectorFloat4: cropVector(mapCrop)))
+        }
         shader.uniforms = uniforms
-        shader.attributes = attributeNames.map { SKAttribute(name: $0, type: .vectorFloat4) }
+        shader.attributes = variant.attributeNames.map { SKAttribute(name: $0, type: .vectorFloat4) }
         return shader
     }
 
@@ -421,28 +560,43 @@ final class DieselShaderCache {
 
     // MARK: Warm-up
 
-    /// Program variants (rule, mask, map textures present) compiled at session start: the plain
-    /// effects shader, each texture effect alone and the masked rule transition. Rarer
-    /// combinations still compile the first time they are drawn.
-    private static let warmVariants: [(rule: Bool, mask: Bool, map: Bool)] = [
-        (false, false, false), (true, false, false), (false, true, false), (false, false, true), (true, true, false),
-    ]
+    /// Program variants compiled at session start: the plain effects shader, each texture effect
+    /// alone, the colour matrix, the masked tint (also as overlay) and the masked or coloured
+    /// rule transition. Rarer combinations still compile the first time they are drawn.
+    private static let warmVariants: [DieselShaderVariant] = {
+        func variant(_ build: (inout DieselShaderVariant) -> Void) -> DieselShaderVariant {
+            var v = DieselShaderVariant()
+            build(&v)
+            return v
+        }
+        return [
+            variant { _ in },
+            variant { $0.color = true },
+            variant { $0.misc = true; $0.rule = true },
+            variant { $0.mask = true },
+            variant { $0.mask = true; $0.overlay = true },
+            variant { $0.map = true },
+            variant { $0.misc = true; $0.rule = true; $0.mask = true },
+            variant { $0.misc = true; $0.rule = true; $0.color = true },
+        ]
+    }()
 
     /// One invisible 1x1 sprite per common variant (a_tint = 0, so the shader writes transparent
-    /// black). SpriteKit compiles an SKShader (GLSL -> Metal library -> pipeline) synchronously on
-    /// the main thread the first time it is drawn; drawing these once at session start does that
-    /// work up front. They do not use the cache above: its keys are the real effect textures.
+    /// black, or neutral grey for overlay). SpriteKit compiles an SKShader (GLSL -> Metal library
+    /// -> pipeline) synchronously on the main thread the first time it is drawn; drawing these
+    /// once at session start does that work up front. They do not use the cache above: its keys
+    /// are the real effect textures.
     static func warmUpNodes() -> [SKSpriteNode] {
-        let pixel = SKTexture(data: Data([255, 255, 255, 255]), size: CGSize(width: 1, height: 1))
+        let pixel = DieselRenderer.whitePixel
         return warmVariants.map { variant in
             let node = SKSpriteNode(texture: pixel, size: CGSize(width: 1, height: 1))
             node.anchorPoint = .zero
             node.position = .zero
-            node.blendMode = .alpha
-            node.shader = makeShader(rule: variant.rule ? pixel : nil, mask: variant.mask ? pixel : nil,
-                                     map: variant.map ? pixel : nil)
-            for name in attributeNames {
-                let unitRect = name == "a_rect" || name == "a_content" || name == "a_mapRect"
+            node.blendMode = variant.overlay ? .multiplyX2 : .alpha
+            node.shader = makeShader(variant, rule: variant.rule ? pixel : nil, ruleCrop: nil,
+                                     mask: variant.mask ? pixel : nil, map: variant.map ? pixel : nil, mapCrop: nil)
+            for name in variant.attributeNames {
+                let unitRect = name == "a_rect" || name == "a_content"
                 let value = unitRect ? SIMD4<Float>(0, 0, 1, 1) : SIMD4<Float>(0, 0, 0, 0)
                 node.setValue(SKAttributeValue(vectorFloat4: value), forAttribute: name)
             }
@@ -490,6 +644,9 @@ final class DieselRenderer {
         var trailNodes: [SKSpriteNode] = []
         var trailTick = 0
         var frame = 0
+        /// Effects shader attributes last set on the node, and their reusable value objects.
+        var attributeCache: [String: SIMD4<Float>] = [:]
+        var attributeValues: [String: SKAttributeValue] = [:]
 
         func clearTrails() {
             for ghost in trailNodes { ghost.removeFromParent() }
@@ -515,6 +672,12 @@ final class DieselRenderer {
     weak var view: SKView?
     var log: ((String) -> Void)?
     private(set) var lastNodeCount = 0
+    /// White texel drawn under the effects shader by solid fills (masked tints, transitions).
+    static let whitePixel: SKTexture = {
+        let texture = SKTexture(data: Data([255, 255, 255, 255]), size: CGSize(width: 1, height: 1))
+        texture.filteringMode = .nearest
+        return texture
+    }()
 
     init(scene: SKScene, textures: DieselTextureCache, glyphs: DieselGlyphCache, movies: DieselMovieManager) {
         self.scene = scene
@@ -527,14 +690,19 @@ final class DieselRenderer {
         if warned.insert(text).inserted { log?(text) }
     }
 
-    /// Maps Diesel BLEND_MODE_* constants (0 disable, 1 normal, 2 add, 3 sub, 4 multiply, 5 screen, 6..20 extended).
-    private static func blendMode(for raw: UInt8) -> SKBlendMode {
+    /// Maps Diesel BLEND_MODE_* constants (0 disable, 1 normal, 2 add, 3 sub, 4 multiply, 5 screen,
+    /// 6 overlay, 7..20 extended). Sources are premultiplied: .multiplyAlpha leaves transparent
+    /// pixels neutral (plain .multiply turns them black) and "disable" writes the source as is.
+    /// Overlay needs the effects shader (it draws around neutral grey); without it, normal.
+    private static func blendMode(for raw: UInt8, shaded: Bool) -> SKBlendMode {
         switch raw {
-        case 0, 1: return .alpha
+        case 0: return .replace
+        case 1: return .alpha
         case 2, 8: return .add
         case 3: return .subtract
-        case 4, 9, 10: return .multiply
+        case 4, 9, 10: return .multiplyAlpha
         case 5, 18: return .screen
+        case 6: return shaded ? .multiplyX2 : .alpha
         default: return .alpha
         }
     }
@@ -555,15 +723,6 @@ final class DieselRenderer {
         withUnsafeBytes(of: item.fx) { $0.load(fromByteOffset: index.rawValue * MemoryLayout<Float>.stride, as: Float.self) }
     }
 
-    private func needsShader(_ item: DSLDrawItem, hasRule: Bool, hasMask: Bool) -> Bool {
-        if hasMask || (hasRule && item.ruleProgress < 1) { return true }
-        if item.uvOffsetX != 0 || item.uvOffsetY != 0 { return true }
-        let colorFx: [DSLFx] = [.blur, .monochrome, .sepia, .negaposi, .brightness, .saturation, .hue, .glow,
-                                .balanceR, .balanceG, .balanceB, .levelLow, .levelHigh, .levelGamma, .shading,
-                                .rippleAmp, .rasterAmp, .lens, .radialBlur, .dirBlur]
-        return colorFx.contains { DieselRenderer.fx(item, $0) != 0 }
-    }
-
     /// Nearly invisible items (the first frames of an alpha fade-in or of a rule transition) may
     /// wait a frame or two for a background decode instead of blocking the main thread; clearly
     /// visible ones decode synchronously so they never pop in late.
@@ -571,92 +730,237 @@ final class DieselRenderer {
         item.a < 0.1 || (item.rule >= 0 && item.ruleProgress < 0.1)
     }
 
-    /// Returns false while the rule or mask image is still decoding in the background: drawing
-    /// the sprite without it would flash it fully visible, so the caller hides it for that frame.
-    private func applyShader(_ node: SKSpriteNode, item: DSLDrawItem, unitRect: CGRect, texturePixels: CGSize,
-                             content: CGRect, srcSize: CGSize, engine: DSLEngine) -> Bool {
-        let urgent = !Self.canWaitForTextures(item)
-        let ruleKey = item.rule >= 0 ? engine.string(at: item.rule) : ""
-        let maskKey = item.mask >= 0 ? engine.string(at: item.mask) : ""
-        let rule = ruleKey.isEmpty || item.ruleProgress >= 1 ? nil : textures.image(ruleKey, urgent: urgent)?.texture
-        let mask = maskKey.isEmpty ? nil : textures.image(maskKey, urgent: urgent)?.texture
-        if (rule == nil && !ruleKey.isEmpty && item.ruleProgress < 1 && textures.isPending(ruleKey))
-            || (mask == nil && !maskKey.isEmpty && textures.isPending(maskKey)) {
-            return false
-        }
-        let map = item.displacementMap >= 0 && Self.fx(item, .displacement) != 0
-            ? textures.image(engine.string(at: item.displacementMap), urgent: urgent) : nil
-        guard map != nil || needsShader(item, hasRule: rule != nil, hasMask: mask != nil) else {
-            node.shader = nil
-            return true
-        }
-        node.shader = shaders.shader(rule: rule, mask: mask, map: map?.texture)
+    /// Folds the linear colour effects into one affine matrix (rgb' = m * rgb + t), in the order
+    /// the effects apply: hue, saturation, monochrome, sepia, negaposi, balance and brightness,
+    /// shading tint, glow. Nil when they leave colours unchanged.
+    private static func colorMatrix(_ item: DSLDrawItem, shadeTint: SIMD3<Float>?) -> (m: simd_float3x3, t: SIMD3<Float>)? {
         let f = { (i: DSLFx) in DieselRenderer.fx(item, i) }
-        let srcW = Float(max(srcSize.width, 1))
-        let srcH = Float(max(srcSize.height, 1))
-        let fullW = max(item.srcW, srcW)
-        let fullH = max(item.srcH, srcH)
-        let blur = f(.blur)
+        let hue = f(.hue), sat = f(.saturation), mono = f(.monochrome), sepia = f(.sepia), nega = f(.negaposi)
+        let glow = f(.glow)
+        let add = SIMD3<Float>(f(.balanceR), f(.balanceG), f(.balanceB)) + SIMD3<Float>(repeating: f(.brightness))
+        guard hue != 0 || sat != 0 || mono != 0 || sepia != 0 || nega != 0 || glow != 0
+                || add != SIMD3<Float>(repeating: 0) || shadeTint != nil else { return nil }
+        let identity = matrix_identity_float3x3
+        let lumaRow = SIMD3<Float>(0.299, 0.587, 0.114)
+        let luma = simd_float3x3(rows: [lumaRow, lumaRow, lumaRow])
+        var m = identity
+        var t = SIMD3<Float>(repeating: 0)
+        func then(_ next: simd_float3x3, _ offset: SIMD3<Float> = SIMD3<Float>(repeating: 0)) {
+            m = next * m
+            t = next * t + offset
+        }
+        if hue != 0 {
+            let angle = hue * 2 * Float.pi  // turns
+            let c = cos(angle), s = sin(angle)
+            let toYIQ = simd_float3x3(rows: [lumaRow, SIMD3<Float>(0.596, -0.274, -0.322),
+                                             SIMD3<Float>(0.211, -0.523, 0.312)])
+            let rotate = simd_float3x3(rows: [SIMD3<Float>(1, 0, 0), SIMD3<Float>(0, c, -s), SIMD3<Float>(0, s, c)])
+            let toRGB = simd_float3x3(rows: [SIMD3<Float>(1, 0.956, 0.621), SIMD3<Float>(1, -0.272, -0.647),
+                                             SIMD3<Float>(1, -1.106, 1.703)])
+            then(toRGB * rotate * toYIQ)
+        }
+        if sat != 0 {
+            let k = 1 + sat
+            then(k * identity + (1 - k) * luma)
+        }
+        if mono != 0 {
+            let cb = f(.monoCb), cr = f(.monoCr)
+            let tone = SIMD3<Float>(1.402 * cr, -0.344136 * cb - 0.714136 * cr, 1.772 * cb)
+            then((1 - mono) * identity + mono * luma, mono * tone)
+        }
+        if sepia != 0 {
+            let tone = simd_float3x3(rows: [SIMD3<Float>(0.393, 0.769, 0.189), SIMD3<Float>(0.349, 0.686, 0.168),
+                                            SIMD3<Float>(0.272, 0.534, 0.131)])
+            then((1 - sepia) * identity + sepia * tone)
+        }
+        if nega != 0 {
+            then((1 - 2 * nega) * identity, SIMD3<Float>(repeating: nega))
+        }
+        if add != SIMD3<Float>(repeating: 0) {
+            then(identity, add)
+        }
+        if let shadeTint {
+            then(simd_float3x3(diagonal: shadeTint))
+        }
+        if glow != 0 {
+            then((1 + glow) * identity)
+        }
+        return (m, t)
+    }
+
+    /// Affine map from the item's shape space (its source rectangle as a unit square, y up) to
+    /// the mask texture's UV. A mask sprite (`maskHasTransform`) maps through the canvas: the
+    /// item's own transform, then the inverse of the mask sprite's, then the mask image (y up),
+    /// then its stored (possibly trimmed) pixels. A mask image without a sprite covers the
+    /// source rectangle. Nil when the mask sprite is collapsed (nothing shows through).
+    private static func maskMapping(_ item: DSLDrawItem, maskCrop: CGRect) -> CGAffineTransform? {
+        let crop = maskCrop.width > 0 && maskCrop.height > 0 ? maskCrop : CGRect(x: 0, y: 0, width: 1, height: 1)
+        let toTexture = CGAffineTransform(translationX: -crop.minX, y: -crop.minY)
+            .concatenating(CGAffineTransform(scaleX: 1 / crop.width, y: 1 / crop.height))
+        guard item.maskHasTransform != 0 else { return toTexture }
+        let maskScaleX = CGFloat(item.maskScaleX), maskScaleY = CGFloat(item.maskScaleY)
+        let maskW = CGFloat(item.maskW), maskH = CGFloat(item.maskH)
+        guard abs(maskScaleX) > 0.000001, abs(maskScaleY) > 0.000001, maskW > 0, maskH > 0,
+              maskScaleX.isFinite, maskScaleY.isFinite else { return nil }
+        let w = CGFloat(item.w), h = CGFloat(item.h)
+        let toCanvas = CGAffineTransform(a: w, b: 0, c: 0, d: -h, tx: CGFloat(item.x), ty: CGFloat(item.y) + h)
+        let pivot = CGPoint(x: CGFloat(item.pivotX), y: CGFloat(item.pivotY))
+        // Canvas y points down, so a positive (clockwise) rotation is a plain rotation matrix here.
+        let itemTransform = CGAffineTransform(translationX: -pivot.x, y: -pivot.y)
+            .concatenating(CGAffineTransform(scaleX: CGFloat(item.scaleX), y: CGFloat(item.scaleY)))
+            .concatenating(CGAffineTransform(rotationAngle: CGFloat(item.rotation) * .pi / 180))
+            .concatenating(CGAffineTransform(translationX: pivot.x, y: pivot.y))
+        let maskPivot = CGPoint(x: CGFloat(item.maskPivotX), y: CGFloat(item.maskPivotY))
+        let intoMask = CGAffineTransform(translationX: -maskPivot.x, y: -maskPivot.y)
+            .concatenating(CGAffineTransform(rotationAngle: -CGFloat(item.maskRotation) * .pi / 180))
+            .concatenating(CGAffineTransform(scaleX: 1 / maskScaleX, y: 1 / maskScaleY))
+            .concatenating(CGAffineTransform(translationX: maskPivot.x, y: maskPivot.y))
+        let toMaskImage = CGAffineTransform(translationX: -CGFloat(item.maskX), y: -CGFloat(item.maskY))
+            .concatenating(CGAffineTransform(scaleX: 1 / maskW, y: -1 / maskH))
+            .concatenating(CGAffineTransform(translationX: 0, y: 1))
+        return toCanvas.concatenating(itemTransform).concatenating(intoMask)
+            .concatenating(toMaskImage).concatenating(toTexture)
+    }
+
+    private enum ShaderResult {
+        case plain    // no effect: SpriteKit's own colour, alpha and blending draw the node
+        case shaded   // effects shader set: colour and alpha travel in the attributes
+        case waiting  // a rule or mask image is still decoding: hide the node this frame
+        case hidden   // nothing shows through the mask
+    }
+
+    /// Sets a shader attribute only when its value changed, reusing the node's value object.
+    private func setAttribute(_ state: NodeState, _ name: String, _ value: SIMD4<Float>) {
+        if state.attributeCache[name] == value { return }
+        state.attributeCache[name] = value
+        let object: SKAttributeValue
+        if let existing = state.attributeValues[name] {
+            object = existing
+            object.vectorFloat4Value = value
+        } else {
+            object = SKAttributeValue(vectorFloat4: value)
+            state.attributeValues[name] = object
+        }
+        state.node.setValue(object, forAttribute: name)
+    }
+
+    /// Chooses the effects shader variant for `item` and fills its attributes. `unitRect`: the
+    /// drawn texture sub-rectangle; `content`: the drawn part of the source rectangle (shape units).
+    private func applyShader(_ state: NodeState, item: DSLDrawItem, unitRect: CGRect, content: CGRect,
+                             engine: DSLEngine) -> ShaderResult {
+        let node = state.node
+        if item.maskHasTransform != 0 && !(item.maskAlpha > 0) { return .hidden }
+        let urgent = !Self.canWaitForTextures(item)
+        let ruleKey = item.rule >= 0 && item.ruleProgress < 1 ? engine.string(at: item.rule) : ""
+        let maskKey = item.mask >= 0 ? engine.string(at: item.mask) : ""
+        let rule = ruleKey.isEmpty ? nil : textures.image(ruleKey, urgent: urgent)
+        let mask = maskKey.isEmpty ? nil : textures.image(maskKey, urgent: urgent)
+        if (rule == nil && !ruleKey.isEmpty && textures.isPending(ruleKey))
+            || (mask == nil && !maskKey.isEmpty && textures.isPending(maskKey)) {
+            return .waiting
+        }
+        let f = { (i: DSLFx) in DieselRenderer.fx(item, i) }
+        let displacement = f(.displacement)
+        let map = item.displacementMap >= 0 && displacement != 0
+            ? textures.image(engine.string(at: item.displacementMap), urgent: urgent) : nil
+        // Shading tints when only a colour is given; with a level or density it blurs instead.
         let shadePower = f(.shading)
         let shadeLevel = f(.shadeLevel)
         let shadeDensity = f(.shadeDensity)
-        let shadeIsTint = (f(.shadeR) > 0 || f(.shadeG) > 0 || f(.shadeB) > 0) && shadeLevel == 0 && shadeDensity == 0
-        let shadeBlurPx: Float
+        let shadeRGB = SIMD3<Float>(f(.shadeR), f(.shadeG), f(.shadeB))
+        let shadeIsTint = (shadeRGB.x > 0 || shadeRGB.y > 0 || shadeRGB.z > 0) && shadeLevel == 0 && shadeDensity == 0
+        var blurPx = max(0, f(.blur))
         if !shadeIsTint && shadePower > 0 {
-            let lvl = max(1.0, shadeLevel)
-            let dens = shadeDensity > 0 ? shadeDensity : 0.1
-            shadeBlurPx = min(18.0, max(1.5, (1.5 + lvl * 2.0) * (0.5 + dens * 6.0))) * shadePower
-        } else {
-            shadeBlurPx = 0
+            let level = max(1.0, shadeLevel)
+            let density = shadeDensity > 0 ? shadeDensity : 0.1
+            blurPx = max(blurPx, min(18.0, max(1.5, (1.5 + level * 2.0) * (0.5 + density * 6.0))) * shadePower)
         }
-        let effectiveBlur = max(blur, shadeBlurPx)
-        let texW = Float(max(texturePixels.width, 1))
-        let texH = Float(max(texturePixels.height, 1))
-        let angle = f(.dirAngle) * Float.pi / 180
-        let distance = f(.dirBlur)
-        let strength = f(.displacement)
-        let mapRect = map?.unitCrop ?? CGRect(x: 0, y: 0, width: 1, height: 1)
-        let rawRipple = f(.rippleAmp)
-        let rippleAmp = abs(rawRipple) > 1.0 ? rawRipple / srcW : rawRipple * 0.1
-        let hasRippleCenter = f(.rippleX) != 0 || f(.rippleY) != 0
-        let rippleCenterU = hasRippleCenter ? f(.rippleX) / fullW : 0.5
-        let rippleCenterV = hasRippleCenter ? 1.0 - f(.rippleY) / fullH : 0.5
-        let rawRaster = f(.rasterAmp)
-        let rasterAmp = abs(rawRaster) > 1.0 ? rawRaster / srcW : rawRaster * 0.25
-        let rasterRad = f(.rasterRotate) * Float.pi / 180
-        let lensRadius = f(.lensRadius)
-        let lensAttr: SIMD4<Float>
-        if lensRadius > 0 {
-            lensAttr = SIMD4(f(.lensX) / fullW, 1.0 - f(.lensY) / fullH,
-                             max(lensRadius / fullW, 0.001), max(lensRadius / fullH, 0.001))
-        } else {
-            lensAttr = SIMD4(0.5, 0.5, 0, 0)
+        let one = SIMD3<Float>(repeating: 1)
+        let shadeTint: SIMD3<Float>? = shadeIsTint && shadePower != 0 ? one + (shadeRGB - one) * shadePower : nil
+        let colors = Self.colorMatrix(item, shadeTint: shadeTint)
+        let levelLow = f(.levelLow), levelHigh = f(.levelHigh), levelGamma = f(.levelGamma)
+        let levels = levelLow != 0 || (levelHigh > 0 && levelHigh != 1) || (levelGamma > 0 && levelGamma != 1)
+        let lens = f(.lens), radial = f(.radialBlur), dirDistance = f(.dirBlur)
+        let rippleAmp = f(.rippleAmp), rasterAmp = f(.rasterAmp)
+
+        var variant = DieselShaderVariant()
+        variant.rule = rule != nil
+        variant.scroll = item.uvOffsetX != 0 || item.uvOffsetY != 0
+        variant.misc = variant.rule || variant.scroll
+        variant.color = colors != nil
+        variant.mask = mask != nil
+        variant.map = map != nil
+        variant.wave = rippleAmp != 0 || rasterAmp != 0
+        variant.rare = lens != 0 || radial != 0 || dirDistance != 0 || levels
+        variant.overlay = item.blend == 6
+        if variant.attributeCount > DieselShaderCache.maxAttributes, variant.rare {
+            variant.rare = false
+            warnOnce("Lente, desenfoque radial o direccional y niveles omitidos: demasiados efectos a la vez.")
         }
-        let values: [(String, SIMD4<Float>)] = [
-            ("a_content", SIMD4(Float(content.minX), Float(content.minY), Float(content.width), Float(content.height))),
-            ("a_mapRect", SIMD4(Float(mapRect.minX), Float(mapRect.minY), Float(mapRect.width), Float(mapRect.height))),
-            ("a_warp", SIMD4(f(.lens), f(.radialBlur), distance * cos(angle) / srcW, -distance * sin(angle) / srcH)),
-            ("a_sampling", SIMD4(0.5 / texW, 0.5 / texH, strength / srcW, -strength / srcH)),
-            ("a_rect", SIMD4(Float(unitRect.minX), Float(unitRect.minY), Float(unitRect.width), Float(unitRect.height))),
-            ("a_tint", SIMD4(item.r, item.g, item.b, item.a)),
-            ("a_fx0", SIMD4(f(.monochrome), f(.sepia), f(.negaposi), f(.brightness))),
-            ("a_fx1", SIMD4(f(.saturation), f(.hue) * .pi / 180, f(.glow), shadePower)),
-            ("a_fx2", SIMD4(f(.balanceR), f(.balanceG), f(.balanceB), f(.levelGamma))),
-            ("a_fx3", SIMD4(f(.levelLow), f(.levelHigh),
-                            effectiveBlur > 0 ? effectiveBlur / 2 / texW : 0,
-                            effectiveBlur > 0 ? effectiveBlur / 2 / texH : 0)),
-            ("a_wave", SIMD4(rippleAmp, f(.rippleFreq), f(.ripplePhase), rasterAmp)),
-            ("a_misc", SIMD4(f(.rasterFreq), f(.rasterPhase), item.uvOffsetX / srcW, -item.uvOffsetY / srcH)),
-            ("a_shade", SIMD4(f(.shadeR), f(.shadeG), f(.shadeB), shadeIsTint ? 1.0 : 0.0)),
-            ("a_rule", SIMD4(item.ruleProgress, item.ruleVague, item.ruleReverse != 0 ? 1 : 0, 0)),
-            ("a_mono", SIMD4(f(.monoCb), f(.monoCr), shadeLevel, shadeDensity)),
-            ("a_lens", lensAttr),
-            ("a_wave2", SIMD4(rippleCenterU, rippleCenterV, cos(rasterRad), sin(rasterRad))),
-        ]
-        for (name, value) in values {
-            node.setValue(SKAttributeValue(vectorFloat4: value), forAttribute: name)
+        if variant.attributeCount > DieselShaderCache.maxAttributes, variant.wave {
+            variant.wave = false
+            warnOnce("Ondas omitidas: demasiados efectos a la vez.")
         }
-        return true
+        if !variant.misc && !variant.color && !variant.mask && !variant.map && !variant.wave && !variant.rare
+            && !variant.overlay && blurPx <= 0 {
+            if node.shader != nil { node.shader = nil }
+            return .plain
+        }
+
+        var maskRows = (SIMD4<Float>(repeating: 0), SIMD4<Float>(repeating: 0))
+        if let mask {
+            guard let mapping = Self.maskMapping(item, maskCrop: mask.unitCrop) else { return .hidden }
+            let alpha = item.maskHasTransform != 0 ? min(1, max(0, item.maskAlpha)) : 1
+            let code = alpha + (item.maskDiffuseOnly != 0 ? 2 : 0)
+            maskRows = (SIMD4<Float>(Float(mapping.a), Float(mapping.c), Float(mapping.tx), code),
+                        SIMD4<Float>(Float(mapping.b), Float(mapping.d), Float(mapping.ty), 0))
+        }
+        let shader = shaders.shader(variant, rule: rule, mask: mask?.texture, map: map)
+        if node.shader !== shader { node.shader = shader }
+
+        let srcW = item.srcW > 0 ? item.srcW : max(item.w, 1)
+        let srcH = item.srcH > 0 ? item.srcH : max(item.h, 1)
+        setAttribute(state, "a_rect", SIMD4<Float>(Float(unitRect.minX), Float(unitRect.minY),
+                                                   Float(unitRect.width), Float(unitRect.height)))
+        setAttribute(state, "a_content", SIMD4<Float>(Float(content.minX), Float(content.minY),
+                                                      Float(content.width), Float(content.height)))
+        setAttribute(state, "a_tint", SIMD4<Float>(item.r, item.g, item.b, item.a))
+        setAttribute(state, "a_aux", SIMD4<Float>(1 / srcW, 1 / srcH, blurPx, displacement))
+        if variant.misc {
+            let vague = max(0, item.ruleVague)
+            setAttribute(state, "a_misc", SIMD4<Float>(item.ruleProgress, item.ruleReverse != 0 ? -1 - vague : vague,
+                                                       item.uvOffsetX / srcW, -item.uvOffsetY / srcH))
+        }
+        if let colors {
+            let rows = colors.m.transpose
+            setAttribute(state, "a_col0", SIMD4<Float>(rows[0].x, rows[0].y, rows[0].z, colors.t.x))
+            setAttribute(state, "a_col1", SIMD4<Float>(rows[1].x, rows[1].y, rows[1].z, colors.t.y))
+            setAttribute(state, "a_col2", SIMD4<Float>(rows[2].x, rows[2].y, rows[2].z, colors.t.z))
+        }
+        if variant.mask {
+            setAttribute(state, "a_msk0", maskRows.0)
+            setAttribute(state, "a_msk1", maskRows.1)
+        }
+        if variant.wave {
+            let hasCenter = f(.rippleX) != 0 || f(.rippleY) != 0
+            let rasterRadians = f(.rasterRotate) * Float.pi / 180
+            setAttribute(state, "a_wav0", SIMD4<Float>(rippleAmp, f(.rippleFreq), f(.ripplePhase),
+                                                       hasCenter ? f(.rippleX) / srcW : 0.5))
+            setAttribute(state, "a_wav1", SIMD4<Float>(hasCenter ? 1 - f(.rippleY) / srcH : 0.5,
+                                                       rasterAmp, f(.rasterFreq), f(.rasterPhase)))
+            setAttribute(state, "a_wav2", SIMD4<Float>(cos(rasterRadians), sin(rasterRadians), 0, 0))
+        }
+        if variant.rare {
+            let angle = f(.dirAngle) * Float.pi / 180
+            let lensRadius = f(.lensRadius)
+            setAttribute(state, "a_rar0", SIMD4<Float>(lens, radial, dirDistance * cos(angle), -dirDistance * sin(angle)))
+            setAttribute(state, "a_rar1", lensRadius > 0
+                ? SIMD4<Float>(f(.lensX) / srcW, 1 - f(.lensY) / srcH, max(lensRadius / srcW, 0.001),
+                               max(lensRadius / srcH, 0.001))
+                : SIMD4<Float>(0.5, 0.5, 0, 0))
+            setAttribute(state, "a_rar2", SIMD4<Float>(levelLow, levelHigh, levelGamma, 0))
+        }
+        return .shaded
     }
 
     /// Applies 4-corner quad warp (`moveVertex`) via SpriteKit's SKWarpGeometryGrid.
@@ -952,23 +1256,40 @@ final class DieselRenderer {
             let node = state.node
             attach(node, to: container)
             node.isHidden = false
-            node.blendMode = DieselRenderer.blendMode(for: item.blend)
             var dest = CGRect(x: CGFloat(item.x), y: CGFloat(item.y), width: CGFloat(item.w), height: CGFloat(item.h))
+            var shaded = false
             switch item.kind {
             case DSLDrawKind.color.rawValue:
-                node.texture = nil
-                node.shader = nil
+                // Solid fills run the effects shader on a white pixel when masked (tints through
+                // a stencil), in a rule transition or with colour effects.
                 state.source = nil
-                node.color = UIColor(red: CGFloat(item.r), green: CGFloat(item.g), blue: CGFloat(item.b), alpha: 1)
-                node.colorBlendFactor = 1
-                node.alpha = CGFloat(item.a)
+                state.textureRect = .null
                 place(node, dest: dest, item: item, z: z, height: height)
                 applyVertexWarp(state, item: item, destSize: dest.size)
+                let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+                switch applyShader(state, item: item, unitRect: unit, content: unit, engine: engine) {
+                case .waiting, .hidden:
+                    for ghost in state.trailNodes { ghost.isHidden = true }
+                    node.isHidden = true
+                    continue
+                case .shaded:
+                    if node.texture !== Self.whitePixel { node.texture = Self.whitePixel }
+                    node.colorBlendFactor = 0
+                    node.alpha = 1
+                    shaded = true
+                case .plain:
+                    if node.texture != nil { node.texture = nil }
+                    node.color = UIColor(red: CGFloat(item.r), green: CGFloat(item.g), blue: CGFloat(item.b), alpha: 1)
+                    node.colorBlendFactor = 1
+                    node.alpha = CGFloat(item.a)
+                }
+                node.blendMode = DieselRenderer.blendMode(for: item.blend, shaded: shaded)
                 updateTrails(state, item: item, dest: dest, container: container, z: z, height: height)
             case DSLDrawKind.glyph.rawValue:
                 let font = item.texture >= 0 ? engine.string(at: item.texture) : ""
                 let text = engine.string(at: item.text)
-                guard let bitmap = glyphs.texture(font: font, size: item.fontSize, text: text, box: dest.size) else {
+                guard let bitmap = glyphs.texture(font: font, size: item.fontSize, text: text, box: dest.size,
+                                                  italic: item.italic != 0) else {
                     node.isHidden = true
                     continue
                 }
@@ -976,6 +1297,7 @@ final class DieselRenderer {
                 dest = bitmap.rect.offsetBy(dx: dest.minX, dy: dest.minY)
                 node.shader = nil
                 state.source = nil
+                node.blendMode = DieselRenderer.blendMode(for: item.blend, shaded: false)
                 node.color = UIColor(red: CGFloat(item.r), green: CGFloat(item.g), blue: CGFloat(item.b), alpha: 1)
                 node.colorBlendFactor = 1
                 node.alpha = CGFloat(item.a)
@@ -1028,20 +1350,21 @@ final class DieselRenderer {
                 let tinted = item.r != 1 || item.g != 1 || item.b != 1
                 let content = CGRect(x: (visible.minX - src.minX) / src.width, y: 1 - (visible.maxY - src.minY) / src.height,
                                      width: visible.width / src.width, height: visible.height / src.height)
-                guard applyShader(node, item: item, unitRect: unit, texturePixels: image.pixelSize,
-                                  content: content, srcSize: visible.size, engine: engine) else {
+                switch applyShader(state, item: item, unitRect: unit, content: content, engine: engine) {
+                case .waiting, .hidden:
                     for ghost in state.trailNodes { ghost.isHidden = true }
-                    node.isHidden = true  // rule / mask still decoding: shown once it is ready
+                    node.isHidden = true  // rule / mask still decoding (shown once ready), or masked out
                     continue
-                }
-                if node.shader != nil {
+                case .shaded:
                     node.colorBlendFactor = 0
                     node.alpha = 1
-                } else {
+                    shaded = true
+                case .plain:
                     node.color = UIColor(red: CGFloat(item.r), green: CGFloat(item.g), blue: CGFloat(item.b), alpha: 1)
                     node.colorBlendFactor = tinted ? 1 : 0
                     node.alpha = CGFloat(item.a)
                 }
+                node.blendMode = DieselRenderer.blendMode(for: item.blend, shaded: shaded)
                 updateTrails(state, item: item, dest: dest, container: container, z: z, height: height)
             }
         }

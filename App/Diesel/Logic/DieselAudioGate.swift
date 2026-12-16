@@ -47,8 +47,21 @@ public struct DieselAudioGate {
         interrupted = false
     }
 
+    /// Transient audio engine start failure (e.g. sample rate unavailable mid-route change):
+    /// schedules the same rate-limited session reclaim without requiring manual user resume.
+    public mutating func transientStartFailed() {
+        interrupted = true
+        serial &+= 1
+    }
+
     public mutating func waitForUser() {
         awaitingUser = true
+    }
+
+    /// Converts normalized RMS amplitude (0..1) into 16-bit PCM scale (0..32767) expected by lip-sync scripts.
+    public static func pulseLevel(forAmplitude amplitude: Float) -> Float {
+        guard amplitude.isFinite, amplitude > 0 else { return 0 }
+        return min(1, amplitude) * 32767.0
     }
 
     /// "Reanudar audio", "Silencio" turned off, or a session shutdown.

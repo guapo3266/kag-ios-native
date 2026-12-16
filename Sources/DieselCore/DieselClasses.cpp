@@ -108,6 +108,13 @@ void parseVertexOrColor(const Args &a, int startIdx, float rgba[4], double &time
         return;
     }
     a.color(startIdx, rgba);
+    if (a.kind(startIdx) == OT_FLOAT) {
+        // Separate numbers: (r, g, b) or (r, g, b, a[, time[, accel]]). Three numbers carry no time.
+        const int n = a.count() - startIdx;
+        timeMs = n >= 5 ? a.num(startIdx + 4) : 0;
+        accel = n >= 6 ? a.num(startIdx + 5) : 0;
+        return;
+    }
     timeMs = a.num(startIdx + 1);
     accel = a.num(startIdx + 2);
 }
@@ -169,7 +176,7 @@ std::vector<MethodDef> rendererMethods() {
                DObject *parent = a.kind(0) == OT_STRING ? D(v)->findNamedObject(a.str(0)) : objectAt(v, 2);
                s->link(dynamic_cast<Renderable *>(parent)); return 0;),
         METHOD("setPosition", SELF(Renderable); float x = s->x, y = s->y; a.vec2(0, x, y); s->moveTw.active = false;
-               s->x = x; s->y = y; return 0;),
+               s->pathTw.active = false; s->x = x; s->y = y; return 0;),
         METHOD("getPosition", SELF(Renderable); return retVec2(v, s->x, s->y);),
         METHOD("setX", SELF(Renderable); s->x = a.num(0); return 0;),
         METHOD("setY", SELF(Renderable); s->y = a.num(0); return 0;),
@@ -266,7 +273,11 @@ std::vector<MethodDef> rendererMethods() {
         METHOD("setDither", SELF(Renderable); (void)s; return 0;),
         // 2D effects: value first, optional time and acceleration.
         METHOD("setBlur", SELF(Renderable);
-               if (a.count() < 5) effect(s, a, FX_BLUR);
+               if (a.count() < 5) {
+                   effect(s, a, FX_BLUR);
+                   // setBlur(false) / setBlur(0) also ends the motion trail started by the long form.
+                   if (a.num(0) == 0) s->fx[FX_TRAIL_COUNT] = 0;
+               }
                else {
                    s->fx[FX_TRAIL_COUNT] = a.flag(0) ? static_cast<float>(std::clamp(a.integer(1), 0, 32)) : 0;
                    s->fx[FX_TRAIL_ALPHA] = std::clamp(a.num(2), 0.0f, 1.0f);
@@ -436,9 +447,10 @@ std::vector<MethodDef> rendererMethods() {
         METHOD("isAction", SELF(Renderable); return retBool(v, s->moveTw.active || s->fadeTw.active || s->scaleTw.active ||
                                                                  s->rotateTw.active || s->shakeTw.active || s->pathTw.active ||
                                                                  s->colorTw.active || s->scrollTw.active);),
+        // Stopping an action lands it on its final value (a finished timer alone would freeze mid-way).
         METHOD("stopAction", SELF(Renderable); for (Tween *t : {&s->moveTw, &s->fadeTw, &s->scaleTw, &s->rotateTw, &s->colorTw,
-                                                                 &s->scrollTw, &s->pathTw}) { if (t->active) { float val[4]; t->finish();
-                                                                 (void)val; } } s->shakeTw.active = false; s->shakeOffX = s->shakeOffY = 0;
+                                                                 &s->scrollTw, &s->pathTw}) { if (t->active) { s->seekTween(*t, t->duration);
+                                                                 t->finish(); } } s->shakeTw.active = false; s->shakeOffX = s->shakeOffY = 0;
                return 0;),
     };
 }
@@ -587,10 +599,12 @@ std::vector<MethodDef> spriteMethods() {
                        for (const char *ext : {".png", ".webp", ".bmp", ".jpg"}) { e = D(v)->archive().find(s->rule + ext); if (e) break; }
                        if (e) s->rule = e->key; }
                    double time = a.num(4, 500);
-                   s->ruleReverse = dstA < srcA;
+                   // The progress already runs src -> dst. A rule image is swept backwards when the
+                   // coverage falls; without a rule the progress is the alpha itself, never inverted.
+                   s->ruleReverse = !s->rule.empty() && dstA < srcA;
                    s->transitionProgress = srcA;
-                   if (time <= 0) { s->transitionTw.active = false; s->transitionProgress = dstA; s->alpha = dstA; }
-                   else { s->transitionTw.start(1, &srcA, &dstA, time, 0); }
+                   if (time <= 0) { s->transitionTw = {}; s->transitionProgress = dstA; }
+                   else { s->transitionTw.start(1, &srcA, &dstA, time, a.num(5)); }
                    return 0;
                }
                int t0 = a.kind(0) == OT_STRING ? 1 : 0; int r0 = t0 ? 0 : 1;
@@ -600,8 +614,8 @@ std::vector<MethodDef> spriteMethods() {
                    if (e) s->rule = e->key; }
                s->ruleVague = std::max(0.0f, std::min(1.0f, a.num(2) > 1 ? a.num(2) / 255.0f : a.num(2)));
                s->ruleReverse = a.flag(3, false); float z = 0, o = 1; double time = a.num(t0, 500);
-               s->transitionProgress = 0; s->transitionTw.start(1, &z, &o, time, a.num(4));
-               if (time <= 0) s->transitionProgress = 1; return 0;),
+               if (time <= 0) { s->transitionTw = {}; s->transitionProgress = 1; return 0; }
+               s->transitionProgress = 0; s->transitionTw.start(1, &z, &o, time, a.num(4)); return 0;),
         METHOD("isTransition", SELF(SpriteObj); return retBool(v, s->transitionTw.active);),
         METHOD("isTransitioning", SELF(SpriteObj); return retBool(v, s->transitionTw.active);),
         METHOD("isCaptureEnabled", SELF(SpriteObj); return retBool(v, s->capture);),
@@ -751,7 +765,10 @@ std::vector<MethodDef> textMethods() {
                parseVertexOrColor(a, 1, c, t, acc);
                s->charColors[a.integer(0)] = std::vector<float>(c, c + 4); s->dirty = true; return 0;),
         METHOD("setRubyColor", SELF(TextObj); float c[4] = {s->rubyR, s->rubyG, s->rubyB, s->rubyA}; double t = 0; float acc = 0;
-               parseVertexOrColor(a, a.count() >= 5 ? 1 : 0, c, t, acc);
+               // Framework form: (index, vertex, r, g, b, time, tempo). Without the leading index the
+               // colour starts at 0; reading it from 1 would take a duration as the alpha.
+               parseVertexOrColor(a, (a.count() >= 7 || (a.count() >= 5 && a.kind(1) == OT_INTEGER &&
+                                                          a.integer(1) >= -1 && a.integer(1) <= 4)) ? 1 : 0, c, t, acc);
                s->rubyR = c[0]; s->rubyG = c[1]; s->rubyB = c[2]; s->rubyA = c[3]; s->dirty = true; return 0;),
         METHOD("setShadowColor", SELF(TextObj); float c[4] = {s->shadowR, s->shadowG, s->shadowB, s->shadowA}; double t = 0; float acc = 0;
                parseVertexOrColor(a, 0, c, t, acc);
@@ -932,18 +949,23 @@ std::vector<MethodDef> fileMethods() {
         METHOD("isOpened", SELF(FileObj); return retBool(v, s->opened);),
         METHOD("setStringCodePage", SELF(FileObj); s->codePage = a.integer(0, 65001); return 0;),
         METHOD("readString", SELF(FileObj); if (!s->opened) return retNull(v); std::string out;
-               if (a.has(0) && a.integer(0) == 0) {
-                   // Real Diesel: readString(0) reads a NUL-terminated string (newlines preserved).
-                   if (s->pos >= s->data.size()) return retString(v, "");
+               // The argument is the framework's `line` flag: false / 0 reads a NUL-terminated string
+               // (newlines preserved), true / 1 or no argument reads one line. Every mode returns null at
+               // end of file: the framework's load loops read until null.
+               const bool hasMode = a.has(0) && a.kind(0) != OT_NULL;
+               if (hasMode && a.integer(0) == 0) {
+                   if (s->pos >= s->data.size()) return retNull(v);
                    while (s->pos < s->data.size() && s->data[s->pos] != 0) out.push_back(static_cast<char>(s->data[s->pos++]));
                    if (s->pos < s->data.size() && s->data[s->pos] == 0) ++s->pos;
-               } else if (a.has(0) && a.integer(0) > 1) {
+               } else if (hasMode && a.kind(0) == OT_INTEGER && a.integer(0) > 1) {
+                   // Fixed byte count (no framework caller; kept for scripts that pass a length).
+                   if (s->pos >= s->data.size()) return retNull(v);
                    size_t n = static_cast<size_t>(a.integer(0));
                    n = std::min(n, s->data.size() - s->pos);
                    out.assign(reinterpret_cast<const char *>(s->data.data()) + s->pos, n);
                    s->pos += n;
                } else {
-                   // Line mode: readString() or readString(1 / true)
+                   // Line mode: readString(), readString(null) or readString(1 / true)
                    if (s->pos >= s->data.size()) return retNull(v);
                    while (s->pos < s->data.size() && s->data[s->pos] != '\n' && s->data[s->pos] != 0) out.push_back(static_cast<char>(s->data[s->pos++]));
                    if (s->pos < s->data.size()) ++s->pos;
@@ -1178,7 +1200,7 @@ std::vector<MethodDef> appMethods() {
         METHOD("setCursor", Args a(v); D(v)->cursorShape = a.integer(0); return 0;),
         METHOD("getCursor", return retInt(v, D(v)->cursorShape);),
         METHOD("fadeoutScreen", Args a(v); D(v)->startFade(a.has(1) ? normAlpha(a.num(1)) : 1.0f, a.num(0, 500), 0, 0, 0); return 0;),
-        METHOD("fadeinScreen", Args a(v); D(v)->startFade(0, a.num(0, 500), 0, 0, 0); return 0;),
+        METHOD("fadeinScreen", Args a(v); D(v)->startFade(0, a.num(0, 500)); return 0;),  // keeps the fade colour
         METHOD("fadeoutColor", Args a(v);
                if (a.count() >= 4 && (a.kind(0) == OT_INTEGER || a.kind(0) == OT_FLOAT)) {
                    float r = a.num(1), g = a.num(2), b = a.num(3);
@@ -1254,8 +1276,7 @@ std::vector<MethodDef> processMethods() {
                if (fi < 0) return retBool(v, false);
                uint32_t id = D(v)->startTask(v, a.idx(fi), a.idx(fi + 1), a.count() - fi - 1, "SQProcess");
                s->props["task"] = std::to_string(id); return retBool(v, true);),
-        METHOD("setFunction", SELF(GenericObj); if (s->callback._type != OT_NULL) sq_release(v, &s->callback);
-               sq_resetobject(&s->callback); if (a.kind(0) == OT_CLOSURE || a.kind(0) == OT_NATIVECLOSURE) { sq_getstackobj(v, a.idx(0), &s->callback);
+        METHOD("setFunction", SELF(GenericObj); D(v)->releaseObject(s->callback); if (a.kind(0) == OT_CLOSURE || a.kind(0) == OT_NATIVECLOSURE) { sq_getstackobj(v, a.idx(0), &s->callback);
                    sq_addref(v, &s->callback); } return 0;),
         METHOD("stop", SELF(GenericObj); D(v)->killTask(static_cast<uint32_t>(std::atoi(s->props["task"].c_str()))); return 0;),
         METHOD("isRunning", SELF(GenericObj); return retBool(v, D(v)->taskAlive(static_cast<uint32_t>(std::atoi(s->props["task"].c_str()))));),
@@ -1337,12 +1358,19 @@ std::vector<MethodDef> sceneMethods() {
 }
 
 std::vector<MethodDef> desMethods() {
+    // The framework's development helper (run state, files dropped on the window, script log); it
+    // holds no cipher. A packaged game never has a dropped file and always runs.
     return {
-        METHOD("setKey", return 0;),
-        METHOD("encrypt", Args a(v); static bool warned = false; if (!warned) { warned = true;
-                   D(v)->log(LogWarning, "SQDes: cifrado no implementado, los datos pasan sin cambios"); }
-               return retString(v, a.str(0));),
-        METHOD("decrypt", Args a(v); return retString(v, a.str(0));),
+        METHOD("reset", return 0;),
+        METHOD("setRunFileName", return 0;),
+        METHOD("setLatestDroppedFileName", return 0;),
+        METHOD("getLatestDroppedFileName", return retString(v, "");),
+        METHOD("getDroppedFileName", return retString(v, "");),
+        METHOD("isDroppedFile", return retBool(v, false);),
+        METHOD("clearLog", return 0;),
+        METHOD("getRunStates", return retInt(v, 1);),  // SYSTEM_STATES_RUN
+        METHOD("printLogWarning", Args a(v); D(v)->log(LogWarning, "script: " + a.str(0)); return 0;),
+        METHOD("printLogError", Args a(v); D(v)->log(LogError, "script: " + a.str(0)); return 0;),
     };
 }
 

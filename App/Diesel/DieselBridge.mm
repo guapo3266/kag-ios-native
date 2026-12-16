@@ -266,7 +266,7 @@ public:
     std::string toUTF8(const std::string &bytes, int codePage) override {
         if (codePage == 65001 || codePage == 0) return bytes;
         NSStringEncoding enc = NSUTF8StringEncoding;
-        if (codePage == 932) enc = NSShiftJISStringEncoding;
+        if (codePage == 932) enc = CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingDOSJapanese);
         else if (codePage == 1252) enc = NSWindowsCP1252StringEncoding;
         else if (codePage == 936) enc = CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000);
         else if (codePage == 949) enc = CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingDOSKorean);
@@ -356,9 +356,22 @@ public:
         d.blend = src.blend;
         d.filtering = src.filtering;
         d.shadow = src.shadow ? 1 : 0;
+        d.italic = src.italic ? 1 : 0;
         d.texture = [self intern:src.texture];
         d.text = [self intern:src.text];
         d.mask = [self intern:src.mask];
+        d.maskHasTransform = src.maskHasTransform ? 1 : 0;
+        d.maskDiffuseOnly = src.maskDiffuseOnly ? 1 : 0;
+        d.maskX = src.maskX;
+        d.maskY = src.maskY;
+        d.maskW = src.maskW;
+        d.maskH = src.maskH;
+        d.maskPivotX = src.maskPivotX;
+        d.maskPivotY = src.maskPivotY;
+        d.maskScaleX = src.maskScaleX;
+        d.maskScaleY = src.maskScaleY;
+        d.maskRotation = src.maskRotation;
+        d.maskAlpha = src.maskAlpha;
         d.displacementMap = [self intern:src.displacementMap];
         d.rule = [self intern:src.rule];
         d.fontSize = src.fontSize;

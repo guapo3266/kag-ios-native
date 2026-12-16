@@ -21,7 +21,7 @@ enum FxIndex {
     FX_NEGAPOSI,          // 0..1
     FX_BRIGHTNESS,        // -1..1 (added)
     FX_SATURATION,        // -1..1 (0 = unchanged, -1 = grey)
-    FX_HUE,               // degrees
+    FX_HUE,               // normalized hue shift in turns (0..1 = 0..360 degrees)
     FX_GLOW,              // 0..1
     FX_BALANCE_R,         // -1..1 (added per channel)
     FX_BALANCE_G,
@@ -59,9 +59,10 @@ struct DrawItem {
     uint32_t subId = 0;      // glyph / split piece / particle index inside the object (0 = whole)
     uint32_t parentId = 0;   // 0 = screen, otherwise the Group (render target) that contains it
     uint8_t kind = Image;
-    uint8_t blend = 0;       // 0 disable, 1 alpha, 2 add, 3 subtract, 4 multiply, 5 screen
+    uint8_t blend = 1;       // 0 disable, 1 alpha, 2 add, 3 subtract, 4 multiply, 5 screen, 6 overlay
     uint8_t filtering = 1;   // 0 nearest, 1 linear
     bool shadow = false;     // glyph shadow pass
+    bool italic = false;     // glyph italic style (<I>...</I>)
 
     std::string texture;     // SQPAK01 key (Image), font archive key or font name (Glyph)
     std::string text;        // UTF-8 character (Glyph)
@@ -74,7 +75,13 @@ struct DrawItem {
     float r = 1, g = 1, b = 1, a = 1;
     float uvOffsetX = 0, uvOffsetY = 0;            // texture scroll in source pixels
 
-    std::string mask;            // SQPAK01 key of a mask texture (alpha of the mask multiplies)
+    std::string mask;            // SQPAK01 key of a mask texture (alpha or luminance of the mask multiplies)
+    bool maskHasTransform = false; // true when mask comes from an SQSpriteMask with screen-space transform
+    bool maskDiffuseOnly = false;  // true: sample mask alpha silhouette (setDiffuseOnly); false: luminance
+    float maskX = 0, maskY = 0, maskW = 0, maskH = 0;        // mask dest rect (top-left origin, canvas px)
+    float maskPivotX = 0, maskPivotY = 0;                    // mask transform pivot (canvas px)
+    float maskScaleX = 1, maskScaleY = 1, maskRotation = 0;  // mask scale and clockwise degrees
+    float maskAlpha = 1;                                     // mask opacity 0..1
     std::string displacementMap; // SQPAK01 key of a displacement map
     std::string rule;            // transition rule image (empty = cross fade)
     float ruleProgress = 1;      // 0..1

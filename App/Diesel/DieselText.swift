@@ -26,10 +26,13 @@ final class DieselFontRegistry {
     }
 
     static let fallbackName = "HiraginoSans-W3"
+    /// Standard ~12 degree oblique shear when a bundled/CJK font has no true italic face.
+    private static let obliqueMatrix = CGAffineTransform(a: 1, b: 0, c: 0.21255656, d: 1, tx: 0, ty: 0)
 
     private struct FontKey: Hashable {
         let name: String
         let size: Int  // quarter points
+        let italic: Bool
     }
 
     private struct AdvanceKey: Hashable {
@@ -102,18 +105,29 @@ final class DieselFontRegistry {
         return result
     }
 
-    func font(_ name: String, size: Float) -> CTFont {
-        let key = FontKey(name: name, size: Int((size * 4).rounded()))
-        if let font = fonts[key] { return font }
+    func font(_ name: String, size: Float, italic: Bool = false) -> CTFont {
+        let key = FontKey(name: name, size: Int((size * 4).rounded()), italic: italic)
+        if let cached = fonts[key] { return cached }
         let pointSize = CGFloat(max(1, size))
-        let font: CTFont
-        if let descriptor = descriptor(for: name) {
-            font = CTFontCreateWithFontDescriptor(descriptor, pointSize, nil)
-        } else {
-            font = CTFontCreateWithName(DieselFontRegistry.fallbackName as CFString, pointSize, nil)
+        if italic {
+            let upright = font(name, size: size, italic: false)
+            if let trueItalic = CTFontCreateCopyWithSymbolicTraits(upright, pointSize, nil, .traitItalic, .traitItalic) {
+                fonts[key] = trueItalic
+                return trueItalic
+            }
+            var matrix = Self.obliqueMatrix
+            let oblique = CTFontCreateCopyWithAttributes(upright, pointSize, &matrix, nil)
+            fonts[key] = oblique
+            return oblique
         }
-        fonts[key] = font
-        return font
+        let created: CTFont
+        if let descriptor = descriptor(for: name) {
+            created = CTFontCreateWithFontDescriptor(descriptor, pointSize, nil)
+        } else {
+            created = CTFontCreateWithName(DieselFontRegistry.fallbackName as CFString, pointSize, nil)
+        }
+        fonts[key] = created
+        return created
     }
 
     private static func utf16(_ codepoint: UInt32) -> [UniChar] {
@@ -122,22 +136,27 @@ final class DieselFontRegistry {
     }
 
     /// Font that really contains the character (CoreText cascade for missing glyphs).
-    func renderingFont(_ name: String, size: Float, codepoint: UInt32) -> CTFont {
-        let base = font(name, size: size)
+    func renderingFont(_ name: String, size: Float, codepoint: UInt32, italic: Bool = false) -> CTFont {
+        let base = font(name, size: size, italic: italic)
         var chars = DieselFontRegistry.utf16(codepoint)
         var glyphs = [CGGlyph](repeating: 0, count: chars.count)
         if CTFontGetGlyphsForCharacters(base, &chars, &glyphs, chars.count), glyphs.first != 0 {
             return base
         }
         let string = String(utf16CodeUnits: chars, count: chars.count) as CFString
-        return CTFontCreateForString(base, string, CFRange(location: 0, length: chars.count))
+        let cascaded = CTFontCreateForString(base, string, CFRange(location: 0, length: chars.count))
+        if italic && !CTFontGetSymbolicTraits(cascaded).contains(.traitItalic) && CTFontGetMatrix(cascaded).c == 0 {
+            var matrix = Self.obliqueMatrix
+            return CTFontCreateCopyWithAttributes(cascaded, CTFontGetSize(cascaded), &matrix, nil)
+        }
+        return cascaded
     }
 
     func advance(font name: String, size: Float, codepoint: UInt32) -> Float {
-        let fontKey = FontKey(name: name, size: Int((size * 4).rounded()))
+        let fontKey = FontKey(name: name, size: Int((size * 4).rounded()), italic: false)
         let key = AdvanceKey(font: fontKey, codepoint: codepoint)
         if let cached = advances[key] { return cached }
-        let ctFont = renderingFont(name, size: size, codepoint: codepoint)
+        let ctFont = renderingFont(name, size: size, codepoint: codepoint, italic: false)
         var chars = DieselFontRegistry.utf16(codepoint)
         var glyphs = [CGGlyph](repeating: 0, count: chars.count)
         _ = CTFontGetGlyphsForCharacters(ctFont, &chars, &glyphs, chars.count)
@@ -149,9 +168,9 @@ final class DieselFontRegistry {
     }
 
     func lineHeight(font name: String, size: Float) -> Float {
-        let key = FontKey(name: name, size: Int((size * 4).rounded()))
+        let key = FontKey(name: name, size: Int((size * 4).rounded()), italic: false)
         if let cached = lineHeights[key] { return cached }
-        let ctFont = font(name, size: size)
+        let ctFont = font(name, size: size, italic: false)
         let height = Float(CTFontGetAscent(ctFont) + CTFontGetDescent(ctFont) + CTFontGetLeading(ctFont))
         let value = max(height, size * 1.1)
         lineHeights[key] = value
@@ -159,27 +178,32 @@ final class DieselFontRegistry {
     }
 }
 
-/// White glyph bitmaps (one texture per character, font and size) kept in an LRU cache.
+/// White glyph bitmaps (one texture per character, font, size and style) kept in a byte-bounded LRU cache.
 final class DieselGlyphCache {
     struct Bitmap {
         let texture: SKTexture
         // Ink bounds relative to the original top-left cell, in canvas units.
         let rect: CGRect
+        let pixelSize: CGSize
     }
 
     private let fonts: DieselFontRegistry
-    private var textures: [Key: (bitmap: Bitmap, lastUse: Int)] = [:]
+    private var textures: [Key: (bitmap: Bitmap, cost: Int, lastUse: Int)] = [:]
+    private var emptyKeys: Set<Key> = []
+    private var totalBytes = 0
     private var frame = 0
     var renderScale: CGFloat = 2
-    let capacity = 3000
+    let capacity = 1500
+    let budgetBytes = 24 << 20
 
     private struct Key: Hashable {
         let font: String
         let size: Int
         let text: String
+        let italic: Bool
         let scale: Int
-        let width: CGFloat
-        let height: CGFloat
+        let width: Int
+        let height: Int
     }
 
     init(fonts: DieselFontRegistry) {
@@ -190,36 +214,61 @@ final class DieselGlyphCache {
         frame += 1
     }
 
-    func texture(font: String, size: Float, text: String, box: CGSize) -> Bitmap? {
-        guard !text.isEmpty, text != " ", box.width > 0, box.height > 0 else { return nil }
-        let key = Key(font: font, size: Int((size * 4).rounded()), text: text, scale: Int(renderScale * 4),
-                      width: box.width, height: box.height)
+    func texture(font: String, size: Float, text: String, box: CGSize, italic: Bool = false) -> Bitmap? {
+        guard !text.isEmpty,
+              box.width > 0, box.height > 0,
+              box.width.isFinite, box.height.isFinite,
+              !text.unicodeScalars.allSatisfy({ CharacterSet.whitespacesAndNewlines.contains($0) }) else {
+            return nil
+        }
+        let key = Key(font: font, size: Int((size * 4).rounded()), text: text, italic: italic,
+                      scale: Int((renderScale * 4).rounded()),
+                      width: Int((box.width * 4).rounded()), height: Int((box.height * 4).rounded()))
         if var hit = textures[key] {
             hit.lastUse = frame
             textures[key] = hit
             return hit.bitmap
         }
-        guard let texture = render(font: font, size: size, text: text, box: box) else { return nil }
-        textures[key] = (texture, frame)
-        if textures.count > capacity {
-            let cutoff = textures.values.map { $0.lastUse }.sorted()[textures.count / 4]
-            textures = textures.filter { $0.value.lastUse > cutoff || $0.value.lastUse == frame }
+        if emptyKeys.contains(key) { return nil }
+        guard let bitmap = render(font: font, size: size, text: text, box: box, italic: italic) else {
+            if emptyKeys.count >= 512 { emptyKeys.removeAll(keepingCapacity: true) }
+            emptyKeys.insert(key)
+            return nil
         }
-        return texture
+        let cost = Int(bitmap.pixelSize.width * bitmap.pixelSize.height * 4)
+        textures[key] = (bitmap, cost, frame)
+        totalBytes += cost
+        if totalBytes > budgetBytes || textures.count > capacity {
+            evict()
+        }
+        return bitmap
     }
 
-    private func render(font name: String, size: Float, text: String, box: CGSize) -> Bitmap? {
+    private func evict() {
+        let targetBytes = budgetBytes * 3 / 4
+        let targetCount = capacity * 3 / 4
+        for (oldKey, value) in textures.sorted(by: { $0.value.lastUse < $1.value.lastUse }) {
+            if totalBytes <= targetBytes && textures.count <= targetCount { break }
+            if value.lastUse >= frame - 1 { continue }
+            if let removed = textures.removeValue(forKey: oldKey) {
+                totalBytes -= removed.cost
+            }
+        }
+    }
+
+    private func render(font name: String, size: Float, text: String, box: CGSize, italic: Bool) -> Bitmap? {
         let codepoint = text.unicodeScalars.first?.value ?? 0x20
-        let ctFont = fonts.renderingFont(name, size: size, codepoint: codepoint)
-        let scale = max(1, renderScale)
+        let baseFont = fonts.font(name, size: size, italic: false)
+        let ctFont = fonts.renderingFont(name, size: size, codepoint: codepoint, italic: italic)
+        let scale = max(1, min(2, renderScale))
         let attributes: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): ctFont,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): UIColor.white.cgColor,
         ]
         let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
-        let ascent = CTFontGetAscent(ctFont)
-        let descent = CTFontGetDescent(ctFont)
-        // Baseline: the glyph box is the line box DieselCore laid out; centre ascent+descent in it.
+        // Compute baseline from the line's base font so fallback/italic glyphs stay vertically aligned.
+        let ascent = CTFontGetAscent(baseFont)
+        let descent = CTFontGetDescent(baseFont)
         let baseline = (box.height - (ascent + descent)) / 2 + descent
         let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
         let x = (box.width - width) / 2
@@ -229,8 +278,11 @@ final class DieselGlyphCache {
         guard !ink.isEmpty else { return nil }
         let pixels = ink.offsetBy(dx: x, dy: baseline)
             .applying(CGAffineTransform(scaleX: scale, y: scale)).integral.insetBy(dx: -1, dy: -1)
-        let bounds = pixels.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
-        guard let context = CGContext(data: nil, width: Int(pixels.width), height: Int(pixels.height),
+        let pixW = min(max(1, Int(pixels.width)), 1024)
+        let pixH = min(max(1, Int(pixels.height)), 1024)
+        let clampedPixels = CGRect(x: pixels.minX, y: pixels.minY, width: CGFloat(pixW), height: CGFloat(pixH))
+        let bounds = clampedPixels.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+        guard let context = CGContext(data: nil, width: pixW, height: pixH,
                                       bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         context.scaleBy(x: scale, y: scale)
@@ -242,14 +294,25 @@ final class DieselGlyphCache {
         let texture = SKTexture(cgImage: image)
         texture.filteringMode = .linear
         let rect = CGRect(x: bounds.minX, y: box.height - bounds.maxY, width: bounds.width, height: bounds.height)
-        return Bitmap(texture: texture, rect: rect)
+        return Bitmap(texture: texture, rect: rect, pixelSize: CGSize(width: pixW, height: pixH))
     }
 
     func purgeInactive() {
-        textures = textures.filter { $0.value.lastUse == frame }
+        emptyKeys.removeAll()
+        var nextBytes = 0
+        textures = textures.filter { _, value in
+            if value.lastUse == frame {
+                nextBytes += value.cost
+                return true
+            }
+            return false
+        }
+        totalBytes = nextBytes
     }
 
     func removeAll() {
+        emptyKeys.removeAll()
         textures.removeAll()
+        totalBytes = 0
     }
 }

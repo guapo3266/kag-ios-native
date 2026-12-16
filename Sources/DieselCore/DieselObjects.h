@@ -218,6 +218,7 @@ struct Glyph {
     std::string ch;
     float x = 0, y = 0, w = 0, h = 0;  // relative to the text object, top-left of the cell
     bool ruby = false;
+    bool italic = false;
     int order = 0;                     // typing order (ruby glyphs share their base order)
     int slot = 0;                      // typing slot: characters and line breaks each take one
     float typeStart = 0;               // alpha offset while typing (see TextObj typing model)

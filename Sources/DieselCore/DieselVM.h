@@ -178,6 +178,8 @@ public:
     // Objects
     uint32_t registerObject(DObject *o);
     void unregisterObject(DObject *o);
+    /// Releases a Squirrel reference safely (deferred if called during GC sweep).
+    void releaseObject(HSQOBJECT &obj);
     /// Defer collection until the scheduler and serializer have unwound.
     void requestCollection() { collectionPending_ = true; }
     DObject *object(uint32_t id) const;
@@ -219,6 +221,7 @@ public:
     int cursorShape = 0;
     std::string windowTitle_;
     void startFade(float toAlpha, double timeMs, float r, float g, float b);
+    void startFade(float toAlpha, double timeMs);
     bool saveConfig() const;
     bool loadConfig();
 
@@ -282,6 +285,8 @@ private:
     size_t objectsAfterCollection_ = 0;
     unsigned framesSinceCollection_ = 0;
     bool collectionPending_ = false;
+    bool collecting_ = false;
+    std::vector<HSQOBJECT> deferredReleases_;
     std::set<std::string> imported_;
 
     std::vector<DrawItem> drawItems_;

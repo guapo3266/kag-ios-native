@@ -1,12 +1,14 @@
 import AVFoundation
 import Foundation
+import QuartzCore
 import UIKit
 
-/// Sound for Diesel games on AVAudioEngine. Each SQSound is a voice: player → varispeed (pitch /
-/// frequency) → delay (echo) → reverb (preset) → main mixer. Ogg Vorbis is decoded with
-/// stb_vorbis (DSLVorbisDecoder) in small chunks, honouring LOOPSTART/LOOPLENGTH; AAC/MP3/WAV go
-/// through AVAudioFile. Volumes arrive already resolved by DieselCore (fades, type and group
-/// volumes, master volume); this layer only reports position, end of playback and RMS level.
+/// Sound for Diesel games on AVAudioEngine. Each SQSound is a voice:
+/// player → varispeed (pitch / frequency) → [delay → reverb (attached on demand)] → mixer (volume / pan) → main mixer.
+/// Ogg Vorbis is decoded with stb_vorbis (DSLVorbisDecoder) in small stereo chunks, honouring
+/// LOOPSTART/LOOPLENGTH; AAC/MP3/WAV go through AVAudioFile (converted to stereo when needed).
+/// Volumes arrive already resolved by DieselCore (fades, type and group volumes, master volume);
+/// this layer reports position, end of playback, RMS level and 16-bit lip-sync pulse.
 ///
 /// Everything here runs on the main thread except the blocking work done on `loadQueue`:
 /// reading a payload from the archive, opening the decoder / AVAudioFile, creating the voice's
@@ -15,9 +17,11 @@ import UIKit
 /// `DieselAudioGate`, which also reclaims the session when iOS never ends an interruption.
 final class DieselAudioManager {
     private let archive: DSLArchive
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
+    private var engineConfigObserver: NSObjectProtocol?
     private var voices: [UInt32: Voice] = [:]
     private var pendingPaths: [UInt32: String] = [:]
+    private var latestStates: [UInt32: MixSnapshot] = [:]
     /// Voices being opened on `loadQueue`, with the commands received for them meanwhile.
     private var loading: [UInt32: Loading] = [:]
     private let loadQueue = DispatchQueue(label: "diesel.audio.load", qos: .userInitiated)
@@ -31,8 +35,11 @@ final class DieselAudioManager {
     /// Session reactivation runs here, never behind a long decode on `loadQueue`.
     private let sessionQueue = DispatchQueue(label: "diesel.audio.session", qos: .userInitiated)
     var onNeedsResume: (() -> Void)?
+    var onResumed: (() -> Void)?
     private let cacheFolder: URL
     private var preloaded: [String: Data] = [:]
+    private var preloadOrder: [String] = []
+    private var preloadedBytes = 0
     private var preloading: Set<String> = []
     private var preloadGeneration = 0
     private var failedPlays: Set<UInt32> = []
@@ -42,12 +49,41 @@ final class DieselAudioManager {
         didSet { engine.mainMixerNode.outputVolume = muted ? 0 : 1 }
     }
 
-    static let chunkFrames: AVAudioFrameCount = 8192
-    static let chunksAhead = 3
+    static let chunkFrames: AVAudioFrameCount = 4096
+    static let chunksAhead = 4
+    private static let preloadBudget = 32 << 20
 
     private enum Source {
         case vorbis(DSLVorbisDecoder)
         case file(AVAudioFile)
+    }
+
+    private struct MixSnapshot {
+        let volume: Float
+        let pan: Float
+        let rate: Float
+        let loop: Bool
+        let playCount: Int32
+        let loopStartMs: Int32
+        let loopEndMs: Int32
+        let reverbPreset: Int32
+        let echoDelayMs: Float
+        let echoFeedback: Float
+        let echoMix: Float
+
+        init(_ state: DSLMediaState) {
+            volume = state.volume
+            pan = state.pan
+            rate = state.rate
+            loop = state.loop != 0
+            playCount = state.playCount
+            loopStartMs = state.loopStartMs
+            loopEndMs = state.loopEndMs
+            reverbPreset = state.reverbPreset
+            echoDelayMs = state.echoDelayMs
+            echoFeedback = state.echoFeedback
+            echoMix = state.echoMix
+        }
     }
 
     /// A voice whose file is being opened in the background. Commands for it (play, seek, pause,
@@ -62,10 +98,13 @@ final class DieselAudioManager {
         let path: String
         let source: Source
         let format: AVAudioFormat
-        let player = AVAudioPlayerNode()
-        let varispeed = AVAudioUnitVarispeed()
-        let delay = AVAudioUnitDelay()
-        let reverb = AVAudioUnitReverb()
+        var player = AVAudioPlayerNode()
+        var varispeed = AVAudioUnitVarispeed()
+        var delay: AVAudioUnitDelay?
+        var reverb: AVAudioUnitReverb?
+        var mixer = AVAudioMixerNode()
+        var effectsAttached = false
+        var mixApplied = false
         var loop = false
         var loopSettings: (Int32, Int32, Int32)?
         var playing = false
@@ -84,6 +123,19 @@ final class DieselAudioManager {
             self.path = path
             self.source = source
             self.format = format
+            mixer.outputVolume = 0
+        }
+
+        func resetNodes() {
+            player = AVAudioPlayerNode()
+            varispeed = AVAudioUnitVarispeed()
+            delay = nil
+            reverb = nil
+            mixer = AVAudioMixerNode()
+            mixer.outputVolume = 0
+            effectsAttached = false
+            reverbPreset = -2
+            mixApplied = false
         }
 
         var totalFrames: Int64 {
@@ -111,7 +163,7 @@ final class DieselAudioManager {
             }
         }
 
-        /// A Vorbis buffer can span several wraps of a short loop.
+        /// A Vorbis buffer can span several wraps of a short loop. Always returns 2-channel stereo float PCM.
         func read(maxFrames frames: AVAudioFrameCount) -> (AVAudioPCMBuffer, Float)? {
             switch source {
             case .vorbis(let decoder):
@@ -119,18 +171,46 @@ final class DieselAudioManager {
                 guard let buffer = decoder.readBuffer(withFrames: frames, format: format, looping: loop, rms: &rms) else { return nil }
                 return (buffer, rms)
             case .file(let file):
-                guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
+                let fileFormat = file.processingFormat
+                if fileFormat.channelCount == format.channelCount
+                    && fileFormat.commonFormat == .pcmFormatFloat32
+                    && !fileFormat.isInterleaved {
+                    guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
+                    do {
+                        try file.read(into: buffer, frameCount: frames)
+                    } catch {
+                        return nil
+                    }
+                    guard buffer.frameLength > 0 else { return nil }
+                    var sum: Float = 0
+                    if let channel = buffer.floatChannelData?[0] {
+                        for i in 0..<Int(buffer.frameLength) { sum += channel[i] * channel[i] }
+                    }
+                    return (buffer, (sum / Float(buffer.frameLength)).squareRoot())
+                }
+                guard let srcBuffer = AVAudioPCMBuffer(pcmFormat: fileFormat, frameCapacity: frames),
+                      let dstBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
                 do {
-                    try file.read(into: buffer, frameCount: frames)
+                    try file.read(into: srcBuffer, frameCount: frames)
                 } catch {
                     return nil
                 }
-                guard buffer.frameLength > 0 else { return nil }
-                var sum: Float = 0
-                if let channel = buffer.floatChannelData?[0] {
-                    for i in 0..<Int(buffer.frameLength) { sum += channel[i] * channel[i] }
+                let count = Int(srcBuffer.frameLength)
+                guard count > 0,
+                      let srcData = srcBuffer.floatChannelData,
+                      let dstData = dstBuffer.floatChannelData else { return nil }
+                let srcCh = Int(fileFormat.channelCount)
+                let dstCh = Int(format.channelCount)
+                guard srcCh > 0, dstCh > 0 else { return nil }
+                for c in 0..<dstCh {
+                    let sourceChannel = srcData[min(c, srcCh - 1)]
+                    dstData[c].update(from: sourceChannel, count: count)
                 }
-                return (buffer, (sum / Float(buffer.frameLength)).squareRoot())
+                dstBuffer.frameLength = srcBuffer.frameLength
+                var sum: Float = 0
+                let ch0 = dstData[0]
+                for i in 0..<count { sum += ch0[i] * ch0[i] }
+                return (dstBuffer, (sum / Float(count)).squareRoot())
             }
         }
     }
@@ -141,11 +221,8 @@ final class DieselAudioManager {
             ?? FileManager.default.temporaryDirectory
         cacheFolder = caches.appendingPathComponent("DieselAudio", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        observeEngineConfiguration()
         let center = NotificationCenter.default
-        observers.append(center.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            self?.rebuildPlayback()
-        })
         let session = AVAudioSession.sharedInstance()
         observers.append(center.addObserver(
             forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] note in
@@ -179,17 +256,57 @@ final class DieselAudioManager {
             default: break
             }
         })
+        observers.append(center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
+            self?.handleMediaServicesReset()
+        })
         // A `.began` can arrive with no `.ended` ever after it (another app kept the audio while
         // the game was away): becoming active again is the moment to take the session back.
         observers.append(center.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.reclaimSession(force: true)
+            self?.reclaimSession(force: true, notifyOnFailure: false)
         })
     }
 
     deinit {
+        if let engineConfigObserver { NotificationCenter.default.removeObserver(engineConfigObserver) }
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         engine.stop()
+    }
+
+    private func observeEngineConfiguration() {
+        if let engineConfigObserver { NotificationCenter.default.removeObserver(engineConfigObserver) }
+        engineConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            self?.rebuildPlayback()
+        }
+    }
+
+    /// Rebuilds the entire AVAudioEngine graph after iOS resets `mediaserverd`.
+    private func handleMediaServicesReset() {
+        warmGeneration &+= 1
+        engine.stop()
+        engine = AVAudioEngine()
+        engineReady = false
+        observeEngineConfiguration()
+        engine.mainMixerNode.outputVolume = muted ? 0 : 1
+        for voice in voices.values {
+            voice.generation += 1
+            voice.pending.removeAll()
+            voice.exhausted = false
+            voice.amplitude = 0
+            let wasPlaying = voice.playing
+            voice.resetNodes()
+            attachNodes(for: voice)
+            if let snap = latestStates[voice.id] {
+                applyMix(snap, to: voice)
+            }
+            if wasPlaying {
+                voice.needsStart = true
+                voice.seek(voice.positionFrames)
+            }
+        }
+        resumePlayback()
     }
 
     private func ensureEngine() -> Bool {
@@ -217,13 +334,12 @@ final class DieselAudioManager {
         warmGeneration &+= 1
         let generation = warmGeneration
         loadQueue.async { [weak self] in
-            // The first instance of each Audio Unit type is the slow one; later voices reuse it.
-            _ = (AVAudioUnitVarispeed(), AVAudioUnitDelay(), AVAudioUnitReverb())
+            _ = AVAudioUnitVarispeed()
             let session = AVAudioSession.sharedInstance()
             if session.category != .playback { try? session.setCategory(.playback, mode: .default) }
             try? session.setActive(true)
             DispatchQueue.main.async {
-                guard let self, self.warmGeneration == generation else { return }  // shut down meanwhile
+                guard let self, self.warmGeneration == generation else { return }
                 _ = self.ensureEngine()
             }
         }
@@ -246,7 +362,7 @@ final class DieselAudioManager {
     }
 
     private func waitForUser() {
-        guard voices.values.contains(where: { $0.playing }) else { return }
+        guard !muted, voices.values.contains(where: { $0.playing }) else { return }
         gate.waitForUser()
         onNeedsResume?()
     }
@@ -255,14 +371,14 @@ final class DieselAudioManager {
     /// interruption is reclaimed without waiting for the retry interval.
     func resumeFromUser() {
         gate.userResumed()
-        reclaimSession(force: true)
+        reclaimSession(force: true, notifyOnFailure: true)
         resumePlayback()
     }
 
     /// Reactivates the audio session while an interruption is still flagged (see
     /// `DieselAudioGate`). Activation runs off the main thread; if it succeeds and no newer
     /// interruption began meanwhile, playback resumes from the last completed chunk.
-    private func reclaimSession(force: Bool) {
+    private func reclaimSession(force: Bool, notifyOnFailure: Bool) {
         guard let token = gate.reclaimToken(now: CACurrentMediaTime(), force: force) else { return }
         sessionQueue.async { [weak self] in
             let session = AVAudioSession.sharedInstance()
@@ -274,8 +390,13 @@ final class DieselAudioManager {
                 activated = false  // another app still holds the audio (a call): try again later
             }
             DispatchQueue.main.async {
-                guard let self, self.gate.reclaimFinished(token: token, activated: activated) else { return }
-                self.resumePlayback()
+                guard let self else { return }
+                if self.gate.reclaimFinished(token: token, activated: activated) {
+                    self.resumePlayback()
+                } else if notifyOnFailure && !activated && !self.muted
+                            && self.voices.values.contains(where: { $0.playing && !$0.paused }) {
+                    self.onNeedsResume?()
+                }
             }
         }
     }
@@ -286,18 +407,24 @@ final class DieselAudioManager {
     }
 
     private func resumePlayback() {
-        guard !suspended, voices.values.contains(where: { $0.playing && !$0.paused }) else { return }
+        guard !suspended, voices.values.contains(where: { $0.playing && !$0.paused && $0.mixApplied }) else { return }
         guard ensureEngine() else {
-            waitForUser()
+            gate.transientStartFailed()
             return
         }
-        for voice in voices.values where voice.playing && !voice.paused {
+        for voice in voices.values where voice.playing && !voice.paused && voice.mixApplied {
             if voice.pending.isEmpty {
                 for _ in 0..<Self.chunksAhead { schedule(voice) }
             }
-            if voice.playing && !voice.player.isPlaying { voice.player.play() }
+            if voice.playing {
+                if voice.amplitude == 0, let first = voice.pending.first {
+                    voice.amplitude = first.rms
+                }
+                if !voice.player.isPlaying { voice.player.play() }
+            }
             voice.needsStart = false
         }
+        onResumed?()
     }
 
     // MARK: commands
@@ -318,11 +445,11 @@ final class DieselAudioManager {
                 if archive.entry(forPath: path) != nil {
                     beginLoading(id: id, path: path)
                 } else {
-                    pendingPaths.removeValue(forKey: id)  // missing file: fails right away, as before
+                    pendingPaths.removeValue(forKey: id)
                 }
             }
             if let pending = loading[id] {
-                pending.commands.append(command)  // replayed in order once the voice is ready
+                pending.commands.append(command)
             } else {
                 apply(command)
             }
@@ -353,10 +480,16 @@ final class DieselAudioManager {
                 let frame = Int64(min(Double(voice.totalFrames), max(0, requested.rounded())))
                 let wasPlaying = voice.playing
                 let wasPaused = voice.paused
+                let savedLoopSettings = voice.loopSettings
                 stop(id: voice.id)
                 if !voice.seek(frame) { voice.seek(0) }
                 voice.positionFrames = voice.readPosition
-                if wasPlaying { start(voice) }
+                if wasPlaying {
+                    start(voice, resetLoop: false)
+                    voice.loopSettings = savedLoopSettings
+                } else if let dsl = reportTarget {
+                    report(voice, to: dsl)
+                }
                 voice.paused = wasPaused
             }
         default:
@@ -374,11 +507,11 @@ final class DieselAudioManager {
         let format: AVAudioFormat
         if entry.realFormat == "ogg" || data.prefix(4) == Data("OggS".utf8) {
             guard let decoder = DSLVorbisDecoder(data: data), decoder.channels > 0,
-                  let vorbisFormat = AVAudioFormat(standardFormatWithSampleRate: decoder.sampleRate,
-                                                   channels: AVAudioChannelCount(min(decoder.channels, 2))) else { return nil }
+                  let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: decoder.sampleRate,
+                                                   channels: 2) else { return nil }
             _ = decoder.totalFrames  // computed lazily by scanning to the last Ogg page: do it here
             source = .vorbis(decoder)
-            format = vorbisFormat
+            format = stereoFormat
         } else {
             // AVAudioFile needs a URL: payloads are copied once into Caches.
             let name = entry.key.replacingOccurrences(of: "/", with: "_")
@@ -390,19 +523,18 @@ final class DieselAudioManager {
                     return nil
                 }
             }
-            guard let file = try? AVAudioFile(forReading: url) else { return nil }
+            guard let file = try? AVAudioFile(forReading: url),
+                  file.processingFormat.sampleRate > 0,
+                  let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: file.processingFormat.sampleRate,
+                                                   channels: 2) else { return nil }
             source = .file(file)
-            format = file.processingFormat
+            format = stereoFormat
         }
-        let voice = Voice(id: id, path: path, source: source, format: format)
-        voice.delay.bypass = true
-        voice.reverb.bypass = true
-        return voice
+        return Voice(id: id, path: path, source: source, format: format)
     }
 
-    /// Opens `path` on `loadQueue`; back on the main thread the voice is attached and the commands
-    /// received meanwhile are replayed in order. Until then DieselCore keeps its own state for the
-    /// sound (playing, position 0) and no report is sent for it.
+    /// Opens `path` on `loadQueue`; back on the main thread the voice is attached, receives its
+    /// latest resolved mix snapshot, and replays the commands queued meanwhile.
     private func beginLoading(id: UInt32, path: String) {
         let token = Loading()
         loading[id] = token
@@ -413,38 +545,103 @@ final class DieselAudioManager {
             let voice = DieselAudioManager.openVoice(id: id, path: path, archive: archive,
                                                      cacheFolder: cacheFolder, preloaded: preloadedData)
             DispatchQueue.main.async {
-                // Unloaded, loaded again or shut down meanwhile: drop the result.
                 guard let self, self.loading[id] === token else { return }
                 self.loading.removeValue(forKey: id)
                 if let voice {
                     self.attachVoice(voice)
                 } else {
-                    self.pendingPaths.removeValue(forKey: id)  // a replayed play reports "finished"
+                    self.pendingPaths.removeValue(forKey: id)
                 }
                 for command in token.commands { self.apply(command) }
-                // Duration and state reach DieselCore before its next tick, as with a synchronous open.
-                if let dsl = self.reportTarget, let ready = self.voices[id], ready.playing || ready.finished {
-                    self.report(ready, to: dsl)
+                if let ready = self.voices[id] {
+                    if let snap = self.latestStates[id] {
+                        self.applyMix(snap, to: ready)
+                    }
+                    if ready.needsStart && !ready.paused && ready.mixApplied {
+                        self.reclaimSession(force: false, notifyOnFailure: false)
+                        self.resumePlayback()
+                    }
+                    if let dsl = self.reportTarget, ready.playing || ready.finished || ready.positionFrames > 0 {
+                        self.report(ready, to: dsl)
+                    }
                 }
             }
         }
     }
 
-    private func attachVoice(_ voice: Voice) {
+    private func attachNodes(for voice: Voice) {
         let format = voice.format
         engine.attach(voice.player)
         engine.attach(voice.varispeed)
-        engine.attach(voice.delay)
-        engine.attach(voice.reverb)
+        engine.attach(voice.mixer)
         engine.connect(voice.player, to: voice.varispeed, format: format)
-        engine.connect(voice.varispeed, to: voice.delay, format: format)
-        engine.connect(voice.delay, to: voice.reverb, format: format)
-        engine.connect(voice.reverb, to: engine.mainMixerNode, format: format)
+        engine.connect(voice.varispeed, to: voice.mixer, format: format)
+        engine.connect(voice.mixer, to: engine.mainMixerNode, format: format)
+    }
+
+    private func ensureEffectsAttached(for voice: Voice) {
+        guard !voice.effectsAttached else { return }
+        let delay = AVAudioUnitDelay()
+        delay.bypass = true
+        let reverb = AVAudioUnitReverb()
+        reverb.bypass = true
+        voice.delay = delay
+        voice.reverb = reverb
+        voice.effectsAttached = true
+        let format = voice.format
+        engine.attach(delay)
+        engine.attach(reverb)
+        engine.connect(voice.varispeed, to: delay, format: format)
+        engine.connect(delay, to: reverb, format: format)
+        engine.connect(reverb, to: voice.mixer, format: format)
+    }
+
+    private func attachVoice(_ voice: Voice) {
+        attachNodes(for: voice)
         voices[voice.id] = voice
     }
 
-    /// `.preload` keeps small payloads in memory for a quick first play. The read happens on
-    /// `loadQueue`, so a burst of preloads never stalls a frame.
+    private func applyMix(_ snap: MixSnapshot, to voice: Voice) {
+        voice.mixApplied = true
+        voice.loop = snap.loop
+        if case .vorbis(let decoder) = voice.source {
+            let settings = (snap.playCount, snap.loopStartMs, snap.loopEndMs)
+            if voice.loopSettings == nil || voice.loopSettings! != settings {
+                decoder.setLoop(count: settings.0, startMs: settings.1, endMs: settings.2)
+                voice.loopSettings = settings
+            }
+        }
+        voice.mixer.outputVolume = max(0, min(1, snap.volume))
+        voice.mixer.pan = max(-1, min(1, snap.pan))
+        voice.varispeed.rate = max(0.25, min(4, snap.rate))
+        let needsEffects = snap.reverbPreset >= 0 || snap.echoMix > 0
+        if needsEffects {
+            ensureEffectsAttached(for: voice)
+        }
+        if voice.effectsAttached, let reverb = voice.reverb, let delay = voice.delay {
+            if Int(snap.reverbPreset) != voice.reverbPreset {
+                voice.reverbPreset = Int(snap.reverbPreset)
+                if snap.reverbPreset >= 0 {
+                    let index = min(Int(snap.reverbPreset), DieselAudioManager.reverbPresets.count - 1)
+                    reverb.loadFactoryPreset(DieselAudioManager.reverbPresets[index])
+                    reverb.wetDryMix = 40
+                    reverb.bypass = false
+                } else {
+                    reverb.bypass = true
+                }
+            }
+            if snap.echoMix > 0 {
+                delay.bypass = false
+                delay.delayTime = TimeInterval(max(0, min(2000, snap.echoDelayMs)) / 1000)
+                delay.feedback = max(-100, min(100, snap.echoFeedback * 100))
+                delay.wetDryMix = max(0, min(100, snap.echoMix * 100))
+            } else {
+                delay.bypass = true
+            }
+        }
+    }
+
+    /// `.preload` keeps small payloads in memory up to `preloadBudget` for a quick first play.
     private func preload(path: String) {
         guard preloaded[path] == nil, !preloading.contains(path) else { return }
         preloading.insert(path)
@@ -453,9 +650,25 @@ final class DieselAudioManager {
         loadQueue.async { [weak self] in
             let data = DieselAudioManager.preloadData(path: path, archive: archive)
             DispatchQueue.main.async {
-                guard let self, self.preloadGeneration == generation else { return }  // purged meanwhile
+                guard let self, self.preloadGeneration == generation else { return }
                 self.preloading.remove(path)
-                if let data { self.preloaded[path] = data }
+                guard let data else { return }
+                self.storePreload(path: path, data: data)
+            }
+        }
+    }
+
+    private func storePreload(path: String, data: Data) {
+        if let old = preloaded[path] { preloadedBytes -= old.count }
+        preloaded[path] = data
+        preloadedBytes += data.count
+        preloadOrder.removeAll { $0 == path }
+        preloadOrder.append(path)
+        // Oldest first; the payload just stored always stays (it is below the per-file limit).
+        while preloadedBytes > Self.preloadBudget, let victim = preloadOrder.first, victim != path {
+            preloadOrder.removeFirst()
+            if let removed = preloaded.removeValue(forKey: victim) {
+                preloadedBytes -= removed.count
             }
         }
     }
@@ -476,12 +689,16 @@ final class DieselAudioManager {
 
     private func unload(id: UInt32) {
         pendingPaths.removeValue(forKey: id)
-        loading.removeValue(forKey: id)  // cancels a background open and its queued commands
+        loading.removeValue(forKey: id)
+        latestStates.removeValue(forKey: id)
         failedPlays.remove(id)
         guard let voice = voices.removeValue(forKey: id) else { return }
         voice.generation += 1
         voice.player.stop()
-        for node in [voice.player, voice.varispeed, voice.delay, voice.reverb] as [AVAudioNode] {
+        var nodes: [AVAudioNode] = [voice.player, voice.varispeed, voice.mixer]
+        if let delay = voice.delay { nodes.append(delay) }
+        if let reverb = voice.reverb { nodes.append(reverb) }
+        for node in nodes {
             engine.detach(node)
         }
     }
@@ -495,11 +712,11 @@ final class DieselAudioManager {
         stop(id: id)
         voice.seek(0)
         voice.positionFrames = 0
-        start(voice)
+        start(voice, resetLoop: true)
     }
 
-    private func start(_ voice: Voice) {
-        voice.loopSettings = nil
+    private func start(_ voice: Voice, resetLoop: Bool) {
+        if resetLoop { voice.loopSettings = nil }
         voice.playing = true
         voice.paused = false
         voice.finished = false
@@ -574,9 +791,10 @@ final class DieselAudioManager {
         let rate = voice.format.sampleRate
         let total = Double(voice.totalFrames) / rate * 1000
         let position = Double(voice.positionFrames) / rate * 1000
+        let pulse = DieselAudioGate.pulseLevel(forAmplitude: voice.amplitude)
         dsl.reportMedia(voice.id, movie: false, playing: voice.playing && !voice.paused && !suspended, finished: voice.finished,
                         positionMs: position, durationMs: total, amplitude: voice.amplitude,
-                        pulse: voice.amplitude > 0.05 ? 1 : 0)
+                        pulse: pulse)
         voice.finished = false
     }
 
@@ -588,42 +806,16 @@ final class DieselAudioManager {
         if let states = dsl.mediaStates(withCount: &count) {
             for i in 0..<count {
                 let state = states[i]
-                guard state.movie == 0, let voice = voices[state.id] else { continue }
-                voice.loop = state.loop != 0
-                if case .vorbis(let decoder) = voice.source {
-                    let settings = (state.playCount, state.loopStartMs, state.loopEndMs)
-                    if voice.loopSettings == nil || voice.loopSettings! != settings {
-                        decoder.setLoop(count: settings.0, startMs: settings.1, endMs: settings.2)
-                        voice.loopSettings = settings
-                    }
-                }
+                guard state.movie == 0 else { continue }
+                let snap = MixSnapshot(state)
+                latestStates[state.id] = snap
+                guard let voice = voices[state.id] else { continue }
+                applyMix(snap, to: voice)
                 if voice.needsStart && !voice.paused { shouldStart = true }
-                voice.player.volume = max(0, min(1, state.volume))
-                voice.player.pan = max(-1, min(1, state.pan))
-                voice.varispeed.rate = max(0.25, min(4, state.rate))
-                if Int(state.reverbPreset) != voice.reverbPreset {
-                    voice.reverbPreset = Int(state.reverbPreset)
-                    if state.reverbPreset >= 0 {
-                        let index = min(Int(state.reverbPreset), DieselAudioManager.reverbPresets.count - 1)
-                        voice.reverb.loadFactoryPreset(DieselAudioManager.reverbPresets[index])
-                        voice.reverb.wetDryMix = 40
-                        voice.reverb.bypass = false
-                    } else {
-                        voice.reverb.bypass = true
-                    }
-                }
-                if state.echoMix > 0 {
-                    voice.delay.bypass = false
-                    voice.delay.delayTime = TimeInterval(max(0, min(2000, state.echoDelayMs)) / 1000)
-                    voice.delay.feedback = max(-100, min(100, state.echoFeedback * 100))
-                    voice.delay.wetDryMix = max(0, min(100, state.echoMix * 100))
-                } else {
-                    voice.delay.bypass = true
-                }
             }
         }
         if shouldStart {
-            reclaimSession(force: false)  // rate-limited retry while an interruption never ended
+            reclaimSession(force: false, notifyOnFailure: false)
             resumePlayback()
         }
         for voice in voices.values where voice.playing || voice.finished {
@@ -645,22 +837,25 @@ final class DieselAudioManager {
 
     func resumeAll() {
         gate.enterForeground()
-        reclaimSession(force: true)
+        reclaimSession(force: true, notifyOnFailure: false)
         resumePlayback()
     }
 
     func purgePreloads() {
-        preloadGeneration &+= 1  // reads still in flight are discarded
+        preloadGeneration &+= 1
         preloading.removeAll()
         preloaded.removeAll()
+        preloadOrder.removeAll()
+        preloadedBytes = 0
     }
 
     func shutdown() {
         gate.userResumed()
-        warmGeneration &+= 1  // a pending prewarm() must not restart the engine
+        warmGeneration &+= 1
         purgePreloads()
         pendingPaths.removeAll()
         loading.removeAll()
+        latestStates.removeAll()
         failedPlays.removeAll()
         for id in Array(voices.keys) { unload(id: id) }
         engine.stop()

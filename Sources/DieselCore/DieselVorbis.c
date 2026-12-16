@@ -28,13 +28,17 @@ struct DieselVorbis {
 static long long parseComment(const char *comment, const char *key) {
     size_t n = strlen(key);
     size_t i;
+    char *endptr = NULL;
+    long long val;
     for (i = 0; i < n; ++i) {
         char c = comment[i];
         if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
         if (c != key[i]) return -1;
     }
     if (comment[n] != '=') return -1;
-    return strtoll(comment + n + 1, NULL, 10);
+    val = strtoll(comment + n + 1, &endptr, 10);
+    if (endptr == comment + n + 1) return -1;
+    return val;
 }
 
 DieselVorbis *dv_open_memory(const unsigned char *data, int length) {
@@ -106,7 +110,20 @@ int dv_read(DieselVorbis *v, float *const *channels, int channelCount, int frame
 
 int dv_seek(DieselVorbis *v, long long frame) {
     if (!v || frame < 0 || frame > dv_total_frames(v)) return 0;
-    if (!stb_vorbis_seek(v->decoder, (unsigned int)frame)) return 0;
+    if (frame == 0) {
+        if (!stb_vorbis_seek_start(v->decoder)) {
+            int off = stb_vorbis_get_sample_offset(v->decoder);
+            v->position = off >= 0 ? (long long)off : 0;
+            return 0;
+        }
+        v->position = 0;
+        return 1;
+    }
+    if (!stb_vorbis_seek(v->decoder, (unsigned int)frame)) {
+        int off = stb_vorbis_get_sample_offset(v->decoder);
+        v->position = off >= 0 ? (long long)off : 0;
+        return 0;
+    }
     v->position = frame;
     return 1;
 }
@@ -114,38 +131,50 @@ int dv_seek(DieselVorbis *v, long long frame) {
 long long dv_tell(DieselVorbis *v) { return v ? v->position : 0; }
 
 void dv_set_loop(DieselVorbis *v, int count, int startMs, int endMs) {
-    if (!v || startMs < 0 || endMs < startMs) return;
+    if (!v || startMs < 0 || endMs < 0 || (endMs > 0 && endMs < startMs)) return;
     v->playsLeft = count;
     v->scriptStart = (long long)startMs * v->rate / 1000;
     v->scriptEnd = (long long)endMs * v->rate / 1000;
 }
 
 int dv_read_looped(DieselVorbis *v, float *const *channels, int channelCount, int frames) {
-    long long start, end;
+    long long total, start, end;
     int filled = 0;
+    int wraps = 0;
     if (!v || !channels || channelCount < 1 || channelCount > 2 || frames <= 0) return 0;
-    end = dv_total_frames(v);
-    if (end <= 0) return 0;
+    total = dv_total_frames(v);
+    if (total <= 0) return 0;
     start = 0;
+    end = total;
     if (v->playsLeft == 0 || v->playsLeft == 1) return dv_read(v, channels, channelCount, frames);
-    if (v->scriptEnd > v->scriptStart && v->scriptStart < end) {
+    if (v->scriptEnd > v->scriptStart && v->scriptStart < total) {
         start = v->scriptStart;
-        if (v->scriptEnd < end) end = v->scriptEnd;
-    } else if (v->loopStart >= 0 && v->loopStart < end) {
+        if (v->scriptEnd < total) end = v->scriptEnd;
+    } else if (v->scriptStart > 0 && v->scriptEnd == 0 && v->scriptStart < total) {
+        start = v->scriptStart;
+    } else if (v->loopStart >= 0 && v->loopStart < total) {
         start = v->loopStart;
-        if (v->loopLength > 0 && v->loopLength < end - start) end = start + v->loopLength;
+        if (v->loopLength > 0 && v->loopLength < total - start) end = start + v->loopLength;
     }
     while (filled < frames) {
         float *dest[2];
         int i, got, next = frames - filled;
         if (v->position >= end) {
-            if (v->playsLeft == 1 || !dv_seek(v, start)) break;
-            if (v->playsLeft > 1 && --v->playsLeft == 1) end = dv_total_frames(v);
+            if (v->playsLeft == 1 || wraps >= 4 || !dv_seek(v, start)) break;
+            if (v->playsLeft > 1 && --v->playsLeft == 1) end = total;
+            ++wraps;
         }
         if (next > end - v->position) next = (int)(end - v->position);
+        if (next <= 0) break;
         for (i = 0; i < channelCount; ++i) dest[i] = channels[i] + filled;
         got = dv_read(v, dest, channelCount, next);
-        if (got <= 0) break;
+        if (got <= 0) {
+            if (v->playsLeft == 1 || wraps >= 4 || !dv_seek(v, start)) break;
+            if (v->playsLeft > 1 && --v->playsLeft == 1) end = total;
+            ++wraps;
+            continue;
+        }
+        wraps = 0;
         filled += got;
     }
     return filled;

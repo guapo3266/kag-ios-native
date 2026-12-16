@@ -181,9 +181,14 @@ void Renderable::setEffect(int index, float value, double timeMs, float accel) {
 }
 
 void Renderable::beginPath(int mode, double ms, float tempo) {
+    // The script pushes every control point itself, the start point included (BezierMove passes
+    // P0 first), so the current position is never prepended.
     pathMode = mode;
     moveTw.active = false;
-    pathPoints.insert(pathPoints.begin(), {x, y, z});
+    if (pathPoints.empty()) {
+        pathTw.active = false;
+        return;
+    }
     float start = 0, end = 1;
     pathTw.start(1, &start, &end, ms, tempo);
     samplePath();
@@ -195,9 +200,27 @@ void Renderable::samplePath() {
     float t = pathTw.progress();
     float *axis[] = {&x, &y, &z};
     if (pathMode == 0 || n == 1) {
-        std::vector<float> tmp(pathPoints);
-        for (size_t level = n - 1; level > 0; --level)
-            for (size_t k = 0; k < level * 3; ++k) tmp[k] = lerp(tmp[k], tmp[k + 3], t);
+        // Up to four points form one Bezier curve. Longer paths are cubic segments of four points
+        // each (the framework repeats the shared end point before every new segment), sharing the
+        // time equally; a short last group is a lower-degree curve from its own points.
+        size_t first = 0, count = n;
+        float u = t;
+        if (pathMode == 0 && n > 4) {
+            const size_t segments = (n + 3) / 4;
+            const float f = t * static_cast<float>(segments);
+            const size_t seg = std::min(static_cast<size_t>(std::max(0.0f, f)), segments - 1);
+            u = std::min(1.0f, std::max(0.0f, f - static_cast<float>(seg)));
+            first = seg * 4;
+            count = std::min<size_t>(4, n - first);
+            if (count == 1) {
+                first -= 1;
+                count = 2;
+            }
+        }
+        std::vector<float> tmp(pathPoints.begin() + static_cast<std::ptrdiff_t>(first * 3),
+                               pathPoints.begin() + static_cast<std::ptrdiff_t>((first + count) * 3));
+        for (size_t level = count - 1; level > 0; --level)
+            for (size_t k = 0; k < level * 3; ++k) tmp[k] = lerp(tmp[k], tmp[k + 3], u);
         for (int c = 0; c < 3; ++c) *axis[c] = tmp[c];
         return;
     }
@@ -214,7 +237,7 @@ void Renderable::samplePath() {
 void Renderable::seekTween(Tween &t, double ms) {
     if (t.duration <= 0) return;
     t.setElapsed(ms);
-    t.active = t.elapsed < t.duration;
+    t.active = (t.loop != 0) || (t.elapsed < t.duration);
     float v[4] = {};
     t.value(v);
     if (&t == &pathTw) samplePath();
@@ -224,7 +247,18 @@ void Renderable::seekTween(Tween &t, double ms) {
     else if (&t == &fadeTw) alpha = v[0];
     else if (&t == &colorTw) { colorR = v[0]; colorG = v[1]; colorB = v[2]; }
     else if (&t == &scrollTw) { uvX = v[0]; uvY = v[1]; }
-    else if (auto *sp = dynamic_cast<SpriteObj *>(this); sp && &t == &sp->transitionTw)
+    else if (&t == &shakeTw) {
+        if (!t.active) {
+            shakeOffX = shakeOffY = 0;
+        } else {
+            float amountX = lerp(shakeAmpX, shakeEndX, t.progress());
+            float amountY = lerp(shakeAmpY, shakeEndY, t.progress());
+            float phase = static_cast<float>(t.elapsed) *
+                          (shakeFrequency > 0 ? 2 * kPi * shakeFrequency / 1000 : 0.05f);
+            shakeOffX = amountX * std::sin(phase);
+            shakeOffY = amountY * std::cos(phase);
+        }
+    } else if (auto *sp = dynamic_cast<SpriteObj *>(this); sp && &t == &sp->transitionTw)
         sp->transitionProgress = v[0];
     else for (int i = 0; i < FX_COUNT; ++i) if (&t == &fxTw[i]) fx[i] = v[0];
 }
@@ -351,6 +385,10 @@ void Renderable::reflect(Reflector &r) {
     r.flag("clickable", clickable);
     r.flag("changeCursor", changeCursor);
     for (int i = 0; i < FX_COUNT; ++i) {
+        if (r.reading()) {
+            fx[i] = 0;
+            fxTw[i] = {};
+        }
         std::string n = "fx" + std::to_string(i);
         r.num(n.c_str(), fx[i]);
         // A missing timer in an older save is stationary. Skip unused timers on write.
@@ -385,13 +423,61 @@ void Renderable::link(Renderable *parent) {
 
 bool Renderable::hitTest(float px, float py) const {
     if (width <= 0 || height <= 0) return false;
+    auto invertItem = [](const DrawItem &it, float xIn, float yIn, float &lx, float &ly) -> bool {
+        if (it.scaleX == 0 || it.scaleY == 0) return false;
+        float dx = xIn - it.pivotX, dy = yIn - it.pivotY;
+        float rad = -it.rotation * kPi / 180.0f;
+        float c = std::cos(rad), s = std::sin(rad);
+        lx = (dx * c - dy * s) / it.scaleX + (it.pivotX - it.x);
+        ly = (dx * s + dy * c) / it.scaleY + (it.pivotY - it.y);
+        return true;
+    };
+    std::vector<const SpriteObj *> ancestors;
+    if (vm && captureTarget) {
+        size_t remaining = vm->objects().size();
+        for (uint32_t next = captureTarget; next && remaining--;) {
+            auto *rt = dynamic_cast<const SpriteObj *>(vm->object(next));
+            if (!rt || rt == this) break;
+            ancestors.push_back(rt);
+            next = rt->captureTarget;
+        }
+    }
+    const Renderable *rootObj = ancestors.empty() ? this : static_cast<const Renderable *>(ancestors.back());
+    if (vm && vm->activeCamera) {
+        bool rootUsesOwnCamera = rootObj->cameraId != 0;
+        if (!rootUsesOwnCamera && vm->sceneCamera) {
+            auto *sp = dynamic_cast<const SpriteObj *>(rootObj);
+            if (sp && sp->kind == SpriteObj::Scene) rootUsesOwnCamera = true;
+        }
+        if (!rootUsesOwnCamera) {
+            if (auto *cam = dynamic_cast<CameraObj *>(vm->object(vm->activeCamera))) {
+                if (cam->zoom == 0) return false;
+                float cx = vm->screenWidth() / 2.0f, cy = vm->screenHeight() / 2.0f;
+                float dx = px - cx, dy = py - cy;
+                float rad = -cam->rotation * kPi / 180.0f;
+                float c = std::cos(rad), s = std::sin(rad);
+                float rx = dx * c - dy * s;
+                float ry = dx * s + dy * c;
+                px = rx / cam->zoom + cx + cam->x;
+                py = ry / cam->zoom + cy + cam->y;
+            }
+        }
+    }
+    for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it) {
+        const SpriteObj *rt = *it;
+        if (!rt->visible || rt->erase || rt->width <= 0 || rt->height <= 0) return false;
+        DrawItem rtItem;
+        float lx = 0, ly = 0;
+        if (!rt->fillTransform(rtItem) || !invertItem(rtItem, px, py, lx, ly)) return false;
+        if (lx < 0 || ly < 0 || lx >= rt->width || ly >= rt->height) return false;
+        if (rt->srcW > 0) lx *= rt->srcW / rt->width;
+        if (rt->srcH > 0) ly *= rt->srcH / rt->height;
+        px = lx;
+        py = ly;
+    }
     DrawItem item;
-    if (!fillTransform(item) || item.scaleX == 0 || item.scaleY == 0) return false;
-    float dx = px - item.pivotX, dy = py - item.pivotY;
-    float rad = -item.rotation * kPi / 180.0f;
-    float c = std::cos(rad), s = std::sin(rad);
-    float lx = (dx * c - dy * s) / item.scaleX + (item.pivotX - item.x);
-    float ly = (dx * s + dy * c) / item.scaleY + (item.pivotY - item.y);
+    float lx = 0, ly = 0;
+    if (!fillTransform(item) || !invertItem(item, px, py, lx, ly)) return false;
     return lx >= 0 && ly >= 0 && lx < width && ly < height;
 }
 
@@ -631,7 +717,7 @@ bool SpriteObj::loadImage(const std::string &path) {
         float w = 0, h = 0;
         if (!real.empty() && sniffImageSize(real, w, h)) {
             texture = "file://" + real;
-            kind = Image;
+            if (kind != Mask) kind = Image;
             srcX = srcY = 0;
             srcW = width = w;
             srcH = height = h;
@@ -639,11 +725,11 @@ bool SpriteObj::loadImage(const std::string &path) {
         }
         vm->log(LogWarning, "imagen no encontrada: " + path);
         texture = SQPakArchive::normalize(path);
-        kind = Image;
+        if (kind != Mask) kind = Image;
         return false;
     }
     texture = e->key;
-    kind = Image;
+    if (kind != Mask) kind = Image;
     float w = static_cast<float>(e->origW > 0 ? e->origW : e->cropW);
     float h = static_cast<float>(e->origH > 0 ? e->origH : e->cropH);
     srcX = srcY = 0;
@@ -709,6 +795,9 @@ void SpriteObj::reflect(Reflector &r) {
     r.str("rule", rule);
     r.num("ruleVague", ruleVague);
     r.flag("ruleReverse", ruleReverse);
+    if (r.reading()) transitionTw = {};
+    r.tween("transitionTw", transitionTw);
+    transitionTw.dims = 1;
     r.num("transitionProgress", transitionProgress);
     r.integer("splitCols", splitCols);
     r.integer("splitRows", splitRows);
@@ -767,7 +856,28 @@ void SpriteObj::emit(std::vector<DrawItem> &out) const {
     item.srcH = srcH > 0 ? srcH : height;
     item.mask = maskTexture;
     if (maskSprite && vm) {
-        if (auto *m = dynamic_cast<SpriteObj *>(vm->object(maskSprite))) item.mask = m->texture;
+        if (auto *m = dynamic_cast<SpriteObj *>(vm->object(maskSprite))) {
+            item.mask = m->texture;
+            item.maskHasTransform = true;
+            item.maskDiffuseOnly = m->diffuseOnly;
+            DrawItem maskItem;
+            if (!m->erase && m->visible && m->fillTransform(maskItem)) {
+                item.maskX = maskItem.x;
+                item.maskY = maskItem.y;
+                item.maskW = maskItem.w;
+                item.maskH = maskItem.h;
+                item.maskPivotX = maskItem.pivotX;
+                item.maskPivotY = maskItem.pivotY;
+                item.maskScaleX = maskItem.scaleX;
+                item.maskScaleY = maskItem.scaleY;
+                item.maskRotation = maskItem.rotation;
+                item.maskAlpha = maskItem.a;
+            } else {
+                item.maskW = m->width;
+                item.maskH = m->height;
+                item.maskAlpha = 0;
+            }
+        }
     }
     item.displacementMap = displacementMap;
     item.rule = rule;
@@ -910,6 +1020,7 @@ void TextObj::clear() {
 
 float TextObj::typingRateFor(float seconds) {
     // Alpha units per frame for a 0..255 fade lasting `seconds` (setMin/MaxTypingTime).
+    if (!(seconds > 0)) return 0.0f;
     return (0.016666668f / seconds) * 255.0f;
 }
 
@@ -920,7 +1031,7 @@ float TextObj::typingRate() const {
     k *= k;
     k *= k;
     float rate = (rmin - rmax) * k + rmax;
-    return std::isfinite(rate) ? rate : 0.0f;
+    return (std::isfinite(rate) && rate > 0) ? rate : 0.0f;
 }
 
 void TextObj::startTyping() {
@@ -984,12 +1095,18 @@ void TextObj::setTypingSpeed(float speed) {
     typingSpeed = speed;
     float rate = typingRate();
     float t = rate != 0 ? 16.0f / rate * typeRange : 0.0f;
-    if (!std::isfinite(t)) t = 0;
-    double ratio = typeDuration > 0 ? typeElapsed / typeDuration : 1.0;
-    typeDuration = t + 0.5f;
-    double e = t * ratio;
+    if (!std::isfinite(t) || t < 1.0f) {
+        typeDuration = 0.0f;
+        typeElapsed = 0.0;
+        typeActive = false;
+        return;
+    }
+    double ratio = typeDuration > 0 ? std::max(0.0, std::min(1.0, typeElapsed / typeDuration)) : 1.0;
+    bool wasActive = typeActive;
+    typeDuration = static_cast<float>(static_cast<uint32_t>(t));
+    double e = typeDuration * ratio;
     typeElapsed = e < 0 ? 0.0 : std::min<double>(typeDuration, e);
-    if (typeDuration > 0) typeActive = true;
+    if (wasActive && typeElapsed < typeDuration) typeActive = true;
 }
 
 void TextObj::setTypingTimer(double ms) {
@@ -1063,9 +1180,39 @@ void TextObj::layout() {
     float cx = 0, cy = 0;
     float color[4] = {fontR, fontG, fontB, fontA};
     bool custom = false;
+    bool italic = false;
+    int centerDepth = 0;
+    size_t lineStart = 0;
+    bool lineCentered = false;
     int slot = 0;
     KinsokuRules &kin = vm->kinsoku();
+    auto finishLine = [&](size_t lineEnd) {
+        if (lineCentered && fieldW > 0 && lineStart < lineEnd) {
+            float minX = glyphs[lineStart].x;
+            float maxX = 0;
+            bool anyBase = false;
+            for (size_t k = lineStart; k < lineEnd; ++k) {
+                if (!glyphs[k].ruby) {
+                    if (!anyBase) {
+                        minX = glyphs[k].x;
+                        anyBase = true;
+                    } else {
+                        minX = std::min(minX, glyphs[k].x);
+                    }
+                    maxX = std::max(maxX, glyphs[k].x + glyphs[k].w);
+                }
+            }
+            float lineW = anyBase ? (maxX - minX) : 0.0f;
+            if (lineW > 0 && lineW < fieldW) {
+                float shift = (fieldW - lineW) * 0.5f - minX;
+                for (size_t k = lineStart; k < lineEnd; ++k) glyphs[k].x += shift;
+            }
+        }
+        lineStart = lineEnd;
+        lineCentered = false;
+    };
     auto newline = [&]() {
+        finishLine(glyphs.size());
         cx = 0;
         cy += lineAdvance;
     };
@@ -1085,6 +1232,14 @@ void TextObj::layout() {
                     color[2] = fontB;
                     color[3] = fontA;
                     custom = false;
+                } else if (t.tagName == "I") {
+                    italic = true;
+                } else if (t.tagName == "/I") {
+                    italic = false;
+                } else if (t.tagName == "CENTER") {
+                    ++centerDepth;
+                } else if (t.tagName == "/CENTER") {
+                    centerDepth = std::max(0, centerDepth - 1);
                 }
                 break;
             case TextToken::Char: {
@@ -1103,6 +1258,9 @@ void TextObj::layout() {
                         Glyph &prev = glyphs.back();
                         std::vector<uint32_t> pc = utf8Decode(prev.ch);
                         if (!prev.ruby && !pc.empty() && kin.forbiddenAtEnd(pc[0]) && prev.x > 0) {
+                            bool prevCentered = lineCentered;
+                            finishLine(glyphs.size() - 1);
+                            lineCentered = prevCentered || centerDepth > 0;
                             prev.x = 0;
                             prev.y += lineAdvance;
                             cx = prev.w + pitch;
@@ -1120,6 +1278,7 @@ void TextObj::layout() {
                 g.y = cy;
                 g.w = adv;
                 g.h = fontSize;
+                g.italic = italic;
                 g.order = glyphCount++;
                 g.slot = slot++;
                 g.r = color[0];
@@ -1127,6 +1286,7 @@ void TextObj::layout() {
                 g.b = color[2];
                 g.a = color[3];
                 g.customColor = custom;
+                if (centerDepth > 0) lineCentered = true;
                 glyphs.push_back(g);
                 cx += adv + pitch;
                 break;
@@ -1144,6 +1304,7 @@ void TextObj::layout() {
                 float startX = cx;
                 int firstOrder = glyphCount;
                 int firstSlot = slot;
+                if (centerDepth > 0) lineCentered = true;
                 for (size_t k = 0; k < base.size(); ++k) {
                     Glyph g;
                     g.ch = utf8Encode(base[k]);
@@ -1151,6 +1312,7 @@ void TextObj::layout() {
                     g.y = cy;
                     g.w = adv[k];
                     g.h = fontSize;
+                    g.italic = italic;
                     g.order = glyphCount++;
                     g.slot = slot++;
                     g.r = color[0];
@@ -1183,6 +1345,7 @@ void TextObj::layout() {
                         g.w = radv[k];
                         g.h = rubyFontSize;
                         g.ruby = true;
+                        g.italic = italic;
                         g.order = firstOrder;
                         g.slot = firstSlot;
                         g.r = rubyR;
@@ -1197,6 +1360,7 @@ void TextObj::layout() {
             }
         }
     }
+    finishLine(glyphs.size());
     for (const auto &kv : charColors) {
         int idx = kv.first;
         for (auto &g : glyphs) {
@@ -1324,6 +1488,62 @@ void TextObj::reflect(Reflector &r) {
             typeCarry.push_back(f);
             p = *end == ',' ? end + 1 : end;
         }
+        shadowShading = 0.0f;
+        charBaseAlpha = 1.0f;
+        rubyBaseAlpha = 1.0f;
+    }
+    r.num("shadowShading", shadowShading);
+    r.num("charBaseAlpha", charBaseAlpha);
+    r.num("rubyBaseAlpha", rubyBaseAlpha);
+    auto reflectCharFx = [&](const char *prefix, CharEffect &fx) {
+        if (r.reading()) fx = {};
+        std::string p(prefix);
+        r.flag((p + ".enabled").c_str(), fx.enabled);
+        r.dbl((p + ".timeMs").c_str(), fx.timeMs);
+        r.num((p + ".dx").c_str(), fx.dx);
+        r.num((p + ".dy").c_str(), fx.dy);
+        r.num((p + ".fromAlpha").c_str(), fx.fromAlpha);
+        r.num((p + ".fromScale").c_str(), fx.fromScale);
+        r.num((p + ".fromRotation").c_str(), fx.fromRotation);
+        r.num((p + ".accel").c_str(), fx.accel);
+        r.num((p + ".shake").c_str(), fx.shake);
+        r.flag((p + ".random").c_str(), fx.random);
+    };
+    reflectCharFx("charFx", charFx);
+    reflectCharFx("rubyFx", rubyFx);
+    int colorCount = r.reading() ? 0 : static_cast<int>(charColors.size());
+    r.integer("charColorCount", colorCount);
+    if (r.reading()) {
+        charColors.clear();
+        int n = std::clamp(colorCount, 0, 16384);
+        for (int i = 0; i < n; ++i) {
+            std::string k = "cc." + std::to_string(i);
+            int idx = -1;
+            float c[4] = {1, 1, 1, 1};
+            r.integer((k + ".i").c_str(), idx);
+            r.num((k + ".r").c_str(), c[0]);
+            r.num((k + ".g").c_str(), c[1]);
+            r.num((k + ".b").c_str(), c[2]);
+            r.num((k + ".a").c_str(), c[3]);
+            if (idx >= 0) charColors[idx] = std::vector<float>(c, c + 4);
+        }
+    } else {
+        int i = 0;
+        for (const auto &kv : charColors) {
+            std::string k = "cc." + std::to_string(i++);
+            int idx = kv.first;
+            float c[4] = {
+                kv.second.size() > 0 ? kv.second[0] : 1.0f,
+                kv.second.size() > 1 ? kv.second[1] : 1.0f,
+                kv.second.size() > 2 ? kv.second[2] : 1.0f,
+                kv.second.size() > 3 ? kv.second[3] : 1.0f,
+            };
+            r.integer((k + ".i").c_str(), idx);
+            r.num((k + ".r").c_str(), c[0]);
+            r.num((k + ".g").c_str(), c[1]);
+            r.num((k + ".b").c_str(), c[2]);
+            r.num((k + ".a").c_str(), c[3]);
+        }
     }
 }
 
@@ -1367,6 +1587,7 @@ void TextObj::emit(std::vector<DrawItem> &out) {
         }
         DrawItem item = base;
         item.subId = sub++;
+        item.italic = g.italic;
         item.text = g.ch;
         item.texture = g.ruby ? rfont : font;
         item.fontSize = g.ruby ? rubyFontSize : fontSize;
@@ -1379,8 +1600,20 @@ void TextObj::emit(std::vector<DrawItem> &out) {
             item.x += fxc.shake * (1 - p) * d(vm->rng());
             item.y += fxc.shake * (1 - p) * d(vm->rng());
         }
-        // Glyphs inherit the text object's transform around its pivot; per-glyph scale and
-        // rotation from the appearance effect are applied around the glyph centre by the renderer.
+        // Transform glyph center by the text object's own transform so per-glyph scale and
+        // rotation from the appearance effect pivot around the glyph's own center.
+        float gcx = item.x + item.w * 0.5f;
+        float gcy = item.y + item.h * 0.5f;
+        float dx = (gcx - base.pivotX) * base.scaleX;
+        float dy = (gcy - base.pivotY) * base.scaleY;
+        float rad = base.rotation * kPi / 180.0f;
+        float cs = std::cos(rad), sn = std::sin(rad);
+        float tcx = base.pivotX + dx * cs - dy * sn;
+        float tcy = base.pivotY + dx * sn + dy * cs;
+        item.pivotX = tcx;
+        item.pivotY = tcy;
+        item.x = tcx - item.w * 0.5f;
+        item.y = tcy - item.h * 0.5f;
         float glyphScale = fxc.enabled ? lerp(fxc.fromScale, 1.0f, p) : 1.0f;
         item.scaleX = base.scaleX * glyphScale;
         item.scaleY = base.scaleY * glyphScale;
@@ -1388,12 +1621,15 @@ void TextObj::emit(std::vector<DrawItem> &out) {
         item.r = base.r * g.r;
         item.g = base.g * g.g;
         item.b = base.b * g.b;
-        item.a = base.a * g.a * shown * (fxc.enabled ? lerp(fxc.fromAlpha, 1.0f, p) : 1.0f);
+        float baseAlpha = g.ruby ? rubyBaseAlpha : charBaseAlpha;
+        item.a = base.a * g.a * baseAlpha * shown * (fxc.enabled ? lerp(fxc.fromAlpha, 1.0f, p) : 1.0f);
         if (shadow) {
             DrawItem s = item;
             s.shadow = true;
             s.x += shadowDX;
             s.y += shadowDY;
+            s.pivotX += shadowDX;
+            s.pivotY += shadowDY;
             s.r = shadowR;
             s.g = shadowG;
             s.b = shadowB;
@@ -1506,11 +1742,12 @@ void SoundObj::play(double fadeMs) {
     finished = false;
     if (!seekPending) posMs = 0;
     seekPending = false;
-    if (stopAfterFade) volumeTw.active = false;
     stopAfterFade = false;
     if (fadeMs > 0) {
         float a = 0, b = volume;
         volumeTw.start(1, &a, &b, fadeMs, 0);
+    } else {
+        volumeTw.active = false;
     }
     MediaCommand c;
     c.op = MediaCommand::Play;
@@ -1747,7 +1984,10 @@ bool FileObj::open(const std::string &path, const std::string &mode) {
                 if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
             }
             std::fclose(f);
-            if (mode.find('w') != std::string::npos) data.clear();
+            if (mode.find('w') != std::string::npos) {
+                data.clear();
+                dirty = true;
+            }
             if (mode.find('a') != std::string::npos) pos = data.size();
             opened = true;
             writable = write;
@@ -1927,7 +2167,9 @@ void CameraObj::reflect(Reflector &r) {
     r.flag("activeCamera", active);
     if (r.reading() && vm) {
         if (scene) vm->sceneCamera = id;
+        else if (vm->sceneCamera == id) vm->sceneCamera = 0;
         if (active) vm->activeCamera = id;
+        else if (vm->activeCamera == id) vm->activeCamera = 0;
     }
     r.num("x", x);
     r.num("y", y);
@@ -1955,12 +2197,27 @@ void CameraObj::afterDeserialize() {
 GenericObj::GenericObj(DieselVM *owner, const char *cls) : DObject(owner, cls) { sq_resetobject(&callback); }
 
 GenericObj::~GenericObj() {
-    if (vm && !vm->closing() && callback._type != OT_NULL) sq_release(vm->vm(), &callback);
+    if (vm) vm->releaseObject(callback);
 }
 
 void GenericObj::reflect(Reflector &r) {
     DObject::reflect(r);
-    for (auto &kv : props) r.str(("p." + kv.first).c_str(), kv.second);
+    std::vector<std::string> keys;
+    if (!r.reading()) {
+        keys.reserve(props.size());
+        for (const auto &kv : props) keys.push_back(kv.first);
+    }
+    r.strings("propKeys", keys);
+    if (r.reading()) {
+        props.clear();
+        for (const auto &k : keys) {
+            std::string val;
+            r.str(("p." + k).c_str(), val);
+            props[k] = std::move(val);
+        }
+    } else {
+        for (auto &kv : props) r.str(("p." + kv.first).c_str(), kv.second);
+    }
 }
 
 }  // namespace diesel

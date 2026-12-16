@@ -163,6 +163,8 @@ SQInteger fallbackCall(HSQUIRRELVM v) {
         auto it = dvm->config.find(n.substr(10));
         if (it == dvm->config.end()) return retNull(v);
         const std::string &val = it->second;
+        if (val == "true") return retBool(v, true);
+        if (val == "false") return retBool(v, false);
         char *end = nullptr;
         double d = std::strtod(val.c_str(), &end);
         if (!val.empty() && end && *end == '\0') {
@@ -173,10 +175,15 @@ SQInteger fallbackCall(HSQUIRRELVM v) {
     }
     if (n.compare(0, 10, "setConfig_") == 0 && dvm) {
         if (top - 2 >= 2) {
+            std::string key = n.substr(10);
             sq_tostring(v, 2);
             const SQChar *s = "";
             sq_getstring(v, -1, &s);
-            dvm->config[n.substr(10)] = s;
+            dvm->config[key] = s;
+            if (key == "FrameRate") {
+                int fps = std::atoi(s);
+                if (fps > 0) dvm->frameRate = std::clamp(fps, 1, 240);
+            }
             sq_pop(v, 1);
         }
         return 0;
@@ -258,7 +265,13 @@ public:
     }
     void integer(const char *name, int &val) override {
         if (fetch(name)) {
-            val = static_cast<int>(toNumber(v, -1, static_cast<float>(val)));
+            if (sq_gettype(v, -1) == OT_INTEGER) {
+                SQInteger n = 0;
+                sq_getinteger(v, -1, &n);
+                val = static_cast<int>(n);
+            } else {
+                val = static_cast<int>(toNumber(v, -1, static_cast<float>(val)));
+            }
             sq_pop(v, 1);
         }
     }

@@ -90,14 +90,14 @@ temporary folder (read-write). Paths that try to climb out (`..`, absolute paths
 | `SQText` | fields, fonts and sizes, ruby text (`[base|ruby]` markup), shadows, typing (speed, min/max time, threshold), per-character and per-ruby actions, character rectangles |
 | `SQSound`, `SQSound3D` | load, play, stop, pause, `seek` (ms), volume/pan/frequency with fades and timers, finite and segmented loop (`setLoop(count, startMs, endMs)` plus `LOOPSTART`/`LOOPLENGTH` tags), echo, reverb presets, amplitude and pulse, priority-based sound-group ducking and type volumes |
 | `SQSoundDevice` | master volume, type volume and group volume (with fades) |
-| `SQFile` | sandboxed reads and writes of strings, integers and floats, with code-page conversion |
+| `SQFile` | sandboxed reads and writes of strings, integers and floats, with code-page conversion. `readString(line)`: `false` or `0` reads a NUL-terminated string, an integer above 1 reads that many bytes, anything else (no argument, `null`, `1`, `true`) reads one line; every mode returns null at the end of the file, which is what loops such as "read until null" wait for |
 | `SQAction1D` | key-framed value animation (ranges, Bézier, loop) |
 | `SQApp` | time, frame rate, touches, mouse, keys, gamepad count, textures, fonts, mounts, sound groups, files, window title, cursor, screen fades, tasks (`callTask`, `isTaskAlive`, `killTask`), close callback, `exit`, `showMessageBox` (shown as a native dialog; the script waits for the answer), system configuration |
-| `SQProcess` | runs a function as a task |
+| `SQProcess` | runs a function as a task (`setFunction` releases the previous one) |
 | `SQDisplacementMap`, `SQShadeMask` | texture holders with strength and threshold |
 | `SQParticle` | simple emitter (`isActive`, plus its legacy spelling `isActivle`) |
 | `SQCamera`, `SQScene` | perspective 3D camera (`create`, `move3D`, `getMove`, `calcScreenSize`, `getFov`, `setSceneCamera`, timeline/move timers) plus 2D zoom/rotation |
-| `SQDes` | pass-through: returns the data unchanged and logs a warning |
+| `SQDes` | development helper of the reference runtime, answered as a normal run: no dropped file (`getLatestDroppedFileName`/`getDroppedFileName` return `""`, `isDroppedFile` false), `getRunStates()` returns 1 (running), `printLogWarning`/`printLogError` write the text to the log as a warning or an error, and `reset`, `setRunFileName` and `setLatestDroppedFileName` do nothing |
 | `SQSprite3D`, `SQModel`, `SQModelCharacter`, `SQBone`, `SQPhysics`, `SQRigidBody`, `SQJoint`, `SQPointLight`, `SQNull3D`, `SQLine` | stubs: every method returns null, and each one is logged once |
 
 An unknown method on any of these classes logs a warning once and returns null, so scripts keep
@@ -107,6 +107,20 @@ running.
 frameworks key pointer semantics on it: under any other name their buttons keep gamepad focus
 once hovered, so a button the player touched would stay in its hover image. Touch input here
 drives the mouse pointer, so the desktop name is the right one.
+
+#### Paths, transitions and text tags
+
+* Bézier paths (`setBezier` points after `beginBezier`, or a framework's Bézier move): up to four
+  points form one curve of that degree. Longer paths are consecutive cubic segments of four
+  points, each one starting where the previous one ends (frameworks repeat the joint point), and
+  each segment takes an equal share of the time. A last lone point is reached in a straight line.
+* `transition(src, dst, rate, rule, time, tempo)`: a time of 0 or less jumps to the end alpha and
+  leaves the sprite's own alpha alone. With a rule image, a transition towards a lower alpha runs
+  the rule reversed.
+* `setColor(r, g, b)` without a time sets the colour at once; `stopAction()` jumps every running
+  action to its end; `fadeinScreen(time)` keeps the colour of the screen fade.
+* Text markup: `<I>` ... `</I>` draws italic (the font's italic face, or an oblique slant when it
+  has none) and `<center>` centres each line in the text field.
 
 #### Text typing (`SQText`)
 
@@ -177,6 +191,11 @@ what the save asked for (frameworks purge those entries afterwards), and the loa
 information rather than as a warning. A missing path for a native closure, closure or thread is
 still a warning.
 
+After the hooks run, each restored instance whose `m_LastActionInfo.transition` table has no
+`transition_timer` gets one: the elapsed time of the transition restored on its `m_Sprite`
+(0 without a sprite). Frameworks replay the last action from that table after a load and read the
+field, which the reference runtime fills from its own reset callbacks.
+
 Values are written as a `u8` kind (null, i32, f32, bool, ref) followed by the payload. On load,
 threads are created first. Native closures are matched by their C function, because Squirrel
 re-registers its base library every time a thread is created. The format version is 2; files of
@@ -188,14 +207,44 @@ invalid thread record says which call frame failed.
 | File | Role |
 | --- | --- |
 | `DieselBridge.h/.mm` | Objective-C++ face of DieselCore: archive, engine, display list as C structs, media commands, message boxes, Vorbis decoder |
-| `DieselStageView.swift` | `DieselScene` (fixed canvas, aspect-fit, 60 FPS), `DieselRenderer` (one reused `SKSpriteNode` per drawable), texture cache (ImageIO, trimmed images, LRU of about 192 MB, large images decoded in the background), effects shader, touch input |
+| `DieselStageView.swift` | `DieselScene` (fixed canvas, aspect-fit, 60 FPS), `DieselRenderer` (one reused `SKSpriteNode` per drawable), texture cache (ImageIO, trimmed images, LRU of about 128 MB, large images decoded in the background two at a time, save thumbnails re-checked on disk at most twice a second), effects shader, touch input |
 | `DieselText.swift` | fonts from the archive (CoreText), glyph metrics for the engine, glyph textures |
 | `DieselSession.swift` | Owns the engine, the menu actions and the log: every DieselCore message (info, warnings, errors) goes to `Documents/DieselLogs/<game>-<hash>.txt`, visible in the Files app and shared from the native menu ("Compartir registro"), rotated at 2 MB |
-| `DieselAudioManager.swift` | `AVAudioEngine`. Each sound runs player → varispeed (pitch) → delay (echo) → reverb → mixer. Ogg is streamed through stb_vorbis with seamless loop points, and the RMS level is reported back to the engine. |
+| `DieselAudioManager.swift` | `AVAudioEngine`. Each sound runs player → varispeed (pitch) → [delay (echo) → reverb, attached when first needed] → its own mixer (volume, pan) → main mixer, always in stereo. Ogg is streamed through stb_vorbis with seamless loop points; the RMS level and the lip-sync pulse (RMS on the 16-bit scale, 0..32767) are reported back to the engine. The whole graph is rebuilt when iOS resets its media services. |
 | `Logic/DieselAudioGate.swift` | Pure rules for when audio may play (background, interruptions, waiting for the player) and when to reclaim the audio session; also built as the `DieselAppLogic` package target for tests |
-| `DieselMovieManager.swift` | `AVPlayer` + `AVAssetResourceLoaderDelegate` (scheme `sqpak://`) reading byte ranges straight from the archive, drawn with `SKVideoNode` |
+| `DieselMovieManager.swift` | `AVPlayer` + `AVAssetResourceLoaderDelegate` (scheme `sqpak://`) reading byte ranges straight from the archive, drawn with `SKVideoNode`. Seeks wait until the item is ready and land exactly; a looping movie plays again once its seek back to the start completes; a movie that fails is reported finished. Movies hold while the native menu or a dialog is open, during interruptions and when the headphones are unplugged. |
 | `DieselSession.swift` | owns the engine and the managers, pumps one frame per scene update, reports performance |
 | `DieselContainerView.swift` | SwiftUI screen: native menu, script message boxes, performance overlay |
+
+### Blend modes and the effects shader
+
+| `BLEND_MODE` | Drawn as |
+| --- | --- |
+| 0 disable | the source replaces the destination |
+| 1 normal | alpha blending |
+| 2 add, 3 sub | additive and subtractive |
+| 4 multiply | multiply weighted by the source alpha (transparent pixels leave the destination as is) |
+| 5 screen | screen |
+| 6 overlay | approximated: a sprite cannot read the colour below it, so the shader outputs the colour around neutral grey and draws it as 2 × source × destination. Exact for the darker half of the destination; brighter areas take the tint more strongly than a true overlay |
+
+Other values draw as normal, except a few extended ones that map to the nearest of the above.
+
+Effects run in one SpriteKit shader whose variants declare only the per-node attributes they use,
+at most 12 `vec4` (a GPU limit on what reaches the fragment shader). Every effect is computed
+over the drawable's whole source rectangle, so trimmed images and cropped sources keep their
+centres and amplitudes. The linear colour effects (hue in turns, saturation, monochrome, sepia,
+negative, balance, brightness, shading tint, glow) are folded into one colour matrix. Ripple and
+raster amplitudes are in source pixels. If a drawable asks for more effects than fit, lens,
+radial and directional blur and colour level are dropped first, then the waves, and the log says
+so once. Shaders are cached by variant and texture, least recently used out first.
+
+Masks: a mask sprite (`setMask` with an `SQSpriteMask`) masks in screen space. The masked
+drawable samples the mask through both transforms (its own and the mask sprite's position,
+pivot, scale and rotation), so a tint the size of the screen shows only where the mask lies.
+Outside the mask nothing shows. `setDiffuseOnly(true)` uses the mask image's alpha as the
+silhouette (stencils of character images); otherwise its luminance. The mask sprite's alpha
+scales the result, and a hidden mask sprite hides what it masks. Solid colour fills run the same
+shader when they are masked, in a rule transition or have colour effects.
 
 Gestures:
 

@@ -1,18 +1,29 @@
 import AVFoundation
 import SpriteKit
+import UIKit
 import UniformTypeIdentifiers
 
 /// Movies of Diesel games (SQSprite.createMovie): H.264/AAC MP4 payloads played by AVPlayer
 /// straight from the SQPAK01 through an AVAssetResourceLoaderDelegate (byte ranges, no temporary
 /// copy) and drawn in the stage with SKVideoNode.
+///
+/// Seeks wait for the item to be ready and land exactly (zero tolerance); a looping movie seeks
+/// back to the start and only plays again once that seek completed. A movie whose item fails, or
+/// that fails to play to its end, is reported finished so scripts waiting for it carry on.
 final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
     static let scheme = "sqpak"
 
     private let archive: DSLArchive
-    private let loaderQueue = DispatchQueue(label: "diesel.movie.loader")
+    private let loaderQueue = DispatchQueue(label: "diesel.movie.loader", qos: .userInitiated)
     private var movies: [UInt32: Movie] = [:]
+    private var failedPlays: Set<UInt32> = []
+    private var observers: [NSObjectProtocol] = []
     private var muted = false
     private var inBackground = false
+    /// An audio interruption, or the headphones unplugged: resumed by iOS, by the player
+    /// ("Reanudar audio") or when the app becomes active again.
+    private var interrupted = false
+    private var menuPaused = false
     var log: ((String) -> Void)?
 
     private final class Movie {
@@ -24,7 +35,15 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
         var playing = false
         var paused = false
         var finished = false
-        var observer: NSObjectProtocol?
+        /// Seek requested before the item was ready to play (applied once it is).
+        var pendingSeekMs: Double?
+        var seeking = false
+        var seekGeneration = 0
+        /// Position reported while a seek is pending or running.
+        var reportedSeekPosMs: Double = 0
+        var endObserver: NSObjectProtocol?
+        var failObserver: NSObjectProtocol?
+        var statusObservation: NSKeyValueObservation?
 
         init(id: UInt32, path: String, player: AVPlayer) {
             self.id = id
@@ -37,10 +56,64 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
     init(archive: DSLArchive) {
         self.archive = archive
         super.init()
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+        observers.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] note in
+            guard let self, let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            switch type {
+            case .began:
+                self.interrupted = true
+                self.pauseActivePlayers()
+            case .ended:
+                let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                if AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
+                    self.interrupted = false
+                    self.resumeActivePlayers()
+                }
+            @unknown default:
+                break
+            }
+        })
+        observers.append(center.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] note in
+            guard let self, let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+            switch reason {
+            case .oldDeviceUnavailable:
+                self.interrupted = true
+                self.pauseActivePlayers()
+            case .newDeviceAvailable, .routeConfigurationChange, .override:
+                self.resumeActivePlayers()
+            default:
+                break
+            }
+        })
+        observers.append(center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.interrupted else { return }
+            self.interrupted = false
+            self.resumeActivePlayers()
+        })
     }
 
     deinit {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
         for movie in movies.values { remove(movie) }
+    }
+
+    private var canPlay: Bool { !inBackground && !interrupted && !menuPaused }
+
+    private func pauseActivePlayers() {
+        for movie in movies.values { movie.player.pause() }
+    }
+
+    private func resumeActivePlayers() {
+        guard canPlay else { return }
+        for movie in movies.values where movie.playing && !movie.paused && !movie.seeking {
+            movie.player.play()
+        }
     }
 
     private func url(for key: String) -> URL? {
@@ -51,25 +124,76 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
         return components.url
     }
 
+    /// Seeks exactly to `ms` once the item is ready; `resumeAfter` plays again when it lands.
+    private func performSeek(_ movie: Movie, ms: Double, resumeAfter: Bool) {
+        let clampedMs = ms.isFinite ? max(0, ms) : 0
+        movie.reportedSeekPosMs = clampedMs
+        movie.seeking = true
+        guard movie.player.currentItem?.status == .readyToPlay else {
+            movie.pendingSeekMs = clampedMs
+            return
+        }
+        movie.pendingSeekMs = nil
+        movie.seekGeneration &+= 1
+        let generation = movie.seekGeneration
+        let target = CMTime(seconds: clampedMs / 1000.0, preferredTimescale: 600)
+        movie.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak movie] finished in
+            DispatchQueue.main.async {
+                guard let self, let movie, self.movies[movie.id] === movie, movie.seekGeneration == generation else { return }
+                movie.seeking = false
+                if resumeAfter && finished && movie.playing && !movie.paused && self.canPlay {
+                    movie.player.play()
+                }
+            }
+        }
+    }
+
+    private func markFailed(_ movie: Movie, reason: String?) {
+        movie.playing = false
+        movie.paused = false
+        movie.finished = true
+        movie.pendingSeekMs = nil
+        movie.seeking = false
+        movie.player.pause()
+        if let reason, !reason.isEmpty {
+            log?("Error de vídeo (\(movie.path)): \(reason)")
+        }
+    }
+
     func handle(_ command: DSLMediaCommand) {
         switch command.op {
         case .load:
             load(id: command.mediaId, path: command.path)
         case .play:
-            guard let movie = movies[command.mediaId] else { return }
-            if movie.finished || movie.player.currentTime() >= (movie.player.currentItem?.duration ?? .zero) {
-                movie.player.seek(to: .zero)
+            guard let movie = movies[command.mediaId] else {
+                failedPlays.insert(command.mediaId)  // reported finished on the next update
+                return
             }
+            failedPlays.remove(command.mediaId)
+            if movie.player.currentItem?.status == .failed {
+                markFailed(movie, reason: movie.player.currentItem?.error?.localizedDescription)
+                return
+            }
+            let duration = movie.player.currentItem?.duration ?? .invalid
+            let atEnd = duration.isValid && duration.isNumeric && duration.seconds > 0
+                && movie.player.currentTime() >= duration
+            let needsRewind = (movie.finished || atEnd) && movie.pendingSeekMs == nil
             movie.finished = false
             movie.paused = false
             movie.playing = true
-            if !inBackground { movie.player.play() }
+            if needsRewind {
+                performSeek(movie, ms: 0, resumeAfter: true)
+            } else if !movie.seeking && canPlay {
+                movie.player.play()
+            }
         case .stop:
+            failedPlays.remove(command.mediaId)
             guard let movie = movies[command.mediaId] else { return }
-            movie.player.pause()
-            movie.player.seek(to: .zero)
             movie.playing = false
             movie.paused = false
+            movie.finished = false
+            movie.player.pause()
+            performSeek(movie, ms: 0, resumeAfter: false)
         case .pause:
             if let movie = movies[command.mediaId] {
                 movie.paused = true
@@ -78,11 +202,14 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
         case .resume:
             if let movie = movies[command.mediaId], movie.playing {
                 movie.paused = false
-                if !inBackground { movie.player.play() }
+                if !movie.seeking && canPlay { movie.player.play() }
             }
         case .seek:
-            movies[command.mediaId]?.player.seek(to: CMTime(seconds: command.valueMs / 1000, preferredTimescale: 600))
+            if let movie = movies[command.mediaId] {
+                performSeek(movie, ms: command.valueMs, resumeAfter: movie.playing && !movie.paused)
+            }
         case .unload:
+            failedPlays.remove(command.mediaId)
             if let movie = movies.removeValue(forKey: command.mediaId) { remove(movie) }
         case .preload:
             break
@@ -92,6 +219,7 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     private func load(id: UInt32, path: String) {
+        failedPlays.remove(id)
         if let old = movies.removeValue(forKey: id) { remove(old) }
         guard let entry = archive.entry(forPath: path) else {
             log?("Vídeo no encontrado en el .pak: \(path)")
@@ -109,15 +237,41 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
         player.isMuted = muted
         player.actionAtItemEnd = .pause
         let movie = Movie(id: id, path: path, player: player)
-        movie.observer = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item,
-                                                                queue: .main) { [weak self, weak movie] _ in
+        let center = NotificationCenter.default
+        movie.endObserver = center.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item,
+                                               queue: .main) { [weak self, weak movie] _ in
             guard let self, let movie, self.movies[id] === movie, movie.playing else { return }
             if movie.loop {
-                movie.player.seek(to: .zero)
-                if !self.inBackground && !movie.paused { movie.player.play() }
+                self.performSeek(movie, ms: 0, resumeAfter: true)
             } else {
                 movie.playing = false
+                movie.paused = false
                 movie.finished = true
+            }
+        }
+        movie.failObserver = center.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item,
+                                                queue: .main) { [weak self, weak movie] note in
+            guard let self, let movie, self.movies[id] === movie else { return }
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+            self.markFailed(movie, reason: error?.localizedDescription)
+        }
+        movie.statusObservation = item.observe(\.status, options: [.new]) { [weak self, weak movie] observed, _ in
+            let status = observed.status
+            let message = observed.error?.localizedDescription
+            DispatchQueue.main.async {
+                guard let self, let movie, self.movies[id] === movie else { return }
+                switch status {
+                case .readyToPlay:
+                    if let target = movie.pendingSeekMs {
+                        self.performSeek(movie, ms: target, resumeAfter: movie.playing && !movie.paused)
+                    } else if movie.playing && !movie.paused && !movie.seeking && self.canPlay {
+                        movie.player.play()
+                    }
+                case .failed:
+                    self.markFailed(movie, reason: message)
+                default:
+                    break
+                }
             }
         }
         movies[id] = movie
@@ -125,14 +279,26 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
 
     private func remove(_ movie: Movie) {
         movie.playing = false
+        movie.paused = false
+        movie.seeking = false
+        movie.pendingSeekMs = nil
+        movie.seekGeneration &+= 1
         movie.player.pause()
-        movie.player.currentItem?.cancelPendingSeeks()
-        movie.player.currentItem?.asset.cancelLoading()
-        movie.node.removeFromParent()
-        if let observer = movie.observer {
+        movie.statusObservation?.invalidate()
+        movie.statusObservation = nil
+        if let observer = movie.endObserver {
             NotificationCenter.default.removeObserver(observer)
-            movie.observer = nil
+            movie.endObserver = nil
         }
+        if let observer = movie.failObserver {
+            NotificationCenter.default.removeObserver(observer)
+            movie.failObserver = nil
+        }
+        if let item = movie.player.currentItem {
+            item.cancelPendingSeeks()
+            item.asset.cancelLoading()
+        }
+        movie.node.removeFromParent()
         movie.player.replaceCurrentItem(with: nil)
     }
 
@@ -151,13 +317,28 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
             }
         }
         for movie in movies.values {
-            let position = movie.player.currentTime().seconds
-            let duration = movie.player.currentItem?.duration.seconds ?? 0
-            engine.reportMedia(movie.id, movie: true, playing: movie.playing && !movie.paused && !inBackground && !movie.finished,
+            let positionMs: Double
+            if movie.seeking || movie.pendingSeekMs != nil {
+                positionMs = movie.reportedSeekPosMs
+            } else {
+                let seconds = movie.player.currentTime().seconds
+                positionMs = seconds.isFinite ? max(0, seconds * 1000) : 0
+            }
+            let durationSeconds = movie.player.currentItem?.duration.seconds ?? 0
+            let durationMs = durationSeconds.isFinite ? max(0, durationSeconds * 1000) : 0
+            engine.reportMedia(movie.id, movie: true,
+                               playing: movie.playing && !movie.paused && canPlay && !movie.finished,
                                finished: movie.finished,
-                               positionMs: position.isFinite ? position * 1000 : 0,
-                               durationMs: duration.isFinite ? duration * 1000 : 0, amplitude: 0, pulse: 0)
+                               positionMs: positionMs,
+                               durationMs: durationMs, amplitude: 0, pulse: 0)
             movie.finished = false
+        }
+        if !failedPlays.isEmpty {
+            for id in failedPlays {
+                engine.reportMedia(id, movie: true, playing: false, finished: true,
+                                   positionMs: 0, durationMs: 0, amplitude: 0, pulse: 0)
+            }
+            failedPlays.removeAll()
         }
     }
 
@@ -166,22 +347,66 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
         for movie in movies.values { movie.player.isMuted = muted }
     }
 
+    /// The native menu or a dialog covers the game: movies hold their frame meanwhile.
+    func setMenuPaused(_ paused: Bool) {
+        guard menuPaused != paused else { return }
+        menuPaused = paused
+        if paused {
+            pauseActivePlayers()
+        } else {
+            resumeActivePlayers()
+        }
+    }
+
     func pauseAll() {
         inBackground = true
-        for movie in movies.values { movie.player.pause() }
+        pauseActivePlayers()
     }
 
     func resumeAll() {
         inBackground = false
-        for movie in movies.values where movie.playing && !movie.paused { movie.player.play() }
+        resumeActivePlayers()
+    }
+
+    /// "Reanudar audio": the player wants sound back after an interruption or a route change.
+    func resumeFromUser() {
+        interrupted = false
+        resumeActivePlayers()
     }
 
     func shutdown() {
+        failedPlays.removeAll()
         for movie in movies.values { remove(movie) }
         movies.removeAll()
     }
 
     // MARK: AVAssetResourceLoaderDelegate (runs on loaderQueue)
+
+    /// Answers a byte range in 512 KB pieces, one per queue turn, so a cancelled request (a seek
+    /// or an unload) stops between pieces instead of after the whole range.
+    private func pumpChunk(_ loadingRequest: AVAssetResourceLoadingRequest,
+                           dataRequest: AVAssetResourceLoadingDataRequest,
+                           entry: DSLPakEntry, offset: UInt64, end: UInt64) {
+        if loadingRequest.isCancelled { return }
+        if offset >= end {
+            loadingRequest.finishLoading()
+            return
+        }
+        let length = min(UInt64(512 * 1024), end - offset)
+        guard let data = archive.data(for: entry, offset: offset, length: length), !data.isEmpty else {
+            loadingRequest.finishLoading(with: NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotDecodeContentData))
+            return
+        }
+        dataRequest.respond(with: data)
+        let next = offset + UInt64(data.count)
+        if next >= end {
+            loadingRequest.finishLoading()
+        } else {
+            loaderQueue.async { [weak self] in
+                self?.pumpChunk(loadingRequest, dataRequest: dataRequest, entry: entry, offset: next, end: end)
+            }
+        }
+    }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
@@ -198,23 +423,14 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
             info.isByteRangeAccessSupported = true
         }
         if let request = loadingRequest.dataRequest {
-            var offset = UInt64(max(0, request.requestedOffset))
+            let start = UInt64(max(0, request.requestedOffset))
             let end: UInt64 = request.requestsAllDataToEndOfResource
                 ? entry.length
-                : min(entry.length, offset + UInt64(max(0, request.requestedLength)))
-            let chunk: UInt64 = 1 << 20
-            while offset < end {
-                if loadingRequest.isCancelled { return true }
-                let length = min(chunk, end - offset)
-                guard let data = archive.data(for: entry, offset: offset, length: length), !data.isEmpty else {
-                    loadingRequest.finishLoading(with: NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotDecodeContentData))
-                    return true
-                }
-                request.respond(with: data)
-                offset += UInt64(data.count)
-            }
+                : min(entry.length, start + UInt64(max(0, request.requestedLength)))
+            pumpChunk(loadingRequest, dataRequest: request, entry: entry, offset: start, end: end)
+        } else {
+            loadingRequest.finishLoading()
         }
-        loadingRequest.finishLoading()
         return true
     }
 }

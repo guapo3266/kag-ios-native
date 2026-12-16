@@ -16,7 +16,7 @@ typedef NS_ENUM(NSInteger, DSLFx) {
     DSLFxNegaposi,
     DSLFxBrightness,
     DSLFxSaturation,
-    DSLFxHue,
+    DSLFxHue,  // normalized hue shift in turns (0..1 = 0..360 degrees)
     DSLFxGlow,
     DSLFxBalanceR,
     DSLFxBalanceG,
@@ -64,12 +64,19 @@ typedef struct {
     uint32_t subId;
     uint32_t parentId;
     uint8_t kind;
-    uint8_t blend;      // 0 disable, 1 normal (alpha), 2 add, 3 subtract, 4 multiply, 5 screen, 6..20 extended
+    uint8_t blend;      // 0 disable, 1 normal (alpha), 2 add, 3 subtract, 4 multiply, 5 screen, 6 overlay, 7..20 extended
     uint8_t filtering;  // 0 nearest, 1 linear
     uint8_t shadow;
+    uint8_t italic;
     int32_t texture;    // image key / font name (glyphs)
     int32_t text;       // glyph character (UTF-8)
     int32_t mask;
+    uint8_t maskHasTransform;  // 1 when mask uses screen-space rect/transform from SQSpriteMask
+    uint8_t maskDiffuseOnly;   // 1: sample mask alpha silhouette (setDiffuseOnly); 0: luminance
+    float maskX, maskY, maskW, maskH;
+    float maskPivotX, maskPivotY;
+    float maskScaleX, maskScaleY, maskRotation;
+    float maskAlpha;
     int32_t displacementMap;
     int32_t rule;
     float fontSize;

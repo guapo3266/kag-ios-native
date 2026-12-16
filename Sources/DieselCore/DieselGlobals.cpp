@@ -60,7 +60,9 @@ SQInteger g_RandomI(HSQUIRRELVM v) {
         lo = a.integer(0);
         hi = a.integer(1);
     } else if (a.count() == 1) {
-        hi = a.integer(0) - 1;
+        int n = a.integer(0);
+        if (n <= 0) return retInt(v, 0);
+        hi = n - 1;
     }
     if (hi < lo) std::swap(lo, hi);
     std::uniform_int_distribution<int> dist(lo, hi);
@@ -209,6 +211,10 @@ SQInteger g_FileMove(HSQUIRRELVM v) {
     DieselVM *d = D(v);
     std::string src = d->sandboxPath(a.str(0)), dst = d->sandboxPath(a.str(1));
     if (src.empty() || dst.empty()) return retBool(v, false);
+    FILE *check = std::fopen(src.c_str(), "rb");
+    if (!check) return retBool(v, false);
+    std::fclose(check);
+    if (src == dst) return retBool(v, true);
     size_t slash = dst.find_last_of('/');
     if (slash != std::string::npos) d->ensureDirectory(dst.substr(0, slash));
     std::remove(dst.c_str());

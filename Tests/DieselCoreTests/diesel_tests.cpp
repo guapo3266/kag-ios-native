@@ -820,11 +820,11 @@ TEST(unknown_methods_are_safe_and_3d_stubs) {
         "s.setSomethingNew(3);\n"
         "local m = SQModel(); m.load(\"x\"); m.setPosition(Vector3D(1, 2, 3));\n"
         "local p = SQParticle(); p.create(\"media/image/spark.png\"); p.start(); Particle <- p.isActivle();\n"
-        "local d = SQDes(); Des <- d.encrypt(\"abc\");\n"
+        "local d = SQDes(\"DES\"); Des <- d.getLatestDroppedFileName() + \"|\" + d.isDroppedFile() + \"|\" + d.getRunStates();\n"
         "Rand <- RandomI(3, 3); Rf <- RandomF(); W <- GetScreenWidth();\n"));
     CHECK_EQ(env.eval("Unknown"), std::string("0"));
     CHECK_EQ(env.eval("Particle"), std::string("true"));
-    CHECK_EQ(env.eval("Des"), std::string("abc"));
+    CHECK_EQ(env.eval("Des"), std::string("|false|1"));
     CHECK_EQ(env.eval("Rand"), std::string("3"));
     CHECK_EQ(env.eval("Rf >= 0 && Rf < 1"), std::string("true"));
     CHECK_EQ(env.eval("W"), std::string("1280"));
@@ -2468,6 +2468,7 @@ TEST(diesel_tempo_curves_and_bezier_spline_3d_restore) {
         sp.createColor(10, 10, ColorF(1, 1, 1, 1));
         sp.move3D(0, 0, 0, 0, 0);
         sp.resetBezier();
+        sp.setBezier(0, 0, 0);
         sp.setBezier(100, 200, 50);
         sp.setBezier(200, 0, 100);
         sp.beginBezier(400, 0);
@@ -2600,6 +2601,409 @@ TEST(vorbis_set_loop_and_app_particle_fullscreen_bindings) {
     CHECK_EQ(env.eval("fsOk == 0 && lpOk == 0 && upOk == 0 && pOk == 0 && pl.len() == 0"), std::string("true"));
     CHECK_EQ(env.host.warnings(), 0);
     CHECK_EQ(env.host.errors(), 0);
+}
+
+// ------------------------------------------------------------------ release 19 regressions
+
+TEST(sqfile_readstring_returns_null_at_eof_in_every_mode) {
+    // The framework's load loops (LoadDataVal and friends) read with readString(false) until null.
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "readstring_eof");
+    CHECK(env.run(R"(
+        local f = SQFile();
+        f.open("data/vals.bin", "w");
+        f.writeString("key", true); f.writeString("a\nb", true);
+        f.close();
+        local g = SQFile();
+        g.open("data/vals.bin", "r");
+        Nul <- [];
+        local guard = 0;
+        while (guard++ < 10) { local s = g.readString(false); if (s == null) break; Nul.append(s); }
+        NulAgain <- g.readString(0);
+        g.close();
+        local h = SQFile();
+        h.open("data/lines.txt", "w"); h.writeString("x,1\ny,2\n"); h.close();
+        local k = SQFile(); k.open("data/lines.txt", "r");
+        Lines <- [];
+        guard = 0;
+        while (guard++ < 10) { local s = k.readString(1); if (s == null) break; Lines.append(s); }
+        LineEof <- k.readString(true);
+        k.close();
+    )"));
+    CHECK_EQ(env.eval("Nul.len()"), std::string("2"));
+    CHECK_EQ(env.eval("Nul[0] + \"|\" + Nul[1]"), std::string("key|a\nb"));
+    CHECK_EQ(env.eval("NulAgain"), std::string("null"));
+    CHECK_EQ(env.eval("Lines.len()"), std::string("2"));
+    CHECK_EQ(env.eval("Lines[1]"), std::string("y,2"));
+    CHECK_EQ(env.eval("LineEof"), std::string("null"));
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(two_finger_gestures_match_touches_by_id_not_order) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.addText("media/script/main.nut", R"(
+        local app = SQApp();
+        steps <- 0; right <- 0;
+        while(true) {
+            local w = app.getMouseWheelState();
+            if (w != 4) steps += w == 6 ? 1 : -1;
+            if (app.getMouseButtonStateR() == MOUSE_PUSH) right++;
+            Suspend();
+        }
+    )", "script", "nut");
+    Env env(w, "gesture_ids");
+    CHECK(env.vm->start());
+    auto &vm = *env.vm;
+    DieselGestures input;
+    auto tick = [&]() { input.advance(vm, 1.0 / 60); vm.tick(1.0 / 60); };
+    auto touch = [](int id, float x, float y, int phase) { return Contact{{id, x, y, phase}, x, y}; };
+    // Both fingers land in one event; UIKit then lists them in the opposite order.
+    input.submit(vm, {touch(7, 10, 100, 0), touch(9, 60, 140, 0)}, 200, 1.0);
+    input.submit(vm, {touch(9, 61, 141, 1), touch(7, 11, 100, 1)}, 200, 1.05);
+    input.submit(vm, {touch(9, 61, 141, 3), touch(7, 11, 100, 3)}, 200, 1.1);
+    for (int i = 0; i < 3; ++i) tick();
+    CHECK_EQ(env.eval("right"), std::string("1"));
+    CHECK_EQ(env.eval("steps"), std::string("0"));
+    // A second finger joining a press, reported first, is still the same two-finger tap.
+    input.submit(vm, {touch(5, 30, 30, 0)}, 200, 1.5);
+    input.submit(vm, {touch(6, 80, 80, 0), touch(5, 30, 30, 2)}, 200, 1.55);
+    input.submit(vm, {touch(6, 80, 80, 3), touch(5, 30, 30, 3)}, 200, 1.6);
+    for (int i = 0; i < 3; ++i) tick();
+    CHECK_EQ(env.eval("right"), std::string("2"));
+    // A two-finger swipe up with swapped order scrolls by the shared motion.
+    input.submit(vm, {touch(3, 10, 100, 0), touch(4, 60, 140, 0)}, 200, 2.0);
+    input.submit(vm, {touch(4, 60, 74, 1), touch(3, 10, 34, 1)}, 200, 2.1);
+    input.submit(vm, {touch(4, 60, 74, 3), touch(3, 10, 34, 3)}, 200, 2.2);
+    for (int i = 0; i < 6; ++i) tick();
+    CHECK_EQ(env.eval("steps"), std::string("3"));
+    CHECK_EQ(env.eval("right"), std::string("2"));
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(vorbis_loop_wraps_on_early_end_of_stream_and_seeks_to_start) {
+    std::string ogg = readFile(fs::path("Tests") / "DieselCoreTests" / "fixtures" / "tone_stereo.ogg");
+    CHECK(ogg.size() > 1000);
+    if (ogg.size() <= 1000) return;
+    std::vector<unsigned char> data(ogg.begin(), ogg.end());
+    DieselVorbis *clean = dv_open_memory(data.data(), static_cast<int>(data.size()));
+    CHECK(clean != nullptr);
+    if (!clean) return;
+    const long long frames = dv_total_frames(clean);
+    CHECK(frames > 6000 && frames < 7000);
+    CHECK_EQ(dv_channels(clean), 2);
+    std::vector<float> l(4096), r(4096);
+    float *bufs[2] = {l.data(), r.data()};
+    CHECK_EQ(dv_read(clean, bufs, 2, 1000), 1000);
+    CHECK_EQ(dv_seek(clean, 0), 1);
+    CHECK_EQ(dv_tell(clean), 0LL);
+    // setLoop(count, start, 0) loops from `start` to the end of the file.
+    dv_set_loop(clean, -1, 100, 0);
+    long long readTotal = 0;
+    for (int i = 0; i < 6; ++i) readTotal += dv_read_looped(clean, bufs, 2, 4096);
+    CHECK_EQ(readTotal, 6LL * 4096);
+    CHECK(dv_tell(clean) >= 2205 && dv_tell(clean) <= frames);
+    dv_close(clean);
+
+    // The last page claims more samples than the stream decodes: the loop wraps instead of stopping.
+    const size_t lastPage = ogg.rfind("OggS");
+    CHECK(lastPage != std::string::npos && lastPage + 14 <= data.size());
+    if (lastPage == std::string::npos || lastPage + 14 > data.size()) return;
+    long long granule = 0;
+    std::memcpy(&granule, data.data() + lastPage + 6, 8);
+    granule += 3000;
+    std::memcpy(data.data() + lastPage + 6, &granule, 8);
+    // Re-sign the page (Ogg CRC-32, polynomial 0x04c11db7, over the page with a zero CRC field).
+    size_t pageLen = 27 + data[lastPage + 26];
+    for (size_t k = 0; k < data[lastPage + 26]; ++k) pageLen += data[lastPage + 27 + k];
+    CHECK(lastPage + pageLen <= data.size());
+    std::memset(data.data() + lastPage + 22, 0, 4);
+    uint32_t crc = 0;
+    for (size_t k = 0; k < pageLen && lastPage + k < data.size(); ++k) {
+        crc ^= static_cast<uint32_t>(data[lastPage + k]) << 24;
+        for (int bit = 0; bit < 8; ++bit) crc = (crc & 0x80000000u) ? (crc << 1) ^ 0x04c11db7u : crc << 1;
+    }
+    std::memcpy(data.data() + lastPage + 22, &crc, 4);
+    DieselVorbis *longer = dv_open_memory(data.data(), static_cast<int>(data.size()));
+    CHECK(longer != nullptr);
+    if (!longer) return;
+    CHECK(dv_total_frames(longer) >= frames + 3000);
+    dv_set_loop(longer, -1, 0, 0);
+    readTotal = 0;
+    for (int i = 0; i < 8; ++i) readTotal += dv_read_looped(longer, bufs, 2, 4096);
+    CHECK_EQ(readTotal, 8LL * 4096);
+    dv_close(longer);
+}
+
+TEST(bezier_move_uses_script_points_as_cubic_segments) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "bezier_cubic");
+    auto num = [&](const std::string &e) { return std::atof(env.eval(e).c_str()); };
+    CHECK(env.run(R"(
+        sp <- SQSprite("bz"); sp.createColor(10, 10, ColorF(1, 1, 1, 1));
+        sp.setPosition(500, 500);
+        sp.resetBezier();
+        sp.setBezier(0, 0); sp.setBezier(0, 100); sp.setBezier(100, 100); sp.setBezier(100, 0);
+        sp.beginBezier(400, 0);
+    )"));
+    // The curve starts at the script's first point, never at the sprite's previous position.
+    CHECK(std::fabs(num("sp.getPosition().x")) < 0.01 && std::fabs(num("sp.getPosition().y")) < 0.01);
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);  // t = 0.5 on the cubic (0,0)-(0,100)-(100,100)-(100,0) => (50, 75)
+    CHECK(std::fabs(num("sp.getPosition().x") - 50.0) < 0.5);
+    CHECK(std::fabs(num("sp.getPosition().y") - 75.0) < 0.5);
+    // setPosition ends the path where the script put the sprite.
+    CHECK(env.run("sp.setPosition(7, 8);"));
+    env.vm->tick(0.1);
+    CHECK(std::fabs(num("sp.getPosition().x") - 7.0) < 0.01 && std::fabs(num("sp.getPosition().y") - 8.0) < 0.01);
+
+    // Seven points as BezierMove sends them (the joint repeated): two cubic segments, equal time.
+    CHECK(env.run(R"(
+        sp.resetBezier();
+        sp.setBezier(0, 0); sp.setBezier(0, 100); sp.setBezier(100, 100); sp.setBezier(100, 0);
+        sp.setBezier(100, 0); sp.setBezier(100, -100); sp.setBezier(200, -100); sp.setBezier(200, 0);
+        sp.beginBezier(400, 0);
+    )"));
+    env.vm->tick(0.1);  // t = 0.25: middle of the first segment
+    CHECK(std::fabs(num("sp.getPosition().x") - 50.0) < 0.5 && std::fabs(num("sp.getPosition().y") - 75.0) < 0.5);
+    env.vm->tick(0.1);  // t = 0.5: the joint
+    CHECK(std::fabs(num("sp.getPosition().x") - 100.0) < 0.5 && std::fabs(num("sp.getPosition().y")) < 0.5);
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);
+    CHECK(std::fabs(num("sp.getPosition().x") - 200.0) < 0.5 && std::fabs(num("sp.getPosition().y")) < 0.5);
+    CHECK_EQ(env.eval("sp.isMoving()"), std::string("false"));
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(sprite_mask_exports_screen_rect_alpha_and_diffuse_only) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/hero.png", bytes("\x89PNG"), "image", "png", 64, 64);
+    w.add("media/image/tint_mask.png", bytes("\x89PNG"), "image", "png", 32, 16);
+    Env env(w, "mask_rect");
+    CHECK(env.run(R"(
+        m <- SQSpriteMask("tint_mask_nut"); m.create("media/image/tint_mask.png");
+        m.setPosition(40, 30); m.setDiffuseOnly(true); m.setAlpha(0.5);
+        actor <- SQSprite("actor_nut"); actor.create("media/image/hero.png"); actor.setPosition(5, 6);
+        actor.setMask("tint_mask_nut");
+    )"));
+    const uint32_t maskId = static_cast<uint32_t>(std::atoi(env.eval("m.getObjectId()").c_str()));
+    const uint32_t actorId = static_cast<uint32_t>(std::atoi(env.eval("actor.getObjectId()").c_str()));
+    env.vm->tick(1.0 / 60);
+    bool found = false, maskDrawn = false;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.objectId == maskId) maskDrawn = true;
+        if (item.objectId != actorId) continue;
+        found = true;
+        CHECK_EQ(item.mask, std::string("media/image/tint_mask.png"));
+        CHECK(item.maskHasTransform && item.maskDiffuseOnly);
+        CHECK(item.maskX == 40.0f && item.maskY == 30.0f && item.maskW == 32.0f && item.maskH == 16.0f);
+        CHECK(item.maskScaleX == 1.0f && item.maskScaleY == 1.0f && item.maskRotation == 0.0f);
+        CHECK(std::fabs(item.maskAlpha - 0.5f) < 0.01f);
+    }
+    CHECK(found);
+    CHECK(!maskDrawn);  // a mask only shapes others; it is never drawn as an image of its own
+    CHECK(env.run("m.setVisible(false); m.setDiffuseOnly(false);"));
+    env.vm->tick(1.0 / 60);
+    found = false;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.objectId != actorId) continue;
+        found = true;
+        CHECK(item.maskHasTransform && !item.maskDiffuseOnly && item.maskAlpha == 0.0f);
+    }
+    CHECK(found);
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(text_italic_and_center_tags) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "italic_center");
+    TextObj text(env.vm.get());
+    text.fontSize = 20;  // test host advances ASCII by 10
+    text.fieldW = 100;
+    text.print("a<I>b</I>c", false);
+    text.layout();
+    CHECK_EQ(text.glyphCount, 3);
+    CHECK(!text.glyphs[0].italic && text.glyphs[1].italic && !text.glyphs[2].italic);
+    CHECK(text.glyphs[0].x == 0);
+    text.print("<center>ab</center><br>left", false);
+    text.layout();
+    const auto &g = text.glyphs;
+    CHECK(g.size() == 6 && g[0].x == 40 && g[1].x == 50);  // 20 px of text centred in 100
+    CHECK(g[2].x == 0 && g[2].y > g[0].y);                 // the next line is not centred
+    CHECK(env.run(R"(
+        tx <- SQText("it_nut"); tx.create("MAIN", 20, 300, 100);
+        tx.print("x<I>y</I>"); tx.pushAll();
+    )"));
+    const uint32_t txId = static_cast<uint32_t>(std::atoi(env.eval("tx.getObjectId()").c_str()));
+    env.vm->tick(1.0 / 60);
+    int italics = 0, plain = 0;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.objectId != txId || item.kind != DrawItem::Glyph || item.shadow) continue;
+        if (item.italic) ++italics; else ++plain;
+    }
+    CHECK_EQ(italics, 1);
+    CHECK_EQ(plain, 1);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(serializer_restores_text_effects_transition_timer_and_generic_props) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/hero.png", bytes("\x89PNG"), "image", "png", 64, 64);
+    w.add("media/image/map.png", bytes("\x89PNG"), "image", "png", 64, 64);
+    Env env(w, "roundtrip19");
+    CHECK(env.run(R"(
+        tx <- SQText("tx_nut"); tx.create("MAIN", 20, 300, 100);
+        tx.fadeCharacter(250, 0); tx.moveCharacter(250, 4, -6);
+        tx.setCharacterColor(2, -1, 1.0, 0.0, 0.0, 0, 0);
+        tx.setCharacterBaseAlpha(0.5); tx.setRubyBaseAlpha(0.25); tx.setShadowShadingParameter(0.75);
+        tx.print("abc");
+        sp <- SQSprite("sp_nut"); sp.create("media/image/hero.png");
+        sp.transition(0, 1, 0, "", 1000, 0);
+        disp <- SQDisplacementMap("disp_nut"); disp.create("media/image/map.png", 4);
+    )"));
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);
+    CHECK(env.run(R"(
+        saved <- { tx = tx, sp = sp, disp = disp };
+        restored <- {};
+        ok <- SerializeRootTable("rt19.dat", saved, null, null)
+              && DeserializeRootTable("rt19.dat", restored, null, null);
+    )"));
+    CHECK_EQ(env.eval("ok"), std::string("true"));
+    auto idOf = [&](const std::string &e) { return static_cast<uint32_t>(std::atoi(env.eval(e + ".getObjectId()").c_str())); };
+    CHECK(idOf("restored.tx") != idOf("tx"));
+    auto *t = dynamic_cast<TextObj *>(env.vm->object(idOf("restored.tx")));
+    auto *s = dynamic_cast<SpriteObj *>(env.vm->object(idOf("restored.sp")));
+    auto *g = dynamic_cast<GenericObj *>(env.vm->object(idOf("restored.disp")));
+    CHECK(t && s && g);
+    if (!t || !s || !g) return;
+    CHECK(t->charFx.enabled && t->charFx.timeMs == 250 && t->charFx.dx == 4 && t->charFx.dy == -6);
+    CHECK(t->charFx.fromAlpha == 0);
+    CHECK(t->charColors.count(2) == 1 && t->charColors[2].size() == 4);
+    CHECK(t->charColors[2][0] == 1.0f && t->charColors[2][1] == 0.0f);
+    CHECK(t->charBaseAlpha == 0.5f && t->rubyBaseAlpha == 0.25f && t->shadowShading == 0.75f);
+    CHECK(s->transitionTw.active);
+    CHECK(std::fabs(s->transitionProgress - 0.3f) < 0.02f);
+    CHECK_EQ(g->props["texture"], std::string("media/image/map.png"));
+    CHECK(std::fabs(std::atof(g->props["strength"].c_str()) - 4.0) < 1e-4);
+    for (int i = 0; i < 8; ++i) env.vm->tick(0.1);
+    CHECK(!s->transitionTw.active && s->transitionProgress == 1.0f);
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(transition_fade_out_colour_stop_action_screen_fade_colour_and_blur_reset) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/hero.png", bytes("\x89PNG"), "image", "png", 64, 64);
+    Env env(w, "transition19");
+    CHECK(env.run(R"(
+        sp <- SQSprite("fade_nut"); sp.create("media/image/hero.png");
+        sp.transition(1, 0, 0, "", 1000, 0);
+        app <- SQApp();
+    )"));
+    const uint32_t id = static_cast<uint32_t>(std::atoi(env.eval("sp.getObjectId()").c_str()));
+    auto *s = dynamic_cast<SpriteObj *>(env.vm->object(id));
+    CHECK(s != nullptr);
+    if (!s) return;
+    auto alphaOf = [&]() {
+        for (const auto &item : env.vm->drawItems()) {
+            if (item.objectId == id && item.kind == DrawItem::Image) return item.a;
+        }
+        return -1.0f;
+    };
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);
+    env.vm->tick(0.05);
+    // A fade-out without a rule image runs 1 -> 0 once: a quarter of the way it is at 0.75.
+    CHECK(std::fabs(alphaOf() - 0.75f) < 0.03f);
+    CHECK(env.run("sp.transition(1, 0, 0, \"\", 0, 0);"));
+    env.vm->tick(1.0 / 60);
+    CHECK(!s->transitionTw.active && s->transitionProgress == 0.0f && s->alpha == 1.0f);
+    CHECK(env.run("sp.transition(0, 1, 0, \"\", 0, 0);"));
+    env.vm->tick(1.0 / 60);
+    CHECK(std::fabs(alphaOf() - 1.0f) < 0.001f);
+
+    // setColor(r, g, b): three numbers are a colour, never a duration.
+    CHECK(env.run("sp.setColor(0.5, 0.25, 1.0);"));
+    CHECK(!s->colorTw.active && s->colorR == 0.5f && s->colorG == 0.25f && s->colorB == 1.0f);
+
+    // stopAction lands every running action on its final value.
+    CHECK(env.run("sp.setPosition(0, 0); sp.move(300, 200, 1000, 0); sp.fade(0, 1000);"));
+    env.vm->tick(0.1);
+    CHECK(env.run("sp.stopAction();"));
+    CHECK(s->x == 300.0f && s->y == 200.0f && s->alpha == 0.0f);
+    CHECK(!s->moveTw.active && !s->fadeTw.active);
+
+    // setBlur(false) also ends the motion trail.
+    CHECK(env.run("sp.setBlur(true, 4, 0.5, 2, 0); sp.setBlur(false);"));
+    CHECK(s->fx[FX_TRAIL_COUNT] == 0.0f && s->fx[FX_BLUR] == 0.0f);
+
+    // fadeinScreen keeps the colour of the fade it reverses.
+    CHECK(env.run("app.fadeoutColor(0, 1.0, 1.0, 1.0); app.fadeinScreen(1000);"));
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);
+    bool fadeSeen = false;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.objectId != 0xFFFFFFFFu) continue;
+        fadeSeen = true;
+        CHECK(item.r == 1.0f && item.g == 1.0f && item.b == 1.0f && item.blend == 1);
+        CHECK(item.a > 0.5f && item.a < 0.9f);
+    }
+    CHECK(fadeSeen);
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(load_hands_restored_transition_timer_to_last_action_info) {
+    // The framework replays a sprite's last transition after a load and seeks it with
+    // m_LastActionInfo.transition.transition_timer; the loader fills it from the native timer.
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/hero.png", bytes("\x89PNG"), "image", "png", 64, 64);
+    Env env(w, "transition_timer");
+    CHECK(env.run(R"(
+        class FakeNut {
+            m_LastActionInfo = null; m_Sprite = null;
+            constructor() { m_LastActionInfo = {}; }
+        }
+        n <- FakeNut();
+        n.m_Sprite = SQSprite("tt_nut"); n.m_Sprite.create("media/image/hero.png");
+        n.m_Sprite.transition(0, 255, 0, "", 1000, 0);
+        n.m_LastActionInfo.transition <- { src = 0, dst = 255, rate = 0, filename = "", time = 1000, tempo = 0 };
+        keep <- FakeNut();
+        keep.m_LastActionInfo.transition <- { src = 0, dst = 255, rate = 0, filename = "", time = 1000, tempo = 0, transition_timer = 77 };
+    )"));
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);
+    CHECK(env.run(R"(
+        saved <- { n = n, keep = keep };
+        restored <- {};
+        ok <- SerializeRootTable("tt.dat", saved, null, null) && DeserializeRootTable("tt.dat", restored, null, null);
+    )"));
+    CHECK_EQ(env.eval("ok"), std::string("true"));
+    CHECK_EQ(env.eval("\"transition_timer\" in n.m_LastActionInfo.transition"), std::string("false"));
+    CHECK_EQ(env.eval("restored.n.m_LastActionInfo.transition.transition_timer"), std::string("300"));
+    CHECK_EQ(env.eval("restored.keep.m_LastActionInfo.transition.transition_timer"), std::string("77"));
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+// A draw item that skips the transform fill (a particle the 3D camera cannot project) must not
+// fall back to "disable", which the iOS layer draws as a plain replace of the destination.
+TEST(draw_items_default_to_normal_blend) {
+    DrawItem item;
+    CHECK(item.blend == 1);
 }
 
 // ------------------------------------------------------------------ runner

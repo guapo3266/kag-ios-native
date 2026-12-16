@@ -612,6 +612,7 @@ void DieselVM::setCloseCallback(HSQUIRRELVM v, SQInteger idx) {
     if (hasCloseCallback_) sq_release(vm_, &closeCallback_);
     hasCloseCallback_ = false;
     sq_resetobject(&closeCallback_);
+    if (idx < 1 || idx > sq_gettop(v)) return;
     SQObjectType t = sq_gettype(v, idx);
     if (t == OT_CLOSURE || t == OT_NATIVECLOSURE) {
         sq_getstackobj(v, idx, &closeCallback_);
@@ -716,7 +717,14 @@ void DieselVM::tick(double dtSeconds) {
     ++framesSinceCollection_;
     if (collectionPending_ || framesSinceCollection_ >= 300 ||
         (framesSinceCollection_ >= 30 && objects_.size() >= objectsAfterCollection_ + 128)) {
+        collecting_ = true;
         sq_collectgarbage(vm_);
+        collecting_ = false;
+        while (!deferredReleases_.empty()) {
+            std::vector<HSQOBJECT> batch;
+            batch.swap(deferredReleases_);
+            for (auto &h : batch) sq_release(vm_, &h);
+        }
         objectsAfterCollection_ = objects_.size();
         framesSinceCollection_ = 0;
         collectionPending_ = false;
@@ -957,27 +965,43 @@ void DieselVM::buildDisplayList() {
     presentedLayers_.swap(layers);
     if (activeCamera) {
         if (auto *cam = dynamic_cast<CameraObj *>(object(activeCamera))) {
-            float cx = settings_.screenWidth / 2.0f, cy = settings_.screenHeight / 2.0f;
+            const float cx = settings_.screenWidth / 2.0f, cy = settings_.screenHeight / 2.0f;
+            const float rad = cam->rotation * 3.14159265358979323846f / 180.0f;
+            const float cosR = std::cos(rad), sinR = std::sin(rad);
+            auto applyCam = [&](float &x, float &y, float &w, float &h, float &pivX, float &pivY, float &rot) {
+                const float offX = (x - pivX) * cam->zoom;
+                const float offY = (y - pivY) * cam->zoom;
+                const float rx = (pivX - cam->x - cx) * cam->zoom;
+                const float ry = (pivY - cam->y - cy) * cam->zoom;
+                pivX = cx + rx * cosR - ry * sinR;
+                pivY = cy + rx * sinR + ry * cosR;
+                x = pivX + offX;
+                y = pivY + offY;
+                w *= cam->zoom;
+                h *= cam->zoom;
+                rot += cam->rotation;
+            };
             for (auto &it : drawItems_) {
                 if (it.parentId) continue;
-                auto tx = [&](float &px, float &py) {
-                    px = (px - cam->x - cx) * cam->zoom + cx;
-                    py = (py - cam->y - cy) * cam->zoom + cy;
-                };
-                float ox = it.x, oy = it.y;
-                tx(it.pivotX, it.pivotY);
-                tx(ox, oy);
-                it.x = ox;
-                it.y = oy;
-                it.w *= cam->zoom;
-                it.h *= cam->zoom;
-                it.rotation += cam->rotation;
+                if (auto *r = dynamic_cast<Renderable *>(object(it.objectId))) {
+                    if (r->cameraId) continue;
+                    if (sceneCamera) {
+                        auto *sp = dynamic_cast<SpriteObj *>(r);
+                        if (sp && sp->kind == SpriteObj::Scene) continue;
+                    }
+                }
+                applyCam(it.x, it.y, it.w, it.h, it.pivotX, it.pivotY, it.rotation);
+                if (it.kind == DrawItem::Glyph) it.fontSize *= cam->zoom;
+                if (it.maskHasTransform) {
+                    applyCam(it.maskX, it.maskY, it.maskW, it.maskH, it.maskPivotX, it.maskPivotY, it.maskRotation);
+                }
             }
         }
     }
     if (fadeAlpha_ > 0) {
         DrawItem f;
         f.kind = DrawItem::Color;
+        f.blend = 1;
         f.objectId = 0xFFFFFFFFu;
         f.w = static_cast<float>(settings_.screenWidth);
         f.h = static_cast<float>(settings_.screenHeight);
@@ -1012,7 +1036,8 @@ void DieselVM::buildMediaStates() {
             if (s->playing && !s->paused && s->volumeTw.current(s->volume) > 0.001f && typeVolume(s->type) > 0)
                 s->groups.collect(priorities);
         } else if (auto *sp = dynamic_cast<SpriteObj *>(kv.second)) {
-            if (sp->moviePlaying && !sp->moviePaused && sp->movieVolumeTw.current(sp->movieVolume) > 0.001f)
+            if (sp->moviePlaying && !sp->moviePaused && sp->movieVolumeTw.current(sp->movieVolume) > 0.001f &&
+                typeVolume(4) > 0)
                 sp->movieGroups.collect(priorities);
         }
     }
@@ -1045,7 +1070,7 @@ void DieselVM::buildMediaStates() {
             m.id = sp->id;
             m.movie = true;
             m.path = sp->texture;
-            float vol = sp->movieVolumeTw.current(sp->movieVolume);
+            float vol = sp->movieVolumeTw.current(sp->movieVolume) * typeVolume(4);
             vol *= sp->movieGroups.mix(*this, priorities, frameMs_);
             m.volume = std::clamp(vol * masterVolume * all, 0.0f, 1.0f);
             m.loop = sp->movieLoop;
@@ -1062,11 +1087,13 @@ void DieselVM::reportMedia(uint32_t id, bool movie, bool playing, bool finished,
     if (!o) return;
     if (!movie) {
         if (auto *s = dynamic_cast<SoundObj *>(o)) {
-            s->posMs = posMs;
-            s->durMs = durMs;
-            s->amplitude = amplitude;
-            s->pulse = pulse;
-            if (finished) {
+            if (durMs > 0) s->durMs = durMs;
+            if (s->playing && !s->seekPending) {
+                s->posMs = posMs;
+                s->amplitude = amplitude;
+                s->pulse = pulse;
+            }
+            if (finished && s->playing) {
                 s->playing = false;
                 s->paused = false;
                 s->finished = true;
@@ -1075,11 +1102,13 @@ void DieselVM::reportMedia(uint32_t id, bool movie, bool playing, bool finished,
             }
         }
     } else if (auto *sp = dynamic_cast<SpriteObj *>(o)) {
-        sp->moviePosMs = posMs;
-        sp->movieDurMs = durMs;
+        if (durMs > 0) sp->movieDurMs = durMs;
+        if (sp->moviePlaying) sp->moviePosMs = posMs;
         if (finished && !sp->movieLoop) {
             sp->moviePlaying = false;
+            sp->moviePaused = false;
             sp->movieFinished = true;
+            sp->movieVolumeTw.active = false;
         }
         (void)playing;
     }
@@ -1103,6 +1132,10 @@ void DieselVM::startFade(float toAlpha, double timeMs, float r, float g, float b
         fadeAlpha_ = fadeTo_;
         fadeDuration_ = 0;
     }
+}
+
+void DieselVM::startFade(float toAlpha, double timeMs) {
+    startFade(toAlpha, timeMs, fadeR_, fadeG_, fadeB_);
 }
 
 // ---------------------------------------------------------------- objects
@@ -1135,6 +1168,21 @@ void DieselVM::unregisterObject(DObject *o) {
             if (s->copyTarget == deadId) s->copyTarget = 0;
         }
     }
+}
+
+void DieselVM::releaseObject(HSQOBJECT &obj) {
+    if (obj._type == OT_NULL) return;
+    if (!vm_ || closing_) {
+        sq_resetobject(&obj);
+        return;
+    }
+    if (collecting_) {
+        deferredReleases_.push_back(obj);
+        sq_resetobject(&obj);
+        return;
+    }
+    sq_release(vm_, &obj);
+    sq_resetobject(&obj);
 }
 
 DObject *DieselVM::object(uint32_t id) const {

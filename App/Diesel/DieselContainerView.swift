@@ -80,6 +80,12 @@ struct DieselContainerView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             session.enterForeground()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            session.resignActive()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            session.becomeActive()
+        }
     }
 
     /// Menu button only where the letterbox leaves room for it (never over the game).

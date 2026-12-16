@@ -735,15 +735,17 @@ struct Writer {
                 break;
             }
             case OT_CLOSURE: {
+                SQClosure *clo = _closure(o);
                 auto p = ident.find(_refcounted(o));
-                if (p != ident.end()) {
+                const bool stateless = clo->_outervalues.size() == 0 && type(clo->_env) == OT_NULL;
+                if (p != ident.end() && stateless) {
                     // The path alone is not enough: Import redefines root functions per scene.
                     tag = "CLOP";
                     putPath(b, p->second);
                 } else {
                     tag = "CLOS";
                 }
-                closureBody(b, _closure(o));
+                closureBody(b, clo);
                 break;
             }
             case OT_THREAD: {
@@ -880,6 +882,7 @@ struct Loader {
     std::vector<uint8_t> rebuilt;     // CLOS / CLOP: closure created here, needs its body
     std::set<std::string> missingScripts;
     std::vector<std::string> excludedGone;  // INRE paths with no live object (restored as null)
+    std::set<uint32_t> inreIds;             // native IDs of live objects preserved through INRE
     std::string why;                  // detail of the first invalid record
 
     void warn(const std::string &w) {
@@ -1070,7 +1073,13 @@ struct Loader {
             // what the save asked for, and the script framework purges those entries afterwards.
             Path path = r.path();
             objs[i] = resolvePath(v, path);
-            if (type(objs[i]) == OT_NULL) excludedGone.push_back(pathText(path));
+            if (type(objs[i]) == OT_NULL) {
+                excludedGone.push_back(pathText(path));
+            } else if (type(objs[i]) == OT_INSTANCE && _instance(objs[i])->_userpointer) {
+                v->Push(objs[i]);
+                if (DObject *o = objectAt(v, -1)) inreIds.insert(o->id);
+                v->Pop(1);
+            }
         } else if (tagIs(e, "NTCI") || tagIs(e, "CLOI") || tagIs(e, "THRI")) {
             Path path = r.path();
             objs[i] = resolvePath(v, path);
@@ -1145,10 +1154,15 @@ struct Loader {
         Path path;
         if (byPath) path = r.path();
         SQObjectPtr proto = readValue(r);
-        if (byPath && type(live[i]) == OT_CLOSURE) {
-            // The function at the path is the saved one: keep its identity. Without a prototype
-            // (script missing) it is the best guess left.
-            if (type(proto) != OT_FUNCPROTO || sameCode(_funcproto(_closure(live[i])->_function), _funcproto(proto))) {
+        uint8_t envTag = r.u8();
+        if (envTag == 1 || envTag == 2 || envTag == 4) r.u32();
+        else if (envTag == 3) r.u8();
+        uint32_t savedOuters = r.u32();
+        if (byPath && type(live[i]) == OT_CLOSURE && envTag == 0 && savedOuters == 0) {
+            SQClosure *lc = _closure(live[i]);
+            // The function at the path is stateless and matches the saved code: keep its identity.
+            if (lc->_outervalues.size() == 0 && type(lc->_env) == OT_NULL &&
+                (type(proto) != OT_FUNCPROTO || sameCode(_funcproto(lc->_function), _funcproto(proto)))) {
                 objs[i] = live[i];
                 live[i].Null();
                 return;
@@ -1351,6 +1365,32 @@ struct Loader {
         return true;
     }
 
+    // After a load the framework replays every object's last transition and seeks it with
+    // m_LastActionInfo.transition.transition_timer, a slot the reference engine's reset callback
+    // writes while loading (this serializer restores native state instead of running that
+    // callback). Without it the replay throws and stops the script that called the load. The
+    // native timer is already restored here, so hand it to the script table.
+    void restoreTransitionTimers() {
+        SQObjectPtr infoKey(SQString::Create(_ss(v), "m_LastActionInfo", -1));
+        SQObjectPtr transKey(SQString::Create(_ss(v), "transition", -1));
+        SQObjectPtr timerKey(SQString::Create(_ss(v), "transition_timer", -1));
+        SQObjectPtr spriteKey(SQString::Create(_ss(v), "m_Sprite", -1));
+        for (const auto &o : objs) {
+            if (type(o) != OT_INSTANCE) continue;
+            SQObjectPtr info, trans, sprite, existing;
+            if (!_instance(o)->Get(infoKey, info) || type(info) != OT_TABLE) continue;
+            if (!_table(info)->Get(transKey, trans) || type(trans) != OT_TABLE) continue;
+            if (_table(trans)->Get(timerKey, existing)) continue;
+            double elapsed = 0;
+            if (_instance(o)->Get(spriteKey, sprite) && type(sprite) == OT_INSTANCE) {
+                v->Push(sprite);
+                if (auto *sp = dynamic_cast<SpriteObj *>(objectAt(v, -1))) elapsed = sp->transitionTw.elapsed;
+                v->Pop(1);
+            }
+            _table(trans)->NewSlot(timerKey, SQObjectPtr(static_cast<SQInteger>(elapsed)));
+        }
+    }
+
     void runHooks() {
         SQObjectPtr key(SQString::Create(_ss(v), "deserialize", -1));
         SQObjectPtr targetKey(SQString::Create(_ss(v), "renderTargetId", -1));
@@ -1416,27 +1456,57 @@ struct Loader {
         // have run their hooks, independently of the order in the saved table.
         for (const auto &link : transformLinks) {
             if (auto *r = dynamic_cast<Renderable *>(d->object(link.owner))) {
-                auto parent = transforms.find(link.parent);
-                if (parent != transforms.end()) r->link(dynamic_cast<Renderable *>(d->object(parent->second)));
-                auto camera = cameras.find(link.camera);
-                if (camera != cameras.end()) r->cameraId = camera->second;
-                else r->cameraScale = 1;
+                if (link.parent) {
+                    auto parent = transforms.find(link.parent);
+                    if (parent != transforms.end()) {
+                        r->link(dynamic_cast<Renderable *>(d->object(parent->second)));
+                    } else if (inreIds.count(link.parent)) {
+                        r->link(dynamic_cast<Renderable *>(d->object(link.parent)));
+                    }
+                }
+                if (link.camera) {
+                    auto camera = cameras.find(link.camera);
+                    if (camera != cameras.end()) {
+                        r->cameraId = camera->second;
+                    } else if (inreIds.count(link.camera) && dynamic_cast<CameraObj *>(d->object(link.camera))) {
+                        r->cameraId = link.camera;
+                    } else {
+                        r->cameraScale = 1;
+                    }
+                }
             }
         }
         for (uint32_t id : linked) {
             if (auto *r = dynamic_cast<Renderable *>(d->object(id))) {
                 if (r->captureTarget) {
                     auto found = targets.find(r->captureTarget);
-                    r->captureTarget = found != targets.end() ? found->second : 0;
+                    if (found != targets.end()) {
+                        r->captureTarget = found->second;
+                    } else {
+                        auto *rt = inreIds.count(r->captureTarget)
+                                       ? dynamic_cast<SpriteObj *>(d->object(r->captureTarget))
+                                       : nullptr;
+                        if (!rt || rt->kind != SpriteObj::RenderTarget) r->captureTarget = 0;
+                    }
                 }
                 if (auto *sp = dynamic_cast<SpriteObj *>(r)) {
                     if (sp->copyTarget) {
                         auto found = sprites.find(sp->copyTarget);
-                        sp->copyTarget = found != sprites.end() ? found->second : 0;
+                        if (found != sprites.end()) {
+                            sp->copyTarget = found->second;
+                        } else if (!inreIds.count(sp->copyTarget) ||
+                                   !dynamic_cast<SpriteObj *>(d->object(sp->copyTarget))) {
+                            sp->copyTarget = 0;
+                        }
                     }
                     if (sp->maskSprite) {
                         auto found = sprites.find(sp->maskSprite);
-                        sp->maskSprite = found != sprites.end() ? found->second : 0;
+                        if (found != sprites.end()) {
+                            sp->maskSprite = found->second;
+                        } else if (!inreIds.count(sp->maskSprite) ||
+                                   !dynamic_cast<SpriteObj *>(d->object(sp->maskSprite))) {
+                            sp->maskSprite = 0;
+                        }
                     }
                 }
             }
@@ -1678,6 +1748,7 @@ SQInteger g_DeserializeRootTable(HSQUIRRELVM v) {
         }
     }
     l.runHooks();
+    l.restoreTransitionTimers();
     // The old graph can contain cycles. The loader and the calling script still
     // have live references here, so collect only after the scheduler returns.
     d->requestCollection();
@@ -1704,18 +1775,24 @@ SQInteger g_CreateReferenceTable(HSQUIRRELVM v) {
     RefState *s = refState(d, true);
     if (sq_gettop(v) >= 2 && (type(stack_get(v, 2)) == OT_CLOSURE || type(stack_get(v, 2)) == OT_NATIVECLOSURE)) {
         if (sq_gettop(v) >= 3) {
+            auto holdIgnored = [&](const SQObjectPtr &obj) {
+                if (!ISREFCOUNTED(type(obj))) return;
+                if (s->ignored.insert(_refcounted(obj)).second) {
+                    HSQOBJECT h = obj;
+                    sq_addref(v, &h);
+                    s->held.push_back(h);
+                }
+            };
             SQObjectPtr &ign = stack_get(v, 3);
             if (type(ign) == OT_ARRAY) {
                 SQArray *arr = _array(ign);
-                for (SQInteger i = 0; i < arr->Size(); ++i) {
-                    if (ISREFCOUNTED(type(arr->_values[i]))) s->ignored.insert(_refcounted(arr->_values[i]));
-                }
+                for (SQInteger i = 0; i < arr->Size(); ++i) holdIgnored(arr->_values[i]);
             } else if (type(ign) == OT_TABLE) {
                 SQObjectPtr refpos, k, val;
                 SQInteger idx;
                 while ((idx = _table(ign)->Next(false, refpos, k, val)) != -1) {
                     refpos = idx;
-                    if (ISREFCOUNTED(type(val))) s->ignored.insert(_refcounted(val));
+                    holdIgnored(val);
                 }
             }
         }

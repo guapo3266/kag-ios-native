@@ -140,7 +140,11 @@ final class DieselSession: ObservableObject {
     private var memoryObserver: NSObjectProtocol?
     private var started = false
     private var runID = 0
-    private var lastFontCount = -1
+    private var lastFonts: [String: String]?
+    /// The app is inactive (Control Center, a call banner, the app switcher) or in the background:
+    /// the game clock stops until both are over.
+    private var inactive = false
+    private var inBackground = false
     private var toastTask: Task<Void, Never>?
     private var recentErrors: [String] = []
     private var errorCount = 0
@@ -268,12 +272,14 @@ final class DieselSession: ObservableObject {
         }
         self.engine = engine
         syncFonts(from: engine)
+        syncCanvas(from: engine)
         if !engine.windowTitle.isEmpty { title = engine.windowTitle }
         let ok = engine.start()
         // A boot script can request a reboot before its first Suspend. Let the
         // next frame replace the VM without recursing or presenting stale dialogs.
         if engine.rebootRequested { return }
         syncFonts(from: engine)
+        syncCanvas(from: engine)
         if !engine.windowTitle.isEmpty { title = engine.windowTitle }
         PerformanceMonitor.shared.addStartup("arrancar Diesel", seconds: CACurrentMediaTime() - begin)
         if !ok, !engine.lastError.isEmpty {
@@ -292,15 +298,18 @@ final class DieselSession: ObservableObject {
     func frame(seconds: Double) {
         guard let engine = engine, startupError == nil else { return }
         if engine.rebootRequested { restart(); return }
-        if messageBox != nil || showMenu {
+        // The game waits while a native overlay is up: time does not advance, the display list
+        // does not change (the stage keeps its nodes, nothing to redraw) and movies hold.
+        let overlay = messageBox != nil || showMenu
+        movies.setMenuPaused(overlay)
+        if overlay {
             PerformanceMonitor.shared.pauseFrameClock()
-            renderer.apply(engine: engine, view: view)
-            return  // the game waits while a native overlay is up (time does not advance)
+            return
         }
         let t0 = CACurrentMediaTime()
         engine.tick(seconds)
         if engine.rebootRequested { restart(); return }
-        if engine.exitRequested { exitGame(); return }
+        if engine.exitRequested { exitGame(scriptRequested: true); return }
         let t1 = CACurrentMediaTime()
         pollEngine()
         renderer.apply(engine: engine, view: view)
@@ -311,12 +320,22 @@ final class DieselSession: ObservableObject {
         frameSeconds += seconds
     }
 
+    /// Font registrations from the script. A replaced font (same name, another file) also drops
+    /// the glyph bitmaps drawn with the old one.
     private func syncFonts(from engine: DSLEngine) {
-        let count = engine.fontCount
-        if count != lastFontCount {
-            lastFontCount = count
-            fonts.aliases = engine.fonts
-        }
+        let current = engine.fonts
+        guard current != lastFonts else { return }
+        let replaced = lastFonts.map { old in old.contains { current[$0.key] != nil && current[$0.key] != $0.value } } ?? false
+        lastFonts = current
+        fonts.aliases = current
+        if replaced { glyphs.removeAll() }
+    }
+
+    /// The canvas size from setting.ini, which the archive's game info may not carry.
+    private func syncCanvas(from engine: DSLEngine) {
+        let size = CGSize(width: max(16, engine.screenWidth), height: max(16, engine.screenHeight))
+        guard engine.screenWidth > 0, engine.screenHeight > 0, scene.size != size else { return }
+        scene.size = size
     }
 
     private func pollEngine() {
@@ -393,6 +412,7 @@ final class DieselSession: ObservableObject {
     func resumeAudio() {
         needsAudioResume = false
         audio.resumeFromUser()
+        movies.resumeFromUser()
     }
 
     /// Restarts the game from main.nut (saves are kept).
@@ -417,7 +437,7 @@ final class DieselSession: ObservableObject {
         glyphs.removeAll()
         needsAudioResume = false
         engine = nil
-        lastFontCount = -1
+        lastFonts = nil
         fonts.aliases = [:]
         messageBox = nil
         startupError = nil
@@ -433,8 +453,10 @@ final class DieselSession: ObservableObject {
         showMenu = false
     }
 
-    func exitGame() {
-        if let engine = engine {
+    /// Leaves the game. The script's close callback runs only when the player leaves from the
+    /// menu: a script that asked to exit has already done its own closing.
+    func exitGame(scriptRequested: Bool = false) {
+        if !scriptRequested, let engine = engine {
             _ = engine.invokeCloseCallback()
         }
         tearDownRun()
@@ -443,6 +465,7 @@ final class DieselSession: ObservableObject {
     }
 
     func enterBackground() {
+        inBackground = true
         clearInput()
         PerformanceMonitor.shared.pauseFrameClock()
         scene.isPaused = true
@@ -451,11 +474,31 @@ final class DieselSession: ObservableObject {
     }
 
     func enterForeground() {
+        inBackground = false
+        audio.resumeAll()
+        movies.resumeAll()
+        if !inactive { resumeClock() }
+    }
+
+    /// Control Center, Notification Center, a call banner or the app switcher covers the game:
+    /// touches in flight are dropped and the game clock stops (sound goes on, as iOS decides).
+    func resignActive() {
+        inactive = true
+        clearInput()
+        PerformanceMonitor.shared.pauseFrameClock()
+        scene.isPaused = true
+    }
+
+    func becomeActive() {
+        guard inactive else { return }
+        inactive = false
+        if !inBackground { resumeClock() }
+    }
+
+    private func resumeClock() {
         PerformanceMonitor.shared.pauseFrameClock()
         scene.resetClock()
         scene.isPaused = false
-        audio.resumeAll()
-        movies.resumeAll()
     }
 
     // MARK: diagnostics
