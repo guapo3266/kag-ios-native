@@ -41,6 +41,14 @@ enum FxIndex {
     FX_RASTER_PHASE,      // radians
     FX_LENS,              // -1..1 barrel (+) / pincushion (-)
     FX_DISPLACEMENT,      // displacement strength in pixels (needs DrawItem::displacementMap)
+    FX_LENS_X, FX_LENS_Y, FX_LENS_RADIUS,  // source pixels
+    FX_RIPPLE_X, FX_RIPPLE_Y, FX_RIPPLE_SPEED,
+    FX_RASTER_ROTATE, FX_RASTER_SPEED,
+    FX_MONO_CB, FX_MONO_CR,
+    FX_SHADE_LEVEL, FX_SHADE_DENSITY,
+    FX_TRAIL_COUNT, FX_TRAIL_ALPHA, FX_TRAIL_INTERVAL, FX_TRAIL_BACK,
+    FX_VERTEX_X0, FX_VERTEX_Y0, FX_VERTEX_X1, FX_VERTEX_Y1,
+    FX_VERTEX_X2, FX_VERTEX_Y2, FX_VERTEX_X3, FX_VERTEX_Y3,
     FX_COUNT
 };
 
@@ -51,7 +59,7 @@ struct DrawItem {
     uint32_t subId = 0;      // glyph / split piece / particle index inside the object (0 = whole)
     uint32_t parentId = 0;   // 0 = screen, otherwise the Group (render target) that contains it
     uint8_t kind = Image;
-    uint8_t blend = 0;       // 0 alpha, 1 add, 2 subtract, 3 multiply, 4 screen
+    uint8_t blend = 0;       // 0 disable, 1 alpha, 2 add, 3 subtract, 4 multiply, 5 screen
     uint8_t filtering = 1;   // 0 nearest, 1 linear
     bool shadow = false;     // glyph shadow pass
 
@@ -95,6 +103,7 @@ struct MediaState {
     float pan = 0;         // -1..1
     float rate = 1;        // playback rate (pitch)
     bool loop = false;
+    int playCount = 0, loopStartMs = 0, loopEndMs = 0;
     bool playing = false;
     bool paused = false;
     int reverbPreset = -1; // -1 = off

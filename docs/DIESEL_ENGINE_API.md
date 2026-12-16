@@ -84,19 +84,19 @@ temporary folder (read-write). Paths that try to climb out (`..`, absolute paths
 | Class | Highlights |
 | --- | --- |
 | `SQObjectBase` | lock, disused, priority, erase, hidable, time scale, object id |
-| `SQRendererBase` | position/size/pivot, `move`/`fade`/`scale`/`rotate` with easing, Bézier and spline paths, `shake`, `scroll`, colour and blend mode, blur (box, radial, directional), colour balance, hue, saturation, brightness, glow, level, negative, monochrome, sepia, shading, ripple, raster, lens, clickable areas (`isOver`/`isDown`/`isUp`/`hitTest`) |
-| `SQSprite` | `create`, `createSubresource`, `createColor`, `createScreen` (snapshot), `createMovie`, rule transitions (`transition`, vague, reverse), masks, displacement maps, split-face actions, movie playback |
+| `SQRendererBase` | position/size/pivot (`setPivot` pixels, `setCenter` normalized origin), weak transform hierarchy (`link`), `move`/`move3D`/`fade`/`scale`/`rotate` with 60-curve Diesel tempo easing, 3D Bézier and spline paths, `shake`/`randomShake` (interpolated amplitude and frequency), `scroll`, colour and blend mode, motion-trail blur (`setBlur`), radial and directional blur, colour balance, hue, saturation, brightness, glow, level, negative, monochrome (YCbCr `Cb`/`Cr`), sepia, depth-of-field shading blur (`setShadingParameter`/`setShadingPower`), radial ripple, rotated raster scroll, lens distortion (center and radius), 4-corner `moveVertex`, clickable areas (`isOver`/`isDown`/`isUp`/`hitTest`) |
+| `SQSprite` | `create`, `createSubresource`, `createColor`, `createScreen` (snapshot), `createMovie` (playback, `seek`, volume fades, sound-group ducking), `setCamera`/`getCameraScale`, rule transitions (`transition`, vague, reverse), masks, displacement maps, split-face actions |
 | `SQSpriteMask`, `SQSpriteRenderTarget` | mask texture and offscreen sprite group (or live screen capture when created with a truthy third argument). Every native object stores the logical name passed to its constructor (`getName()`). Assign any renderer (`SQSprite`, `SQText`, `SQParticle`, nested `SQSpriteRenderTarget`) to a group with `setSurface(nameOrGroup)` or `setCaptureTarget(nameOrGroup)`, and detach it with `"null"` or `null`. `setMask`, `setDisplacementMap` and `setCopyTarget` also resolve logical object names. |
 | `SQText` | fields, fonts and sizes, ruby text (`[base|ruby]` markup), shadows, typing (speed, min/max time, threshold), per-character and per-ruby actions, character rectangles |
-| `SQSound`, `SQSound3D` | load, play, stop, pause, volume with fades, pan, frequency, loop (`LOOPSTART`/`LOOPLENGTH` tags), echo, reverb presets, amplitude and pulse, groups and types |
-| `SQSoundDevice` | master volume, type volume and group volume |
+| `SQSound`, `SQSound3D` | load, play, stop, pause, `seek` (ms), volume/pan/frequency with fades and timers, finite and segmented loop (`setLoop(count, startMs, endMs)` plus `LOOPSTART`/`LOOPLENGTH` tags), echo, reverb presets, amplitude and pulse, priority-based sound-group ducking and type volumes |
+| `SQSoundDevice` | master volume, type volume and group volume (with fades) |
 | `SQFile` | sandboxed reads and writes of strings, integers and floats, with code-page conversion |
 | `SQAction1D` | key-framed value animation (ranges, Bézier, loop) |
 | `SQApp` | time, frame rate, touches, mouse, keys, gamepad count, textures, fonts, mounts, sound groups, files, window title, cursor, screen fades, tasks (`callTask`, `isTaskAlive`, `killTask`), close callback, `exit`, `showMessageBox` (shown as a native dialog; the script waits for the answer), system configuration |
 | `SQProcess` | runs a function as a task |
 | `SQDisplacementMap`, `SQShadeMask` | texture holders with strength and threshold |
 | `SQParticle` | simple emitter (`isActive`, plus its legacy spelling `isActivle`) |
-| `SQCamera`, `SQScene` | 2D camera (position, zoom, rotation) |
+| `SQCamera`, `SQScene` | perspective 3D camera (`create`, `move3D`, `getMove`, `calcScreenSize`, `getFov`, `setSceneCamera`, timeline/move timers) plus 2D zoom/rotation |
 | `SQDes` | pass-through: returns the data unchanged and logs a warning |
 | `SQSprite3D`, `SQModel`, `SQModelCharacter`, `SQBone`, `SQPhysics`, `SQRigidBody`, `SQJoint`, `SQPointLight`, `SQNull3D`, `SQLine` | stubs: every method returns null, and each one is logged once |
 
@@ -245,9 +245,7 @@ Children of a render target draw in its local pixel coordinates. The resulting t
 is blended, transformed and filtered once in its parent. Groups can nest and `setCopyTarget` lets
 one render target draw another group's children. A save containing the group, copy target, mask
 and children reconnects all restored object IDs cleanly.
-The shader supports nine-sample radial and directional blur (clockwise degrees), radial
-lens distortion, and red/green displacement in source pixels. Transparent map areas have
-zero displacement. Cropped maps retain their original position.
+The shader supports nine-sample Gaussian/shading blur, radial and directional blur (clockwise degrees), centered radial lens distortion, centered radial ripple, rotated raster scroll, YCbCr-tinted monochrome, and red/green displacement in source pixels. Transparent map areas have zero displacement. Cropped maps retain their original position. Four-corner `moveVertex` distortion uses SpriteKit's `SKWarpGeometryGrid`, and multi-argument `setBlur` renders decaying afterimage trails. Periodic garbage collection between ticks reclaims unreachable cyclic script wrappers without leaking native objects.
 
 ### Audio and reset
 

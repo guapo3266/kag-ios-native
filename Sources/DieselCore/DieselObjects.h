@@ -36,6 +36,9 @@ struct Tween {
     bool step(double dtMs);
     void value(float *out) const;
     float progress() const;
+    float current(float target) const;
+    void setScalar(float &target, float value, double ms, int tempo);
+    void seekScalar(double ms);
     double remaining() const;
     void setElapsed(double ms);
     void finish();
@@ -91,7 +94,8 @@ public:
 
     float x = 0, y = 0, z = 0;
     float width = 0, height = 0;
-    float centerX = 0, centerY = 0;  // pivot in local pixels (setCenter / setPivot)
+    float centerX = 0, centerY = 0;  // pixel offset (setPivot), also used by older saves
+    float centerU = 0, centerV = 0;  // normalized origin (setCenter)
     float scaleX = 1, scaleY = 1;
     float rotation = 0;              // degrees
     float alpha = 1;
@@ -103,18 +107,23 @@ public:
 
     Tween moveTw, fadeTw, scaleTw, rotateTw, colorTw, scrollTw, shakeTw, pathTw;
     float shakeAmpX = 0, shakeAmpY = 0;
+    float shakeEndX = 0, shakeEndY = 0, shakeFrequency = 0;
+    int shakeInterpolation = 0, shakeBeat = 0;
     bool shakeRandom = false;
     float shakeOffX = 0, shakeOffY = 0;
 
     // Bezier / spline movement
-    std::vector<float> pathPoints;  // x0,y0,x1,y1,...
+    std::vector<float> pathPoints;  // xyz triples, including the starting position during playback
+    void beginPath(int mode, double ms, float tempo);
+    void samplePath();
+    void seekTween(Tween &t, double ms);
     int pathMode = 0;                // 0 bezier, 1 catmull-rom spline
     bool actionCompatible = false;
 
     // Effects: current values + optional tweens
     float fx[FX_COUNT] = {};
     Tween fxTw[FX_COUNT];
-    float rippleSpeed = 0, rasterSpeed = 0;
+
 
     // Interaction
     bool clickable = false;
@@ -123,6 +132,9 @@ public:
     bool pressedInside = false;
 
     uint32_t captureTarget = 0;  // render-target group this object draws into
+    uint32_t linkParent = 0;     // weak transform link, independent of captureTarget
+    uint32_t cameraId = 0;
+    float cameraScale = 1;       // world units per pixel at the reference distance
 
     void update(double dtMs) override;
     void reflect(Reflector &r) override;
@@ -130,13 +142,30 @@ public:
     void setEffect(int index, float value, double timeMs = 0, float accel = 0);
     /// Canvas-space hit test against the transformed rectangle.
     bool hitTest(float px, float py) const;
-    void fillTransform(DrawItem &item) const;
+    bool fillTransform(DrawItem &item) const;
+    float projectedCameraScale() const;
+    void link(Renderable *parent);
+};
+
+// Shared by audio voices and the sound track of movie sprites.
+struct SoundGroups {
+    struct Member { int priority = 0; float minor = 1; };
+    std::map<std::string, Member> members;
+    float gain = 1;
+    double fadeIn = 100, fadeOut = 100;
+    int tempoIn = 0, tempoOut = 0;
+    Tween fade;
+
+    void reflect(Reflector &r);
+    void collect(std::map<std::string, int> &priorities) const;
+    float mix(const DieselVM &vm, const std::map<std::string, int> &priorities, double dtMs);
 };
 
 class SpriteObj : public Renderable {
 public:
     enum Kind { Empty = 0, Image, ColorFill, Screen, Scene, Movie, RenderTarget, Mask };
     SpriteObj(DieselVM *vm, const char *className = "SQSprite");
+    ~SpriteObj() override;
 
     int kind = Empty;
     std::string texture;
@@ -171,7 +200,10 @@ public:
     // Movie
     bool moviePlaying = false, moviePaused = false, movieLoop = false, movieFinished = false;
     float movieVolume = 1;
+    Tween movieVolumeTw;
+    SoundGroups movieGroups;
     double moviePosMs = 0, movieDurMs = 0;
+    void unloadMovie();
 
     void update(double dtMs) override;
     void reflect(Reflector &r) override;
@@ -284,12 +316,14 @@ public:
 
     std::string path;
     int type = 0;
-    std::vector<std::string> groups;
+    SoundGroups groups;
     float volume = 1;
-    Tween volumeTw;
+    Tween volumeTw, panTw, frequencyTw;
     float pan = 0;
     float frequency = 1;
     bool loop = false;
+    int playCount = 0, loopStartMs = 0, loopEndMs = 0;
+    bool seekPending = false;
     bool playing = false, paused = false, finished = false;
     bool stopAfterFade = false;
     int reverbPreset = -1;
@@ -371,10 +405,15 @@ public:
 class CameraObj : public DObject {
 public:
     explicit CameraObj(DieselVM *vm);
-    float x = 0, y = 0, zoom = 1, rotation = 0;
+    float x = 0, y = 0, z = 0, zoom = 1, rotation = 0;
+    float fov = 45, aspect = 1, nearZ = 1, farZ = 10000;
+    float timelineMs = 0;  // independent of the direct move channel
     Tween moveTw, zoomTw;
+    float screenHeightAt(float depth, float referenceFov = -1) const;
+    void setMoveTimer(double ms);
     void update(double dtMs) override;
     void reflect(Reflector &r) override;
+    void afterDeserialize() override;
 };
 
 class GenericObj : public DObject {

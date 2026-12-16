@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "DieselConfig.h"
+#include "DieselObjects.h"
 #include "DieselTypes.h"
 #include "SQPakArchive.h"
 #include "SettingIni.h"
@@ -177,6 +178,8 @@ public:
     // Objects
     uint32_t registerObject(DObject *o);
     void unregisterObject(DObject *o);
+    /// Defer collection until the scheduler and serializer have unwound.
+    void requestCollection() { collectionPending_ = true; }
     DObject *object(uint32_t id) const;
     SpriteObj *findRenderTarget(const std::string &name) const;
     SpriteObj *findNamedSprite(const std::string &name) const;
@@ -203,6 +206,10 @@ public:
     float masterVolume = 1;
     std::map<int, float> typeVolumes;
     std::map<std::string, float> groupVolumes;
+    std::map<int, Tween> typeFades;
+    std::map<std::string, Tween> groupFades;
+    float typeVolume(int type) const;
+    float groupVolume(const std::string &name) const;
     std::map<std::string, std::string> config;
     bool clearFlag = false;
     int frameRate = 60;
@@ -217,6 +224,7 @@ public:
 
     // Camera (SQCamera / SQScene): applied to every item of the screen.
     uint32_t activeCamera = 0;
+    uint32_t sceneCamera = 0;  // SQCamera.setSceneCamera applies only to scene layers
 
     /// Path of the script being executed (for Import cycles and messages).
     std::vector<std::string> scriptStack;
@@ -271,6 +279,9 @@ private:
     uint32_t nextTaskId_ = 1;
     uint32_t nextObjectId_ = 1;
     std::unordered_map<uint32_t, DObject *> objects_;
+    size_t objectsAfterCollection_ = 0;
+    unsigned framesSinceCollection_ = 0;
+    bool collectionPending_ = false;
     std::set<std::string> imported_;
 
     std::vector<DrawItem> drawItems_;

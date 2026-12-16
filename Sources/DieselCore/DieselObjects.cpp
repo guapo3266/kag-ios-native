@@ -27,8 +27,23 @@ uint32_t xorshift(uint32_t &s) {
 float easeAccel(float t, float accel) {
     if (t <= 0) return 0;
     if (t >= 1) return 1;
-    if (accel > 0) return std::pow(t, 1.0f + accel);
     if (accel < 0) return 1.0f - std::pow(1.0f - t, 1.0f - accel);
+    if (accel >= 1.0f && accel <= 60.0f && std::floor(accel) == accel) {
+        // Diesel tempo table (1..60): 5 banks of 12 curves:
+        // slot 0,2,4 = ease-in (Axl1..3), 1,3,5 = ease-out (Dxl1..3),
+        // 6,8,10 = ease-in-out (AxlDxl1..3), 7,9,11 = ease-out-in (DxlAxl1..3).
+        int slot = (static_cast<int>(accel) - 1) % 12;
+        float k = 2.0f + static_cast<float>((slot / 2) % 3);
+        if (slot < 6) {
+            return (slot % 2 == 0) ? std::pow(t, k) : 1.0f - std::pow(1.0f - t, k);
+        }
+        if (slot % 2 == 0) {
+            return t < 0.5f ? 0.5f * std::pow(2.0f * t, k) : 1.0f - 0.5f * std::pow(2.0f * (1.0f - t), k);
+        }
+        return t < 0.5f ? 0.5f * (1.0f - std::pow(1.0f - 2.0f * t, k))
+                        : 0.5f * (1.0f + std::pow(2.0f * t - 1.0f, k));
+    }
+    if (accel > 0) return std::pow(t, 1.0f + accel);
     return t;
 }
 
@@ -67,6 +82,22 @@ bool Tween::step(double dtMs) {
 float Tween::progress() const {
     if (duration <= 0) return 1;
     return easeAccel(static_cast<float>(elapsed / duration), accel);
+}
+
+float Tween::current(float target) const {
+    return active ? lerp(from[0], to[0], progress()) : target;
+}
+
+void Tween::setScalar(float &target, float value, double ms, int tempo) {
+    float src = current(target);
+    float curve = (tempo >= 0 && tempo <= 60) ? static_cast<float>(tempo) : 0.0f;
+    start(1, &src, &value, ms, curve);
+    target = value;
+}
+
+void Tween::seekScalar(double ms) {
+    setElapsed(ms);
+    active = elapsed < duration;
 }
 
 void Tween::value(float *out) const {
@@ -144,47 +175,58 @@ void Renderable::setEffect(int index, float value, double timeMs, float accel) {
         float a = fx[index], b = value;
         fxTw[index].start(1, &a, &b, timeMs, accel);
     } else {
-        fxTw[index].active = false;
+        fxTw[index] = {};
         fx[index] = value;
     }
 }
 
-static void evalBezier(const std::vector<float> &pts, float t, float &x, float &y) {
-    size_t n = pts.size() / 2;
-    if (n == 0) return;
-    std::vector<float> tmp(pts.begin(), pts.begin() + static_cast<long>(n * 2));
-    for (size_t level = n - 1; level > 0; --level) {
-        for (size_t i = 0; i < level; ++i) {
-            tmp[i * 2] = lerp(tmp[i * 2], tmp[(i + 1) * 2], t);
-            tmp[i * 2 + 1] = lerp(tmp[i * 2 + 1], tmp[(i + 1) * 2 + 1], t);
-        }
-    }
-    x = tmp[0];
-    y = tmp[1];
+void Renderable::beginPath(int mode, double ms, float tempo) {
+    pathMode = mode;
+    moveTw.active = false;
+    pathPoints.insert(pathPoints.begin(), {x, y, z});
+    float start = 0, end = 1;
+    pathTw.start(1, &start, &end, ms, tempo);
+    samplePath();
 }
 
-static void evalSpline(const std::vector<float> &pts, float t, float &x, float &y) {
-    size_t n = pts.size() / 2;
-    if (n == 0) return;
-    if (n == 1) {
-        x = pts[0];
-        y = pts[1];
+void Renderable::samplePath() {
+    const size_t n = pathPoints.size() / 3;
+    if (!n) return;
+    float t = pathTw.progress();
+    float *axis[] = {&x, &y, &z};
+    if (pathMode == 0 || n == 1) {
+        std::vector<float> tmp(pathPoints);
+        for (size_t level = n - 1; level > 0; --level)
+            for (size_t k = 0; k < level * 3; ++k) tmp[k] = lerp(tmp[k], tmp[k + 3], t);
+        for (int c = 0; c < 3; ++c) *axis[c] = tmp[c];
         return;
     }
     float f = t * static_cast<float>(n - 1);
-    size_t seg = std::min(static_cast<size_t>(f), n - 2);
+    int seg = std::min(static_cast<int>(f), static_cast<int>(n) - 2);
     float u = f - static_cast<float>(seg);
-    auto P = [&](long i, int c) {
-        long k = std::max(0L, std::min(static_cast<long>(n) - 1, i));
-        return pts[static_cast<size_t>(k) * 2 + c];
-    };
-    long s = static_cast<long>(seg);
-    for (int c = 0; c < 2; ++c) {
-        float p0 = P(s - 1, c), p1 = P(s, c), p2 = P(s + 1, c), p3 = P(s + 2, c);
-        float u2 = u * u, u3 = u2 * u;
-        float val = 0.5f * ((2 * p1) + (-p0 + p2) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 + (-p0 + 3 * p1 - 3 * p2 + p3) * u3);
-        if (c == 0) x = val; else y = val;
+    for (int c = 0; c < 3; ++c) {
+        auto point = [&](int i) { return pathPoints[std::clamp(i, 0, static_cast<int>(n) - 1) * 3 + c]; };
+        float a = point(seg - 1), b = point(seg), p = point(seg + 1), q = point(seg + 2);
+        *axis[c] = b + 0.5f * u * (p - a + u * (2*a - 5*b + 4*p - q + u * (3*(b - p) + q - a)));
     }
+}
+
+void Renderable::seekTween(Tween &t, double ms) {
+    if (t.duration <= 0) return;
+    t.setElapsed(ms);
+    t.active = t.elapsed < t.duration;
+    float v[4] = {};
+    t.value(v);
+    if (&t == &pathTw) samplePath();
+    else if (&t == &moveTw) { x = v[0]; y = v[1]; if (t.dims == 3) z = v[2]; }
+    else if (&t == &scaleTw) { scaleX = v[0]; scaleY = v[1]; }
+    else if (&t == &rotateTw) rotation = v[0];
+    else if (&t == &fadeTw) alpha = v[0];
+    else if (&t == &colorTw) { colorR = v[0]; colorG = v[1]; colorB = v[2]; }
+    else if (&t == &scrollTw) { uvX = v[0]; uvY = v[1]; }
+    else if (auto *sp = dynamic_cast<SpriteObj *>(this); sp && &t == &sp->transitionTw)
+        sp->transitionProgress = v[0];
+    else for (int i = 0; i < FX_COUNT; ++i) if (&t == &fxTw[i]) fx[i] = v[0];
 }
 
 void Renderable::update(double dtMs) {
@@ -194,12 +236,11 @@ void Renderable::update(double dtMs) {
         moveTw.value(v);
         x = v[0];
         y = v[1];
+        if (moveTw.dims == 3) z = v[2];
     }
     if (pathTw.active) {
         pathTw.step(dtMs);
-        float t = pathTw.progress();
-        if (pathMode == 0) evalBezier(pathPoints, t, x, y);
-        else evalSpline(pathPoints, t, x, y);
+        samplePath();
     }
     if (fadeTw.active) {
         fadeTw.step(dtMs);
@@ -232,15 +273,17 @@ void Renderable::update(double dtMs) {
     }
     if (shakeTw.active) {
         shakeTw.step(dtMs);
-        float decay = 1.0f - shakeTw.progress();
+        float amountX = lerp(shakeAmpX, shakeEndX, shakeTw.progress());
+        float amountY = lerp(shakeAmpY, shakeEndY, shakeTw.progress());
         if (shakeRandom && vm) {
             std::uniform_real_distribution<float> d(-1.0f, 1.0f);
-            shakeOffX = shakeAmpX * decay * d(vm->rng());
-            shakeOffY = shakeAmpY * decay * d(vm->rng());
+            shakeOffX = amountX * d(vm->rng());
+            shakeOffY = amountY * d(vm->rng());
         } else {
-            float phase = static_cast<float>(shakeTw.elapsed) * 0.05f;
-            shakeOffX = shakeAmpX * decay * std::sin(phase * 2.3f);
-            shakeOffY = shakeAmpY * decay * std::cos(phase * 1.7f);
+            float phase = static_cast<float>(shakeTw.elapsed) *
+                          (shakeFrequency > 0 ? 2 * kPi * shakeFrequency / 1000 : 0.05f);
+            shakeOffX = amountX * std::sin(phase);
+            shakeOffY = amountY * std::cos(phase);
         }
         if (!shakeTw.active) shakeOffX = shakeOffY = 0;
     }
@@ -251,6 +294,7 @@ void Renderable::update(double dtMs) {
             fx[i] = v[0];
         }
     }
+    const float rippleSpeed = fx[FX_RIPPLE_SPEED], rasterSpeed = fx[FX_RASTER_SPEED];
     if (rippleSpeed != 0) fx[FX_RIPPLE_PHASE] += rippleSpeed * static_cast<float>(dtMs) / 1000.0f;
     if (rasterSpeed != 0) fx[FX_RASTER_PHASE] += rasterSpeed * static_cast<float>(dtMs) / 1000.0f;
 }
@@ -264,6 +308,9 @@ void Renderable::reflect(Reflector &r) {
     r.num("height", height);
     r.num("centerX", centerX);
     r.num("centerY", centerY);
+    if (r.reading()) centerU = centerV = 0;  // legacy pivot was entirely in pixels
+    r.num("centerU", centerU);
+    r.num("centerV", centerV);
     r.num("scaleX", scaleX);
     r.num("scaleY", scaleY);
     r.num("rotation", rotation);
@@ -285,46 +332,129 @@ void Renderable::reflect(Reflector &r) {
     r.tween("shakeTw", shakeTw);
     r.num("shakeAmpX", shakeAmpX);
     r.num("shakeAmpY", shakeAmpY);
+    r.num("shakeEndX", shakeEndX);
+    r.num("shakeEndY", shakeEndY);
+    r.num("shakeFrequency", shakeFrequency);
+    r.integer("shakeInterpolation", shakeInterpolation);
+    r.integer("shakeBeat", shakeBeat);
+    r.num("shakeOffX", shakeOffX);
+    r.num("shakeOffY", shakeOffY);
+    r.tween("pathTw", pathTw);
+    r.integer("pathMode", pathMode);
+    r.flag("actionCompatible", actionCompatible);
+    int points = static_cast<int>(pathPoints.size() / 3);
+    r.integer("pathCount", points);
+    if (r.reading()) pathPoints.resize(3 * std::clamp(points, 0, 4096));
+    for (size_t i = 0; i < pathPoints.size(); ++i)
+        r.num(("path." + std::to_string(i)).c_str(), pathPoints[i]);
     r.flag("shakeRandom", shakeRandom);
     r.flag("clickable", clickable);
     r.flag("changeCursor", changeCursor);
     for (int i = 0; i < FX_COUNT; ++i) {
         std::string n = "fx" + std::to_string(i);
         r.num(n.c_str(), fx[i]);
+        // A missing timer in an older save is stationary. Skip unused timers on write.
+        if (r.reading() || fxTw[i].duration > 0) r.tween(n.c_str(), fxTw[i]);
     }
-    r.num("rippleSpeed", rippleSpeed);
-    r.num("rasterSpeed", rasterSpeed);
+    if (r.reading()) {
+        r.num("rippleSpeed", fx[FX_RIPPLE_SPEED]);
+        r.num("rasterSpeed", fx[FX_RASTER_SPEED]);
+    }
     int target = static_cast<int>(captureTarget);
     r.integer("captureTarget", target);
     captureTarget = static_cast<uint32_t>(target);
+    int savedId = static_cast<int>(id);
+    int parent = static_cast<int>(linkParent), camera = static_cast<int>(cameraId);
+    r.integer("savedRenderableId", savedId);
+    r.integer("linkParent", parent);
+    r.integer("cameraId", camera);
+    r.num("cameraScale", cameraScale);
+    linkParent = static_cast<uint32_t>(parent);
+    cameraId = static_cast<uint32_t>(camera);
+    if (r.reading() && (!(cameraScale > 0) || !std::isfinite(cameraScale))) cameraScale = 1;
+}
+
+void Renderable::link(Renderable *parent) {
+    if (!vm) return;
+    size_t remaining = vm->objects().size();
+    for (auto *p = parent; p; p = dynamic_cast<Renderable *>(vm->object(p->linkParent))) {
+        if (p == this || remaining-- == 0) return;
+    }
+    linkParent = parent ? parent->id : 0;
 }
 
 bool Renderable::hitTest(float px, float py) const {
     if (width <= 0 || height <= 0) return false;
-    float pivotX = x + centerX + shakeOffX, pivotY = y + centerY + shakeOffY;
-    float dx = px - pivotX, dy = py - pivotY;
-    float rad = -rotation * kPi / 180.0f;
+    DrawItem item;
+    if (!fillTransform(item) || item.scaleX == 0 || item.scaleY == 0) return false;
+    float dx = px - item.pivotX, dy = py - item.pivotY;
+    float rad = -item.rotation * kPi / 180.0f;
     float c = std::cos(rad), s = std::sin(rad);
-    float lx = dx * c - dy * s, ly = dx * s + dy * c;
-    if (scaleX != 0) lx /= scaleX;
-    if (scaleY != 0) ly /= scaleY;
-    lx += centerX;
-    ly += centerY;
+    float lx = (dx * c - dy * s) / item.scaleX + (item.pivotX - item.x);
+    float ly = (dx * s + dy * c) / item.scaleY + (item.pivotY - item.y);
     return lx >= 0 && ly >= 0 && lx < width && ly < height;
 }
 
-void Renderable::fillTransform(DrawItem &item) const {
+bool Renderable::fillTransform(DrawItem &item) const {
     item.objectId = id;
     item.parentId = captureTarget;
-    item.x = x + shakeOffX;
-    item.y = y + shakeOffY;
     item.w = width;
     item.h = height;
-    item.pivotX = item.x + centerX;
-    item.pivotY = item.y + centerY;
+    const float ox = centerX + centerU * width, oy = centerY + centerV * height;
+    float px = x + shakeOffX + ox, py = y + shakeOffY + oy, pz = z;
     item.scaleX = scaleX;
     item.scaleY = scaleY;
     item.rotation = rotation;
+    // Transform parents can be invisible or zero-sized. They never redirect the
+    // draw into a surface, nor do they contribute their opacity or texture.
+    if (vm && linkParent) {
+        size_t remaining = vm->objects().size();
+        for (uint32_t next = linkParent; next && remaining--; ) {
+            auto *p = dynamic_cast<Renderable *>(vm->object(next));
+            if (!p || p == this) break;
+            const float cx = p->centerX + p->width * p->centerU;
+            const float cy = p->centerY + p->height * p->centerV;
+            const float dx = (px - cx) * p->scaleX, dy = (py - cy) * p->scaleY;
+            const float rad = p->rotation * kPi / 180.0f;
+            const float c = std::cos(rad), s = std::sin(rad);
+            px = p->x + p->shakeOffX + cx + dx * c - dy * s;
+            py = p->y + p->shakeOffY + cy + dx * s + dy * c;
+            pz += p->z;
+            item.scaleX *= p->scaleX;
+            item.scaleY *= p->scaleY;
+            item.rotation += p->rotation;
+            next = p->linkParent;
+        }
+    }
+    uint32_t camera = cameraId;
+    if (!camera && vm && vm->sceneCamera) {
+        auto *sp = dynamic_cast<const SpriteObj *>(this);
+        if (sp && sp->kind == SpriteObj::Scene) camera = vm->sceneCamera;
+    }
+    if (vm && camera) {
+        if (auto *cam = dynamic_cast<CameraObj *>(vm->object(camera))) {
+            const float depth = pz - cam->z;
+            if (!(depth >= cam->nearZ && depth <= cam->farZ && depth > 0)) return false;
+            float w = static_cast<float>(vm->screenWidth()), h = static_cast<float>(vm->screenHeight());
+            if (auto *target = dynamic_cast<SpriteObj *>(vm->object(captureTarget))) {
+                if (target->width > 0 && target->height > 0) {
+                    w = target->width;
+                    h = target->height;
+                }
+            }
+            // Camera space looks down +Z with +Y up. Sprites use top-left pixels.
+            const float projection = h / cam->screenHeightAt(depth);
+            if (!(projection > 0) || !std::isfinite(projection)) return false;
+            px = w * 0.5f + ((px - w * 0.5f) * cameraScale - cam->x) * projection;
+            py = h * 0.5f + ((py - h * 0.5f) * cameraScale + cam->y) * projection;
+            item.scaleX *= projection * cameraScale;
+            item.scaleY *= projection * cameraScale;
+        }
+    }
+    item.pivotX = px;
+    item.pivotY = py;
+    item.x = px - ox;
+    item.y = py - oy;
     item.r = colorR;
     item.g = colorG;
     item.b = colorB;
@@ -334,11 +464,44 @@ void Renderable::fillTransform(DrawItem &item) const {
     item.uvOffsetX = uvX;
     item.uvOffsetY = uvY;
     std::memcpy(item.fx, fx, sizeof(fx));
+    return true;
+}
+
+float Renderable::projectedCameraScale() const {
+    if (!vm) return cameraScale;
+    uint32_t camera = cameraId;
+    if (!camera && vm->sceneCamera) {
+        auto *sp = dynamic_cast<const SpriteObj *>(this);
+        if (sp && sp->kind == SpriteObj::Scene) camera = vm->sceneCamera;
+    }
+    if (!camera) return 1.0f;
+    auto *cam = dynamic_cast<CameraObj *>(vm->object(camera));
+    if (!cam) return cameraScale;
+    float pz = z;
+    if (linkParent) {
+        size_t remaining = vm->objects().size();
+        for (uint32_t next = linkParent; next && remaining--;) {
+            auto *p = dynamic_cast<Renderable *>(vm->object(next));
+            if (!p || p == this) break;
+            pz += p->z;
+            next = p->linkParent;
+        }
+    }
+    float depth = pz - cam->z;
+    if (!(depth >= cam->nearZ && depth <= cam->farZ && depth > 0)) return 0.0f;
+    float h = static_cast<float>(vm->screenHeight());
+    if (auto *target = dynamic_cast<SpriteObj *>(vm->object(captureTarget))) {
+        if (target->height > 0) h = target->height;
+    }
+    float sh = cam->screenHeightAt(depth);
+    float proj = (sh > 0) ? (h / sh) : 0.0f;
+    return std::isfinite(proj) && proj > 0 ? proj * cameraScale : 0.0f;
 }
 
 // ---------------------------------------------------------------- SpriteObj
 
 SpriteObj::SpriteObj(DieselVM *owner, const char *cls) : Renderable(owner, cls) {
+    centerU = centerV = 0.5f;
     if (std::strcmp(cls, "SQSpriteRenderTarget") == 0) kind = RenderTarget;
     if (std::strcmp(cls, "SQSpriteMask") == 0) kind = Mask;
 }
@@ -427,8 +590,28 @@ static bool sniffImageSize(const std::string &realPath, float &outW, float &outH
     return false;
 }
 
+SpriteObj::~SpriteObj() { unloadMovie(); }
+
+void SpriteObj::unloadMovie() {
+    if (kind != Movie) return;
+    if (vm && !vm->closing()) {
+        MediaCommand c;
+        c.op = MediaCommand::Unload;
+        c.movie = true;
+        c.id = id;
+        vm->queueMedia(c);
+    }
+    moviePlaying = moviePaused = movieFinished = movieLoop = false;
+    moviePosMs = movieDurMs = 0;
+    movieVolumeTw = {};
+    movieVolume = 1;
+    movieGroups = {};
+    kind = Empty;
+}
+
 bool SpriteObj::loadImage(const std::string &path) {
     if (!vm) return false;
+    unloadMovie();
     const SQPakEntry *e = vm->archive().find(path);
     if (!e) {
         // Scripts often omit the extension or use a different one than the packed file.
@@ -483,6 +666,7 @@ void SpriteObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
 
 void SpriteObj::update(double dtMs) {
     Renderable::update(dtMs);
+    movieVolumeTw.step(dtMs);
     if (transitionTw.active) {
         transitionTw.step(dtMs);
         float v[1];
@@ -493,6 +677,7 @@ void SpriteObj::update(double dtMs) {
 }
 
 void SpriteObj::reflect(Reflector &r) {
+    if (r.reading()) unloadMovie();
     Renderable::reflect(r);
     r.integer("kind", kind);
     int spriteId = static_cast<int>(id);
@@ -530,27 +715,51 @@ void SpriteObj::reflect(Reflector &r) {
     r.flag("movieLoop", movieLoop);
     r.num("movieVolume", movieVolume);
     r.flag("moviePlaying", moviePlaying);
+    if (kind == Movie) {
+        r.flag("moviePaused", moviePaused);
+        r.flag("movieFinished", movieFinished);
+        r.dbl("moviePosMs", moviePosMs);
+        r.dbl("movieDurMs", movieDurMs);
+        r.tween("movieVolumeTw", movieVolumeTw);
+        movieGroups.reflect(r);
+    }
 }
 
 void SpriteObj::afterDeserialize() {
     if (kind == Screen && vm) screenVersion = vm->nextScreenVersion();
-    if (kind == Movie && moviePlaying && vm) {
+    if (kind == Movie && vm && !texture.empty()) {
+        movieVolumeTw.dims = 1;
+        if (!std::isfinite(moviePosMs) || moviePosMs < 0) moviePosMs = 0;
+        if (!std::isfinite(movieDurMs) || movieDurMs < 0) movieDurMs = 0;
+        if (movieFinished) moviePlaying = false;
+        if (!moviePlaying) moviePaused = false;
         MediaCommand load;
         load.op = MediaCommand::Load;
         load.movie = true;
         load.id = id;
         load.path = texture;
         vm->queueMedia(load);
-        MediaCommand play = load;
-        play.op = MediaCommand::Play;
-        vm->queueMedia(play);
+        if (moviePlaying) {
+            load.op = MediaCommand::Play;
+            vm->queueMedia(load);
+        }
+        if (moviePosMs > 0) {
+            load.op = MediaCommand::Seek;
+            load.valueMs = moviePosMs;
+            vm->queueMedia(load);
+        }
+        if (moviePaused) {
+            load.op = MediaCommand::Pause;
+            load.valueMs = 0;
+            vm->queueMedia(load);
+        }
     }
 }
 
 void SpriteObj::emit(std::vector<DrawItem> &out) const {
     if (kind == Empty || kind == Mask) return;
     DrawItem item;
-    fillTransform(item);
+    if (!fillTransform(item)) return;
     item.texture = texture;
     item.srcX = srcX;
     item.srcY = srcY;
@@ -1143,7 +1352,7 @@ void TextObj::emit(std::vector<DrawItem> &out) {
     std::string font = vm ? vm->resolveFont(fontName) : fontName;
     std::string rfont = vm ? vm->resolveFont(rubyFontName.empty() ? fontName : rubyFontName) : font;
     DrawItem base;
-    fillTransform(base);
+    if (!fillTransform(base)) return;
     base.kind = DrawItem::Glyph;
     uint32_t sub = 1;
     for (const auto &g : glyphs) {
@@ -1197,6 +1406,50 @@ void TextObj::emit(std::vector<DrawItem> &out) {
 
 // ---------------------------------------------------------------- SoundObj
 
+void SoundGroups::reflect(Reflector &r) {
+    // Keep the old array of group names. Earlier saves have no ducking parameters.
+    std::vector<std::string> names;
+    for (const auto &it : members) names.push_back(it.first);
+    r.strings("groups", names);
+    if (r.reading()) members.clear();
+    for (size_t i = 0; i < names.size(); ++i) {
+        auto &m = members[names[i]];
+        auto suffix = std::to_string(i);
+        r.integer(("groupPriority" + suffix).c_str(), m.priority);
+        r.num(("groupMinor" + suffix).c_str(), m.minor);
+    }
+    r.num("groupGain", gain);
+    r.dbl("groupFadeIn", fadeIn);
+    r.dbl("groupFadeOut", fadeOut);
+    r.integer("groupTempoIn", tempoIn);
+    r.integer("groupTempoOut", tempoOut);
+    r.tween("groupFade", fade);
+    fade.dims = 1;
+}
+
+void SoundGroups::collect(std::map<std::string, int> &priorities) const {
+    for (const auto &it : members) {
+        auto &best = priorities.emplace(it.first, it.second.priority).first->second;
+        best = std::max(best, it.second.priority);
+    }
+}
+
+float SoundGroups::mix(const DieselVM &vm, const std::map<std::string, int> &priorities, double dtMs) {
+    float volume = 1, target = 1;
+    for (const auto &it : members) {
+        volume *= vm.groupVolume(it.first);
+        auto best = priorities.find(it.first);
+        if (best != priorities.end() && best->second > it.second.priority)
+            target = std::min(target, it.second.minor);
+    }
+    if (target != gain) {
+        bool rising = target > gain;
+        fade.setScalar(gain, target, rising ? fadeIn : fadeOut, rising ? tempoIn : tempoOut);
+    }
+    fade.step(dtMs);
+    return volume * fade.current(gain);
+}
+
 SoundObj::SoundObj(DieselVM *owner, const char *cls) : DObject(owner, cls) {}
 
 SoundObj::~SoundObj() {
@@ -1236,6 +1489,7 @@ bool SoundObj::load(const std::string &p) {
     playing = paused = finished = false;
     stopAfterFade = false;
     volumeTw.active = false;
+    seekPending = false;
     posMs = durMs = 0;
     MediaCommand c;
     c.op = MediaCommand::Load;
@@ -1250,7 +1504,8 @@ void SoundObj::play(double fadeMs) {
     playing = true;
     paused = false;
     finished = false;
-    posMs = 0;
+    if (!seekPending) posMs = 0;
+    seekPending = false;
     if (stopAfterFade) volumeTw.active = false;
     stopAfterFade = false;
     if (fadeMs > 0) {
@@ -1263,6 +1518,12 @@ void SoundObj::play(double fadeMs) {
     c.path = path;
     c.valueMs = fadeMs;
     vm->queueMedia(c);
+    // Play starts a fresh voice. A seek issued before play is consumed once.
+    if (posMs > 0) {
+        c.op = MediaCommand::Seek;
+        c.valueMs = posMs;
+        vm->queueMedia(c);
+    }
 }
 
 void SoundObj::stop(double fadeMs) {
@@ -1285,6 +1546,8 @@ void SoundObj::stop(double fadeMs) {
 }
 
 void SoundObj::update(double dtMs) {
+    panTw.step(dtMs);
+    frequencyTw.step(dtMs);
     if (volumeTw.active) {
         volumeTw.step(dtMs);
         if (!volumeTw.active && stopAfterFade) {
@@ -1297,13 +1560,20 @@ void SoundObj::reflect(Reflector &r) {
     DObject::reflect(r);
     r.str("path", path);
     r.integer("type", type);
-    r.strings("groups", groups);
+    groups.reflect(r);
     r.num("volume", volume);
     r.tween("volumeTw", volumeTw);
     r.flag("stopAfterFade", stopAfterFade);
     r.num("pan", pan);
+    r.tween("panTw", panTw);
     r.num("frequency", frequency);
+    r.tween("frequencyTw", frequencyTw);
     r.flag("loop", loop);
+    if (r.reading()) playCount = loop ? -1 : 0;
+    r.integer("playCount", playCount);
+    r.integer("loopStartMs", loopStartMs);
+    r.integer("loopEndMs", loopEndMs);
+    r.flag("seekPending", seekPending);
     r.flag("playing", playing);
     r.flag("paused", paused);
     r.flag("finished", finished);
@@ -1320,7 +1590,7 @@ void SoundObj::reflect(Reflector &r) {
 
 void SoundObj::afterDeserialize() {
     if (!vm) return;
-    volumeTw.dims = 1;
+    volumeTw.dims = panTw.dims = frequencyTw.dims = 1;
     if (!volumeTw.active) stopAfterFade = false;
     if (!std::isfinite(posMs) || posMs < 0) posMs = 0;
     if (!std::isfinite(durMs) || durMs < 0) durMs = 0;
@@ -1365,10 +1635,7 @@ void ActionObj::setRange(float from, float to, double timeMs, float accel) {
 
 void ActionObj::setAction(float from, float to, double timeMs, int tempoIndex) {
     tempo = (tempoIndex >= 0 && tempoIndex <= 60) ? tempoIndex : 0;
-    // Map common Diesel tempo indices (0 linear, 1.. ease-in/out curves) to smooth acceleration.
-    float accel = 0.0f;
-    if (tempo == 1 || tempo == 4 || tempo == 7) accel = 1.0f;
-    else if (tempo == 2 || tempo == 5 || tempo == 8) accel = -1.0f;
+    float accel = static_cast<float>(tempo);
     keys.clear();
     keys.push_back(Key{0, from, 0});
     keys.push_back(Key{std::max(0.0, timeMs), to, accel});
@@ -1624,14 +1891,25 @@ void ParticleObj::reflect(Reflector &r) {
 
 CameraObj::CameraObj(DieselVM *owner) : DObject(owner, "SQCamera") {}
 
+float CameraObj::screenHeightAt(float depth, float referenceFov) const {
+    const float degrees = referenceFov > 0 ? referenceFov : fov;
+    return 2 * depth * std::tan(degrees * kPi / 360.0f);
+}
+
+void CameraObj::setMoveTimer(double ms) {
+    if (moveTw.dims < 2 || moveTw.dims > 3) return;
+    moveTw.setElapsed(ms);
+    moveTw.active = moveTw.elapsed < moveTw.duration;
+    float v[3];
+    moveTw.value(v);
+    x = v[0];
+    y = v[1];
+    if (moveTw.dims == 3) z = v[2];
+}
+
 void CameraObj::update(double dtMs) {
     float v[4];
-    if (moveTw.active) {
-        moveTw.step(dtMs);
-        moveTw.value(v);
-        x = v[0];
-        y = v[1];
-    }
+    if (moveTw.active) setMoveTimer(moveTw.elapsed + dtMs);
     if (zoomTw.active) {
         zoomTw.step(dtMs);
         zoomTw.value(v);
@@ -1641,10 +1919,35 @@ void CameraObj::update(double dtMs) {
 
 void CameraObj::reflect(Reflector &r) {
     DObject::reflect(r);
+    int savedId = static_cast<int>(id);
+    r.integer("savedCameraId", savedId);
+    bool scene = vm && vm->sceneCamera == id;
+    bool active = vm && vm->activeCamera == id;
+    r.flag("sceneCamera", scene);
+    r.flag("activeCamera", active);
+    if (r.reading() && vm) {
+        if (scene) vm->sceneCamera = id;
+        if (active) vm->activeCamera = id;
+    }
     r.num("x", x);
     r.num("y", y);
+    r.num("z", z);
+    r.num("fov", fov);
+    r.num("aspect", aspect);
+    r.num("nearZ", nearZ);
+    r.num("farZ", farZ);
+    r.num("timelineMs", timelineMs);
     r.num("zoom", zoom);
     r.num("rotation", rotation);
+    r.tween("moveTw", moveTw);
+    r.tween("zoomTw", zoomTw);
+}
+
+void CameraObj::afterDeserialize() {
+    if (moveTw.dims != 2 && moveTw.dims != 3) moveTw = Tween{};
+    zoomTw.dims = 1;
+    if (!(fov > 0 && fov < 180)) fov = 45;
+    if (!(aspect > 0)) aspect = 1;
 }
 
 // ---------------------------------------------------------------- GenericObj

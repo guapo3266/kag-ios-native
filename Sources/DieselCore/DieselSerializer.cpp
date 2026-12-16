@@ -1356,8 +1356,14 @@ struct Loader {
         SQObjectPtr targetKey(SQString::Create(_ss(v), "renderTargetId", -1));
         SQObjectPtr spriteKey(SQString::Create(_ss(v), "savedSpriteId", -1));
         SQObjectPtr parentKey(SQString::Create(_ss(v), "captureTarget", -1));
+        SQObjectPtr renderKey(SQString::Create(_ss(v), "savedRenderableId", -1));
+        SQObjectPtr cameraKey(SQString::Create(_ss(v), "savedCameraId", -1));
         std::unordered_map<uint32_t, uint32_t> targets;
         std::unordered_map<uint32_t, uint32_t> sprites;
+        std::unordered_map<uint32_t, uint32_t> transforms;
+        std::unordered_map<uint32_t, uint32_t> cameras;
+        struct TransformLink { uint32_t owner, parent, camera; };
+        std::vector<TransformLink> transformLinks;
         std::vector<uint32_t> linked;
         for (auto &item : insr) {
             SQObjectPtr inst = objs[item.first];
@@ -1376,9 +1382,21 @@ struct Loader {
                 warn("el método deserialize() de una instancia falló");
             } else if (type(data) == OT_TABLE && _instance(inst)->_userpointer) {
                 SQObjectPtr saved;
-                if (_table(data)->Get(parentKey, saved)) {
+                if (_table(data)->Get(cameraKey, saved) && type(saved) == OT_INTEGER) {
+                    v->Push(inst);
+                    if (auto *cam = dynamic_cast<CameraObj *>(objectAt(v, -1))) {
+                        cameras[static_cast<uint32_t>(_integer(saved))] = cam->id;
+                    }
+                } else if (_table(data)->Get(parentKey, saved)) {
                     v->Push(inst);
                     if (auto *r = dynamic_cast<Renderable *>(objectAt(v, -1))) {
+                        if (_table(data)->Get(renderKey, saved) && type(saved) == OT_INTEGER) {
+                            transforms[static_cast<uint32_t>(_integer(saved))] = r->id;
+                        }
+                        if (r->linkParent || r->cameraId) {
+                            transformLinks.push_back({r->id, r->linkParent, r->cameraId});
+                            r->linkParent = r->cameraId = 0;
+                        }
                         auto *sp = dynamic_cast<SpriteObj *>(r);
                         if (r->captureTarget || (sp && (sp->copyTarget || sp->maskSprite))) linked.push_back(r->id);
                         if (_table(data)->Get(targetKey, saved) && type(saved) == OT_INTEGER) {
@@ -1396,6 +1414,15 @@ struct Loader {
         }
         // Native IDs are allocated afresh. Resolve links only after both ends
         // have run their hooks, independently of the order in the saved table.
+        for (const auto &link : transformLinks) {
+            if (auto *r = dynamic_cast<Renderable *>(d->object(link.owner))) {
+                auto parent = transforms.find(link.parent);
+                if (parent != transforms.end()) r->link(dynamic_cast<Renderable *>(d->object(parent->second)));
+                auto camera = cameras.find(link.camera);
+                if (camera != cameras.end()) r->cameraId = camera->second;
+                else r->cameraScale = 1;
+            }
+        }
         for (uint32_t id : linked) {
             if (auto *r = dynamic_cast<Renderable *>(d->object(id))) {
                 if (r->captureTarget) {
@@ -1651,6 +1678,9 @@ SQInteger g_DeserializeRootTable(HSQUIRRELVM v) {
         }
     }
     l.runHooks();
+    // The old graph can contain cycles. The loader and the calling script still
+    // have live references here, so collect only after the scheduler returns.
+    d->requestCollection();
     if (!l.excludedGone.empty()) {
         std::string list;
         for (size_t k = 0; k < l.excludedGone.size() && k < 4; ++k) list += (k ? ", " : "") + l.excludedGone[k];

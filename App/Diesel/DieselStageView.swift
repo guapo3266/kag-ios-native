@@ -254,15 +254,26 @@ final class DieselShaderCache {
     private var shaders: [Inputs: SKShader] = [:]
 
     static let attributeNames = ["a_rect", "a_tint", "a_fx0", "a_fx1", "a_fx2", "a_fx3", "a_wave", "a_misc",
-                                 "a_shade", "a_rule", "a_warp", "a_sampling", "a_mapRect", "a_content"]
+                                 "a_shade", "a_rule", "a_warp", "a_sampling", "a_mapRect", "a_content",
+                                 "a_mono", "a_lens", "a_wave2"]
 
     private static func source(rule: Bool, mask: Bool, map: Bool) -> String {
         var s = """
         void main() {
             vec2 local = (v_tex_coord - a_rect.xy) / max(a_rect.zw, vec2(0.00001));
             vec2 shape = a_content.xy + local * a_content.zw;
-            vec2 radius = local - vec2(0.5);
-            local += radius * dot(radius, radius) * a_warp.x;
+            if (a_warp.x != 0.0) {
+                vec2 radius = local - a_lens.xy;
+                if (a_lens.z > 0.0 && a_lens.w > 0.0) {
+                    vec2 norm = radius / a_lens.zw;
+                    float r2 = dot(norm, norm);
+                    if (r2 < 1.0) {
+                        local += radius * (1.0 - r2) * a_warp.x;
+                    }
+                } else {
+                    local += radius * dot(radius, radius) * a_warp.x;
+                }
+            }
 
         """
         if map {
@@ -277,11 +288,16 @@ final class DieselShaderCache {
         }
         s += """
             if (a_wave.x != 0.0) {
-                local += vec2(sin(local.y * a_wave.y * 6.2831853 + a_wave.z),
-                              cos(local.x * a_wave.y * 6.2831853 + a_wave.z)) * a_wave.x;
+                vec2 rd = local - a_wave2.xy;
+                float dist = length(rd);
+                vec2 dir = dist > 0.0001 ? rd / dist : vec2(1.0, 0.0);
+                local += dir * sin(dist * a_wave.y * 6.2831853 - a_wave.z) * a_wave.x;
             }
             if (a_wave.w != 0.0) {
-                local.x += sin(local.y * a_misc.x * 6.2831853 + a_misc.y) * a_wave.w;
+                vec2 axis = a_wave2.zw;
+                vec2 perp = vec2(axis.y, -axis.x);
+                float coord = dot(local - vec2(0.5), axis);
+                local += perp * sin(coord * a_misc.x * 6.2831853 + a_misc.y) * a_wave.w;
             }
             if (a_misc.z != 0.0 || a_misc.w != 0.0) {
                 local = fract(local + a_misc.zw);
@@ -338,13 +354,18 @@ final class DieselShaderCache {
             }
             float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
             rgb = mix(vec3(lum), rgb, 1.0 + a_fx1.x);
-            rgb = mix(rgb, vec3(lum), a_fx0.x);
+            vec3 mono = clamp(vec3(lum + 1.402 * a_mono.y,
+                                   lum - 0.344136 * a_mono.x - 0.714136 * a_mono.y,
+                                   lum + 1.772 * a_mono.x), 0.0, 1.0);
+            rgb = mix(rgb, mono, a_fx0.x);
             vec3 sepia = vec3(dot(rgb, vec3(0.393, 0.769, 0.189)), dot(rgb, vec3(0.349, 0.686, 0.168)),
                               dot(rgb, vec3(0.272, 0.534, 0.131)));
             rgb = mix(rgb, sepia, a_fx0.y);
             rgb = mix(rgb, vec3(1.0) - rgb, a_fx0.z);
             rgb += a_fx2.xyz + vec3(a_fx0.w);
-            rgb = mix(rgb, rgb * a_shade.xyz, a_fx1.w);
+            if (a_shade.w > 0.5) {
+                rgb = mix(rgb, rgb * a_shade.xyz, a_fx1.w);
+            }
             rgb += rgb * a_fx1.z;
             rgb = clamp(rgb, 0.0, 1.0) * a_tint.xyz;
             alpha *= a_tint.w;
@@ -440,12 +461,42 @@ final class DieselRenderer {
         let shadow: Bool
     }
 
+    private struct VertexWarp: Equatable {
+        let a: SIMD4<Float>
+        let b: SIMD4<Float>
+    }
+
+    private struct TrailSnapshot {
+        let texture: SKTexture?
+        let dest: CGRect
+        let pivotX: Float
+        let pivotY: Float
+        let scaleX: Float
+        let scaleY: Float
+        let rotation: Float
+        let alpha: Float
+        let blend: SKBlendMode
+        let color: UIColor
+        let colorBlend: CGFloat
+    }
+
     private final class NodeState {
         let node = SKSpriteNode()
         weak var source: SKTexture?
         var textureRect = CGRect.null
         var filtering: UInt8?
+        var lastVertexWarp: VertexWarp?
+        var trailSnaps: [TrailSnapshot] = []
+        var trailNodes: [SKSpriteNode] = []
+        var trailTick = 0
         var frame = 0
+
+        func clearTrails() {
+            for ghost in trailNodes { ghost.removeFromParent() }
+            trailNodes.removeAll()
+            trailSnaps.removeAll()
+            trailTick = 0
+        }
     }
 
     private let scene: SKScene
@@ -543,13 +594,44 @@ final class DieselRenderer {
         let f = { (i: DSLFx) in DieselRenderer.fx(item, i) }
         let srcW = Float(max(srcSize.width, 1))
         let srcH = Float(max(srcSize.height, 1))
+        let fullW = max(item.srcW, srcW)
+        let fullH = max(item.srcH, srcH)
         let blur = f(.blur)
+        let shadePower = f(.shading)
+        let shadeLevel = f(.shadeLevel)
+        let shadeDensity = f(.shadeDensity)
+        let shadeIsTint = (f(.shadeR) > 0 || f(.shadeG) > 0 || f(.shadeB) > 0) && shadeLevel == 0 && shadeDensity == 0
+        let shadeBlurPx: Float
+        if !shadeIsTint && shadePower > 0 {
+            let lvl = max(1.0, shadeLevel)
+            let dens = shadeDensity > 0 ? shadeDensity : 0.1
+            shadeBlurPx = min(18.0, max(1.5, (1.5 + lvl * 2.0) * (0.5 + dens * 6.0))) * shadePower
+        } else {
+            shadeBlurPx = 0
+        }
+        let effectiveBlur = max(blur, shadeBlurPx)
         let texW = Float(max(texturePixels.width, 1))
         let texH = Float(max(texturePixels.height, 1))
         let angle = f(.dirAngle) * Float.pi / 180
         let distance = f(.dirBlur)
         let strength = f(.displacement)
         let mapRect = map?.unitCrop ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        let rawRipple = f(.rippleAmp)
+        let rippleAmp = abs(rawRipple) > 1.0 ? rawRipple / srcW : rawRipple * 0.1
+        let hasRippleCenter = f(.rippleX) != 0 || f(.rippleY) != 0
+        let rippleCenterU = hasRippleCenter ? f(.rippleX) / fullW : 0.5
+        let rippleCenterV = hasRippleCenter ? 1.0 - f(.rippleY) / fullH : 0.5
+        let rawRaster = f(.rasterAmp)
+        let rasterAmp = abs(rawRaster) > 1.0 ? rawRaster / srcW : rawRaster * 0.25
+        let rasterRad = f(.rasterRotate) * Float.pi / 180
+        let lensRadius = f(.lensRadius)
+        let lensAttr: SIMD4<Float>
+        if lensRadius > 0 {
+            lensAttr = SIMD4(f(.lensX) / fullW, 1.0 - f(.lensY) / fullH,
+                             max(lensRadius / fullW, 0.001), max(lensRadius / fullH, 0.001))
+        } else {
+            lensAttr = SIMD4(0.5, 0.5, 0, 0)
+        }
         let values: [(String, SIMD4<Float>)] = [
             ("a_content", SIMD4(Float(content.minX), Float(content.minY), Float(content.width), Float(content.height))),
             ("a_mapRect", SIMD4(Float(mapRect.minX), Float(mapRect.minY), Float(mapRect.width), Float(mapRect.height))),
@@ -558,18 +640,122 @@ final class DieselRenderer {
             ("a_rect", SIMD4(Float(unitRect.minX), Float(unitRect.minY), Float(unitRect.width), Float(unitRect.height))),
             ("a_tint", SIMD4(item.r, item.g, item.b, item.a)),
             ("a_fx0", SIMD4(f(.monochrome), f(.sepia), f(.negaposi), f(.brightness))),
-            ("a_fx1", SIMD4(f(.saturation), f(.hue) * .pi / 180, f(.glow), f(.shading))),
+            ("a_fx1", SIMD4(f(.saturation), f(.hue) * .pi / 180, f(.glow), shadePower)),
             ("a_fx2", SIMD4(f(.balanceR), f(.balanceG), f(.balanceB), f(.levelGamma))),
-            ("a_fx3", SIMD4(f(.levelLow), f(.levelHigh), blur > 0 ? blur / 2 / texW : 0, blur > 0 ? blur / 2 / texH : 0)),
-            ("a_wave", SIMD4(f(.rippleAmp) / srcW, f(.rippleFreq), f(.ripplePhase), f(.rasterAmp) / srcW)),
+            ("a_fx3", SIMD4(f(.levelLow), f(.levelHigh),
+                            effectiveBlur > 0 ? effectiveBlur / 2 / texW : 0,
+                            effectiveBlur > 0 ? effectiveBlur / 2 / texH : 0)),
+            ("a_wave", SIMD4(rippleAmp, f(.rippleFreq), f(.ripplePhase), rasterAmp)),
             ("a_misc", SIMD4(f(.rasterFreq), f(.rasterPhase), item.uvOffsetX / srcW, -item.uvOffsetY / srcH)),
-            ("a_shade", SIMD4(f(.shadeR), f(.shadeG), f(.shadeB), 0)),
+            ("a_shade", SIMD4(f(.shadeR), f(.shadeG), f(.shadeB), shadeIsTint ? 1.0 : 0.0)),
             ("a_rule", SIMD4(item.ruleProgress, item.ruleVague, item.ruleReverse != 0 ? 1 : 0, 0)),
+            ("a_mono", SIMD4(f(.monoCb), f(.monoCr), shadeLevel, shadeDensity)),
+            ("a_lens", lensAttr),
+            ("a_wave2", SIMD4(rippleCenterU, rippleCenterV, cos(rasterRad), sin(rasterRad))),
         ]
         for (name, value) in values {
             node.setValue(SKAttributeValue(vectorFloat4: value), forAttribute: name)
         }
         return true
+    }
+
+    /// Applies 4-corner quad warp (`moveVertex`) via SpriteKit's SKWarpGeometryGrid.
+    private func applyVertexWarp(_ state: NodeState, item: DSLDrawItem, destSize: CGSize) {
+        let f = { (i: DSLFx) in DieselRenderer.fx(item, i) }
+        let vx0 = f(.vertexX0), vy0 = f(.vertexY0)
+        let vx1 = f(.vertexX1), vy1 = f(.vertexY1)
+        let vx2 = f(.vertexX2), vy2 = f(.vertexY2)
+        let vx3 = f(.vertexX3), vy3 = f(.vertexY3)
+        if vx0 == 0 && vy0 == 0 && vx1 == 0 && vy1 == 0 && vx2 == 0 && vy2 == 0 && vx3 == 0 && vy3 == 0 {
+            if state.lastVertexWarp != nil {
+                state.node.warpGeometry = nil
+                state.lastVertexWarp = nil
+            }
+            return
+        }
+        let w = max(Float(destSize.width), 1)
+        let h = max(Float(destSize.height), 1)
+        let norm = { (v: Float, span: Float) -> Float in
+            let r = v / span
+            return r.isFinite ? min(4, max(-4, r)) : 0
+        }
+        let warp = VertexWarp(a: SIMD4(norm(vx0, w), -norm(vy0, h), norm(vx1, w), -norm(vy1, h)),
+                              b: SIMD4(norm(vx2, w), -norm(vy2, h), norm(vx3, w), -norm(vy3, h)))
+        if state.lastVertexWarp == warp { return }
+        state.lastVertexWarp = warp
+        // SpriteKit 1x1 grid is row-major bottom-to-top: [BL, BR, TL, TR] = Diesel [2, 3, 0, 1].
+        let src: [SIMD2<Float>] = [SIMD2(0, 0), SIMD2(1, 0), SIMD2(0, 1), SIMD2(1, 1)]
+        let dst: [SIMD2<Float>] = [
+            SIMD2(0 + warp.b.x, 0 + warp.b.y),
+            SIMD2(1 + warp.b.z, 0 + warp.b.w),
+            SIMD2(0 + warp.a.x, 1 + warp.a.y),
+            SIMD2(1 + warp.a.z, 1 + warp.a.w),
+        ]
+        state.node.warpGeometry = SKWarpGeometryGrid(columns: 1, rows: 1, sourcePositions: src, destinationPositions: dst)
+    }
+
+    /// Renders motion-blur afterimage ghosts (`setBlur(on, count, alpha, interval, back)`).
+    private func updateTrails(_ state: NodeState, item: DSLDrawItem, dest: CGRect,
+                              container: SKNode, z: CGFloat, height: CGFloat) {
+        let rawCount = Self.fx(item, .trailCount)
+        let rawAlpha = Self.fx(item, .trailAlpha)
+        let rawInterval = Self.fx(item, .trailInterval)
+        guard rawCount.isFinite, rawAlpha.isFinite, rawInterval.isFinite else {
+            if !state.trailNodes.isEmpty || !state.trailSnaps.isEmpty { state.clearTrails() }
+            return
+        }
+        let count = min(16, max(0, Int(rawCount.rounded())))
+        let trailAlpha = min(1, max(0, rawAlpha))
+        guard count > 0, trailAlpha > 0 else {
+            if !state.trailNodes.isEmpty || !state.trailSnaps.isEmpty { state.clearTrails() }
+            return
+        }
+        let intervalMs = min(10_000.0, max(16.0, Double(rawInterval)))
+        let stepFrames = max(1, Int((intervalMs / 16.6667).rounded()))
+        let zStep: CGFloat = Self.fx(item, .trailBack) > 0.5 ? -0.0002 : 0.0002
+        // Render existing snapshots behind (or in front of) the current sprite.
+        while state.trailNodes.count < state.trailSnaps.count {
+            state.trailNodes.append(SKSpriteNode())
+        }
+        for (idx, snap) in state.trailSnaps.enumerated() {
+            let ghost = state.trailNodes[idx]
+            attach(ghost, to: container)
+            ghost.isHidden = false
+            ghost.texture = snap.texture
+            ghost.blendMode = snap.blend
+            ghost.color = snap.color
+            ghost.colorBlendFactor = snap.colorBlend
+            let decay = Float(state.trailSnaps.count - idx) / Float(state.trailSnaps.count + 1)
+            ghost.alpha = CGFloat(snap.alpha * trailAlpha * decay)
+            let w = max(snap.dest.width, 0.0001)
+            let h = max(snap.dest.height, 0.0001)
+            ghost.size = CGSize(width: w, height: h)
+            ghost.anchorPoint = CGPoint(x: (CGFloat(snap.pivotX) - snap.dest.minX) / w,
+                                        y: 1 - (CGFloat(snap.pivotY) - snap.dest.minY) / h)
+            ghost.position = CGPoint(x: CGFloat(snap.pivotX), y: height - CGFloat(snap.pivotY))
+            ghost.xScale = CGFloat(snap.scaleX)
+            ghost.yScale = CGFloat(snap.scaleY)
+            ghost.zRotation = -CGFloat(snap.rotation) * .pi / 180
+            ghost.zPosition = z + zStep * CGFloat(idx + 1)
+        }
+        if state.trailNodes.count > state.trailSnaps.count {
+            for idx in state.trailSnaps.count..<state.trailNodes.count {
+                state.trailNodes[idx].isHidden = true
+            }
+        }
+        if state.trailTick % stepFrames == 0 {
+            let color = UIColor(red: CGFloat(item.r), green: CGFloat(item.g), blue: CGFloat(item.b), alpha: 1)
+            let tinted = item.r != 1 || item.g != 1 || item.b != 1
+            let snap = TrailSnapshot(texture: state.node.texture, dest: dest,
+                                     pivotX: item.pivotX, pivotY: item.pivotY,
+                                     scaleX: item.scaleX, scaleY: item.scaleY,
+                                     rotation: item.rotation, alpha: item.a,
+                                     blend: state.node.blendMode, color: color,
+                                     colorBlend: state.node.texture == nil || tinted ? 1 : 0)
+            state.trailSnaps.insert(snap, at: 0)
+            if state.trailSnaps.count > count { state.trailSnaps.removeLast(state.trailSnaps.count - count) }
+        }
+        state.trailTick &+= 1
     }
 
     private static func layerZ(_ index: Int) -> CGFloat { CGFloat(index) * 0.01 }
@@ -777,6 +963,8 @@ final class DieselRenderer {
                 node.colorBlendFactor = 1
                 node.alpha = CGFloat(item.a)
                 place(node, dest: dest, item: item, z: z, height: height)
+                applyVertexWarp(state, item: item, destSize: dest.size)
+                updateTrails(state, item: item, dest: dest, container: container, z: z, height: height)
             case DSLDrawKind.glyph.rawValue:
                 let font = item.texture >= 0 ? engine.string(at: item.texture) : ""
                 let text = engine.string(at: item.text)
@@ -806,6 +994,7 @@ final class DieselRenderer {
                     node.texture = nil
                     node.shader = nil
                     state.source = nil
+                    state.clearTrails()
                     node.isHidden = true
                     continue
                 }
@@ -835,11 +1024,13 @@ final class DieselRenderer {
                     state.textureRect = unit
                 }
                 place(node, dest: dest, item: item, z: z, height: height)
+                applyVertexWarp(state, item: item, destSize: dest.size)
                 let tinted = item.r != 1 || item.g != 1 || item.b != 1
                 let content = CGRect(x: (visible.minX - src.minX) / src.width, y: 1 - (visible.maxY - src.minY) / src.height,
                                      width: visible.width / src.width, height: visible.height / src.height)
                 guard applyShader(node, item: item, unitRect: unit, texturePixels: image.pixelSize,
                                   content: content, srcSize: visible.size, engine: engine) else {
+                    for ghost in state.trailNodes { ghost.isHidden = true }
                     node.isHidden = true  // rule / mask still decoding: shown once it is ready
                     continue
                 }
@@ -851,6 +1042,7 @@ final class DieselRenderer {
                     node.colorBlendFactor = tinted ? 1 : 0
                     node.alpha = CGFloat(item.a)
                 }
+                updateTrails(state, item: item, dest: dest, container: container, z: z, height: height)
             }
         }
     }
@@ -858,6 +1050,7 @@ final class DieselRenderer {
     private func removeUnseen() {
         var removed: [NodeKey] = []
         for (key, state) in nodes where state.frame != frame {
+            state.clearTrails()
             state.node.removeFromParent()
             removed.append(key)
         }
@@ -883,7 +1076,10 @@ final class DieselRenderer {
         warmUpRoot?.removeFromParent()
         warmUpRoot = nil
         lastNodeCount = 0
-        for state in nodes.values { state.node.removeFromParent() }
+        for state in nodes.values {
+            state.clearTrails()
+            state.node.removeFromParent()
+        }
         nodes.removeAll()
         for video in videoNodes.values { video.removeFromParent() }
         videoNodes.removeAll()

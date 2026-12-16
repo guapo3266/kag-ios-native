@@ -1,6 +1,6 @@
 // Native classes of the Diesel script API. Argument conventions (documented in
 // docs/DIESEL_ENGINE_API.md): times are milliseconds, positions canvas pixels, angles degrees,
-// colours ColorF (0..1) or 0xAARRGGBB, timed calls take the time first: move(time, x, y, accel).
+// colours ColorF (0..1) or 0xAARRGGBB, timed calls take the target first, then duration and tempo.
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <limits>
+#include <map>
 
 #include "DieselBind.h"
 #include "DieselVM.h"
@@ -115,8 +116,58 @@ void effect(Renderable *s, const Args &a, int index, float scale = 1.0f) {
     s->setEffect(index, a.num(0) * scale, a.num(1), a.num(2));
 }
 
+void startShake(Renderable *s, const Args &a, bool random) {
+    s->shakeRandom = random;
+    s->shakeEndX = s->shakeEndY = s->shakeFrequency = s->shakeOffX = s->shakeOffY = 0;
+    s->shakeInterpolation = s->shakeBeat = 0;
+    double duration;
+    float tempo = 0;
+    int loop = 0;
+    if (a.count() >= 6) {
+        // Vector endpoints, frequency, interpolation, duration, tempo and beat tempo.
+        if (a.kind(0) == OT_INSTANCE || a.kind(0) == OT_TABLE || a.kind(0) == OT_ARRAY) {
+            a.vec2(0, s->shakeAmpX, s->shakeAmpY);
+            a.vec2(1, s->shakeEndX, s->shakeEndY);
+            s->shakeFrequency = a.num(2);
+            s->shakeInterpolation = a.integer(3);
+            duration = a.num(4);
+            tempo = a.num(5);
+            s->shakeBeat = a.integer(6);
+        } else {
+            s->shakeAmpX = a.num(0); s->shakeAmpY = a.num(1);
+            s->shakeEndX = a.num(2); s->shakeEndY = a.num(3);
+            s->shakeFrequency = a.num(4);
+            duration = a.num(6, 500);
+        }
+    } else {
+        s->shakeAmpX = a.num(1, 8); s->shakeAmpY = a.num(2, s->shakeAmpX);
+        duration = a.num(0, 500);
+        loop = a.flag(3) ? 1 : 0;
+    }
+    float z = 0, o = 1;
+    s->shakeTw.start(1, &z, &o, duration, tempo, loop);
+}
+
+void setPathPoint(Renderable *s, const Args &a, int mode) {
+    float x = 0, y = 0;
+    bool vecArg = a.kind(0) == OT_INSTANCE || a.kind(0) == OT_TABLE || a.kind(0) == OT_ARRAY;
+    float z = s->z;
+    if (vecArg) {
+        a.vec3(0, x, y, z);
+        if (a.has(1)) z = a.num(1, z);
+    } else {
+        a.vec2(0, x, y);
+        z = a.num(2, z);
+    }
+    s->pathPoints.insert(s->pathPoints.end(), {x, y, z});
+    s->pathMode = mode;
+}
+
 std::vector<MethodDef> rendererMethods() {
     return {
+        METHOD("link", SELF(Renderable);
+               DObject *parent = a.kind(0) == OT_STRING ? D(v)->findNamedObject(a.str(0)) : objectAt(v, 2);
+               s->link(dynamic_cast<Renderable *>(parent)); return 0;),
         METHOD("setPosition", SELF(Renderable); float x = s->x, y = s->y; a.vec2(0, x, y); s->moveTw.active = false;
                s->x = x; s->y = y; return 0;),
         METHOD("getPosition", SELF(Renderable); return retVec2(v, s->x, s->y);),
@@ -131,10 +182,16 @@ std::vector<MethodDef> rendererMethods() {
                if (t <= 0) { s->moveTw.active = false; s->x = x; s->y = y; } else s->moveTw.start(2, from, to, t, acc);
                return 0;),
         METHOD("move3D", SELF(Renderable); float to[3] = {a.num(0, s->x), a.num(1, s->y), a.num(2, s->z)};
-               double t = a.num(3); s->z = to[2];
-               float f2[2] = {s->x, s->y}, t2[2] = {to[0], to[1]};
-               if (t <= 0) { s->moveTw.active = false; s->x = to[0]; s->y = to[1]; } else s->moveTw.start(2, f2, t2, t, a.num(4)); return 0;),
-        METHOD("moveVertex", SELF(Renderable); (void)s; return 0;),
+               float from[3] = {s->x, s->y, s->z}; s->pathTw.active = false;
+               int tempo = a.integer(4);
+               s->moveTw.start(3, from, to, a.num(3), tempo >= 0 && tempo <= 60 ? tempo : 0);
+               if (!s->moveTw.active) { s->x = to[0]; s->y = to[1]; s->z = to[2]; } return 0;),
+        METHOD("moveVertex", SELF(Renderable);
+               for (int i = 0; i < 4; ++i) if (a.integer(0) < 0 || a.integer(0) == i) {
+                   s->setEffect(FX_VERTEX_X0 + i * 2, a.num(1), a.num(3), a.num(4));
+                   s->setEffect(FX_VERTEX_Y0 + i * 2, a.num(2), a.num(3), a.num(4));
+               }
+               return 0;),
         METHOD("fade", SELF(Renderable); float to = normAlpha(a.num(0, 1)); double t = a.num(1); float from = s->alpha;
                if (t <= 0) { s->fadeTw.active = false; s->alpha = to; } else s->fadeTw.start(1, &from, &to, t, a.num(2));
                return 0;),
@@ -156,26 +213,8 @@ std::vector<MethodDef> rendererMethods() {
                return 0;),
         METHOD("setRotation", SELF(Renderable); s->rotateTw.active = false; s->rotation = a.num(0); return 0;),
         METHOD("getRotation", SELF(Renderable); return retFloat(v, s->rotation);),
-        METHOD("shake", SELF(Renderable); float z = 0, o = 1;
-               if (a.count() >= 6) {
-                   s->shakeAmpX = std::max(std::fabs(a.num(0)), std::fabs(a.num(2)));
-                   s->shakeAmpY = std::max(std::fabs(a.num(1)), std::fabs(a.num(3)));
-                   s->shakeRandom = false;
-                   s->shakeTw.start(1, &z, &o, a.num(6, 500), 0, 0);
-               } else {
-                   s->shakeAmpX = a.num(1, 8); s->shakeAmpY = a.num(2, s->shakeAmpX);
-                   s->shakeRandom = false; s->shakeTw.start(1, &z, &o, a.num(0, 500), 0, a.flag(3) ? 1 : 0);
-               } return 0;),
-        METHOD("randomShake", SELF(Renderable); float z = 0, o = 1;
-               if (a.count() >= 6) {
-                   s->shakeAmpX = std::max(std::fabs(a.num(0)), std::fabs(a.num(2)));
-                   s->shakeAmpY = std::max(std::fabs(a.num(1)), std::fabs(a.num(3)));
-                   s->shakeRandom = true;
-                   s->shakeTw.start(1, &z, &o, a.num(6, 500), 0, 0);
-               } else {
-                   s->shakeAmpX = a.num(1, 8); s->shakeAmpY = a.num(2, s->shakeAmpX);
-                   s->shakeRandom = true; s->shakeTw.start(1, &z, &o, a.num(0, 500), 0, a.flag(3) ? 1 : 0);
-               } return 0;),
+        METHOD("shake", SELF(Renderable); startShake(s, a, false); return 0;),
+        METHOD("randomShake", SELF(Renderable); startShake(s, a, true); return 0;),
         METHOD("stopShake", SELF(Renderable); s->shakeTw.active = false; s->shakeOffX = s->shakeOffY = 0; return 0;),
         METHOD("scroll", SELF(Renderable); double t; float u = s->uvX, w = s->uvY, acc; timedPair(a, t, u, w, acc);
                float from[2] = {s->uvX, s->uvY}, to[2] = {u, w};
@@ -183,8 +222,8 @@ std::vector<MethodDef> rendererMethods() {
         METHOD("setUVOffset", SELF(Renderable); float u = s->uvX, w = s->uvY; a.vec2(0, u, w); s->scrollTw.active = false;
                s->uvX = u; s->uvY = w; return 0;),
         METHOD("getUVOffset", SELF(Renderable); return retVec2(v, s->uvX, s->uvY);),
-        METHOD("setCenter", SELF(Renderable); float x = s->centerX, y = s->centerY; a.vec2(0, x, y); s->centerX = x; s->centerY = y; return 0;),
-        METHOD("getCenter", SELF(Renderable); return retVec2(v, s->centerX, s->centerY);),
+        METHOD("setCenter", SELF(Renderable); a.vec2(0, s->centerU, s->centerV); return 0;),
+        METHOD("getCenter", SELF(Renderable); return retVec2(v, s->centerU, s->centerV);),
         METHOD("setPivot", SELF(Renderable); float x = s->centerX, y = s->centerY; a.vec2(0, x, y); s->centerX = x; s->centerY = y; return 0;),
         METHOD("getPivot", SELF(Renderable); return retVec2(v, s->centerX, s->centerY);),
         METHOD("getSize", SELF(Renderable); if (auto *t = dynamic_cast<TextObj *>(s)) { if (t->dirty) t->layout(); }
@@ -196,7 +235,9 @@ std::vector<MethodDef> rendererMethods() {
         METHOD("getBlendMode", SELF(Renderable); return retInt(v, s->blend);),
         METHOD("getFade", SELF(Renderable); return retFloat(v, s->alpha);),
         METHOD("getMove", SELF(Renderable); return retVec3(v, s->x, s->y, s->z);),
-        METHOD("getVertexMove", SELF(Renderable); return retVec2(v, s->x, s->y);),
+        METHOD("getVertexMove", SELF(Renderable); int i = a.integer(0);
+               if (i < 0 || i >= 4) return retVec2(v, 0, 0);
+               return retVec2(v, s->fx[FX_VERTEX_X0 + i * 2], s->fx[FX_VERTEX_Y0 + i * 2]);),
         METHOD("getRotate", SELF(Renderable); return retVec3(v, 0.0f, 0.0f, s->rotation);),
         METHOD("getScroll", SELF(Renderable); return retVec2(v, s->uvX, s->uvY);),
         METHOD("setColor", SELF(Renderable); float c[4] = {s->colorR, s->colorG, s->colorB, s->alpha};
@@ -215,19 +256,24 @@ std::vector<MethodDef> rendererMethods() {
         METHOD("setVisible", SELF(Renderable); s->visible = a.flag(0, true); return 0;),
         METHOD("getVisible", SELF(Renderable); return retBool(v, s->visible);),
         METHOD("isVisible", SELF(Renderable); return retBool(v, s->visible);),
-        METHOD("resetBezier", SELF(Renderable); s->pathPoints.clear(); s->pathMode = 0; s->pathTw.active = false; return 0;),
-        METHOD("setBezier", SELF(Renderable); float x = 0, y = 0; a.vec2(a.count() >= 3 ? 1 : 0, x, y);
-               s->pathPoints.push_back(x); s->pathPoints.push_back(y); s->pathMode = 0; return 0;),
-        METHOD("beginBezier", SELF(Renderable); s->pathPoints.insert(s->pathPoints.begin(), {s->x, s->y}); s->pathMode = 0;
-               float z = 0, o = 1; s->moveTw.active = false; s->pathTw.start(1, &z, &o, a.num(0, 1000), a.num(1)); return 0;),
-        METHOD("resetSpline", SELF(Renderable); s->pathPoints.clear(); s->pathMode = 1; s->pathTw.active = false; return 0;),
-        METHOD("setSpline", SELF(Renderable); float x = 0, y = 0; a.vec2(a.count() >= 3 ? 1 : 0, x, y);
-               s->pathPoints.push_back(x); s->pathPoints.push_back(y); s->pathMode = 1; return 0;),
-        METHOD("beginSpline", SELF(Renderable); s->pathPoints.insert(s->pathPoints.begin(), {s->x, s->y}); s->pathMode = 1;
-               float z = 0, o = 1; s->moveTw.active = false; s->pathTw.start(1, &z, &o, a.num(0, 1000), a.num(1)); return 0;),
+        METHOD("resetBezier", SELF(Renderable); s->pathPoints.clear(); s->pathMode = 0; s->pathTw = {}; return 0;),
+        METHOD("setBezier", SELF(Renderable); setPathPoint(s, a, 0); return 0;),
+        METHOD("beginBezier", SELF(Renderable); s->beginPath(0, a.num(0, 1000), a.num(1)); return 0;),
+        METHOD("resetSpline", SELF(Renderable); s->pathPoints.clear(); s->pathMode = 1; s->pathTw = {}; return 0;),
+        METHOD("setSpline", SELF(Renderable); setPathPoint(s, a, 1); return 0;),
+        METHOD("beginSpline", SELF(Renderable); s->beginPath(1, a.num(0, 1000), a.num(1)); return 0;),
         METHOD("setActionCompatibleMode", SELF(Renderable); s->actionCompatible = a.flag(0, true); return 0;),
+        METHOD("setDither", SELF(Renderable); (void)s; return 0;),
         // 2D effects: value first, optional time and acceleration.
-        METHOD("setBlur", SELF(Renderable); effect(s, a, FX_BLUR); return 0;),
+        METHOD("setBlur", SELF(Renderable);
+               if (a.count() < 5) effect(s, a, FX_BLUR);
+               else {
+                   s->fx[FX_TRAIL_COUNT] = a.flag(0) ? static_cast<float>(std::clamp(a.integer(1), 0, 32)) : 0;
+                   s->fx[FX_TRAIL_ALPHA] = std::clamp(a.num(2), 0.0f, 1.0f);
+                   s->fx[FX_TRAIL_INTERVAL] = std::max(1.0f, a.num(3));
+                   s->fx[FX_TRAIL_BACK] = a.num(4);
+               }
+               return 0;),
         METHOD("setBlurMode", SELF(Renderable); (void)s; return 0;),
         METHOD("setRadialBlur", SELF(Renderable); effect(s, a, FX_RADIAL_BLUR); return 0;),
         METHOD("setDirectionalBlur", SELF(Renderable); s->setEffect(FX_DIR_BLUR, a.num(0), a.num(2), a.num(3));
@@ -260,40 +306,74 @@ std::vector<MethodDef> rendererMethods() {
         METHOD("getColorLevelPower", SELF(Renderable); return retFloat(v, s->fx[FX_LEVEL_GAMMA] > 0 ? s->fx[FX_LEVEL_GAMMA] : 1.0f);),
         METHOD("setNegaposiPower", SELF(Renderable); effect(s, a, FX_NEGAPOSI); return 0;),
         METHOD("getNegaposiPower", SELF(Renderable); return retFloat(v, s->fx[FX_NEGAPOSI]);),
-        METHOD("setMonochromePower", SELF(Renderable); effect(s, a, FX_MONOCHROME); return 0;),
+        METHOD("setMonochromePower", SELF(Renderable);
+               if (a.count() < 4) effect(s, a, FX_MONOCHROME);
+               else {
+                   s->setEffect(FX_MONOCHROME, a.num(0), a.num(3), a.num(4));
+                   s->setEffect(FX_MONO_CB, a.num(1), a.num(3), a.num(4));
+                   s->setEffect(FX_MONO_CR, a.num(2), a.num(3), a.num(4));
+               }
+               return 0;),
+        METHOD("getMonochromeCb", SELF(Renderable); return retFloat(v, s->fx[FX_MONO_CB]);),
+        METHOD("getMonochromeCr", SELF(Renderable); return retFloat(v, s->fx[FX_MONO_CR]);),
         METHOD("getMonochromePower", SELF(Renderable); return retFloat(v, s->fx[FX_MONOCHROME]);),
         METHOD("setSepiaPower", SELF(Renderable); effect(s, a, FX_SEPIA); return 0;),
         METHOD("getSepiaPower", SELF(Renderable); return retFloat(v, s->fx[FX_SEPIA]);),
-        METHOD("setShadingParameter", SELF(Renderable); float c[4] = {0, 0, 0, 1}; a.color(0, c);
+        METHOD("setShadingParameter", SELF(Renderable);
+               if (a.count() == 2) {
+                   s->fx[FX_SHADE_LEVEL] = a.num(0); s->fx[FX_SHADE_DENSITY] = a.num(1);
+                   return 0;
+               }
+               float c[4] = {0, 0, 0, 1}; a.color(0, c);
                s->fx[FX_SHADE_R] = c[0]; s->fx[FX_SHADE_G] = c[1]; s->fx[FX_SHADE_B] = c[2]; return 0;),
         METHOD("setShadingPower", SELF(Renderable); effect(s, a, FX_SHADING); return 0;),
         METHOD("getShadingPower", SELF(Renderable); return retFloat(v, s->fx[FX_SHADING]);),
-        METHOD("getShadingLevel", SELF(Renderable); return retInt(v, 0);),
-        METHOD("getShadingDensity", SELF(Renderable); return retFloat(v, s->fx[FX_SHADING]);),
+        METHOD("getShadingLevel", SELF(Renderable); return retInt(v, static_cast<int>(s->fx[FX_SHADE_LEVEL]));),
+        METHOD("getShadingDensity", SELF(Renderable); return retFloat(v, s->fx[FX_SHADE_DENSITY]);),
         METHOD("getRadialBlurPower", SELF(Renderable); return retFloat(v, s->fx[FX_RADIAL_BLUR]);),
         METHOD("getRadialBlurCenter", SELF(Renderable); return retVec2(v, 0.5f, 0.5f);),
         METHOD("getDirectionalBlurPower", SELF(Renderable); return retFloat(v, s->fx[FX_DIR_BLUR]);),
         METHOD("getDirectionalBlurDirection", SELF(Renderable);
                return retVec2(v, std::cos(s->fx[FX_DIR_ANGLE]), std::sin(s->fx[FX_DIR_ANGLE]));),
-        METHOD("getRippleCenter", SELF(Renderable); return retVec2(v, 0.5f, 0.5f);),
+        METHOD("getRippleCenter", SELF(Renderable); return retVec2(v, s->fx[FX_RIPPLE_X], s->fx[FX_RIPPLE_Y]);),
         METHOD("getRipplePower", SELF(Renderable); return retFloat(v, s->fx[FX_RIPPLE_AMP]);),
         METHOD("getRippleFrequency", SELF(Renderable); return retFloat(v, s->fx[FX_RIPPLE_FREQ]);),
-        METHOD("getRippleSpeed", SELF(Renderable); return retFloat(v, s->rippleSpeed);),
+        METHOD("getRippleSpeed", SELF(Renderable); return retFloat(v, s->fx[FX_RIPPLE_SPEED]);),
         METHOD("getRipplePhase", SELF(Renderable); return retFloat(v, s->fx[FX_RIPPLE_PHASE]);),
         METHOD("setRipplePhase", SELF(Renderable); s->fx[FX_RIPPLE_PHASE] = a.num(0); return 0;),
         METHOD("getRasterPower", SELF(Renderable); return retFloat(v, s->fx[FX_RASTER_AMP]);),
         METHOD("getRasterFrequency", SELF(Renderable); return retFloat(v, s->fx[FX_RASTER_FREQ]);),
-        METHOD("getRasterSpeed", SELF(Renderable); return retFloat(v, s->rasterSpeed);),
+        METHOD("getRasterSpeed", SELF(Renderable); return retFloat(v, s->fx[FX_RASTER_SPEED]);),
         METHOD("getRasterPhase", SELF(Renderable); return retFloat(v, s->fx[FX_RASTER_PHASE]);),
         METHOD("setRasterPhase", SELF(Renderable); s->fx[FX_RASTER_PHASE] = a.num(0); return 0;),
-        METHOD("getLensCenter", SELF(Renderable); return retVec2(v, 0.5f, 0.5f);),
+        METHOD("getRasterRotate", SELF(Renderable); return retFloat(v, s->fx[FX_RASTER_ROTATE]);),
+        METHOD("getLensCenter", SELF(Renderable); return retVec2(v, s->fx[FX_LENS_X], s->fx[FX_LENS_Y]);),
         METHOD("getLensPower", SELF(Renderable); return retFloat(v, s->fx[FX_LENS]);),
-        METHOD("getLensRadius", SELF(Renderable); return retFloat(v, 0.5f);),
-        METHOD("setRipple", SELF(Renderable); s->fx[FX_RIPPLE_AMP] = a.num(0); s->fx[FX_RIPPLE_FREQ] = a.num(1, 4);
-               s->rippleSpeed = a.num(2, 3.0f); return 0;),
-        METHOD("setRaster", SELF(Renderable); s->fx[FX_RASTER_AMP] = a.num(0); s->fx[FX_RASTER_FREQ] = a.num(1, 4);
-               s->rasterSpeed = a.num(2, 3.0f); return 0;),
-        METHOD("setLens", SELF(Renderable); effect(s, a, FX_LENS); return 0;),
+        METHOD("getLensRadius", SELF(Renderable); return retFloat(v, s->fx[FX_LENS_RADIUS]);),
+        METHOD("setRipple", SELF(Renderable);
+               bool centered = a.count() >= 5;
+               int k = centered ? 2 : 0;
+               s->setEffect(FX_RIPPLE_X, centered ? a.num(0) : s->width / 2, a.num(5), a.num(6));
+               s->setEffect(FX_RIPPLE_Y, centered ? a.num(1) : s->height / 2, a.num(5), a.num(6));
+               s->setEffect(FX_RIPPLE_AMP, a.num(k), a.num(5), a.num(6));
+               s->setEffect(FX_RIPPLE_FREQ, a.num(k + 1, 4), a.num(5), a.num(6));
+               s->setEffect(FX_RIPPLE_SPEED, a.num(k + 2, 3), a.num(5), a.num(6)); return 0;),
+        METHOD("setRaster", SELF(Renderable); int k = a.count() >= 4 ? 1 : 0;
+               s->setEffect(FX_RASTER_ROTATE, k ? a.num(0) : 90, a.num(4), a.num(5));
+               s->setEffect(FX_RASTER_AMP, a.num(k), a.num(4), a.num(5));
+               s->setEffect(FX_RASTER_FREQ, a.num(k + 1, 4), a.num(4), a.num(5));
+               s->setEffect(FX_RASTER_SPEED, a.num(k + 2, 3), a.num(4), a.num(5)); return 0;),
+        METHOD("setLens", SELF(Renderable);
+               if (a.count() < 4) {
+                   s->fx[FX_LENS_RADIUS] = 0;
+                   effect(s, a, FX_LENS);
+               } else {
+                   s->setEffect(FX_LENS_X, a.num(0), a.num(4), a.num(5));
+                   s->setEffect(FX_LENS_Y, a.num(1), a.num(4), a.num(5));
+                   s->setEffect(FX_LENS, a.num(2), a.num(4), a.num(5));
+                   s->setEffect(FX_LENS_RADIUS, a.num(3), a.num(4), a.num(5));
+               }
+               return 0;),
         METHOD("setSurface", SELF(Renderable);
                if (!a.has(0)) { s->captureTarget = 0; return retBool(v, true); }
                if (a.kind(0) == OT_STRING) {
@@ -365,9 +445,44 @@ std::vector<MethodDef> rendererMethods() {
 
 // ------------------------------------------------------------ SQSprite
 
+void addGroup(SoundGroups &mix, const Args &a) {
+    mix.members[a.str(0)] = {a.integer(1), std::clamp(a.num(2, 1), 0.0f, 1.0f)};
+}
+
+void setGroupFade(SoundGroups &mix, const Args &a) {
+    mix.fadeIn = a.num(0, 100);
+    mix.tempoIn = a.integer(1);
+    mix.fadeOut = a.num(2, 100);
+    mix.tempoOut = a.integer(3);
+}
+
+void seekMedia(DObject &obj, bool movie, int ms, double &position, double duration) {
+    position = std::max(0, ms);
+    if (duration > 0) position = std::min(position, duration);
+    MediaCommand c;
+    c.op = MediaCommand::Seek;
+    c.id = obj.id;
+    c.movie = movie;
+    c.valueMs = position;
+    obj.vm->queueMedia(c);
+}
+
 std::vector<MethodDef> spriteMethods() {
     return {
-        METHOD("create", SELF(SpriteObj); if (a.kind(0) != OT_STRING) { s->kind = SpriteObj::Empty; float w = a.num(0), h = a.num(1);
+        METHOD("setCamera", SELF(SpriteObj);
+               DObject *o = a.kind(0) == OT_STRING ? D(v)->findNamedObject(a.str(0), "SQCamera") : objectAt(v, 2);
+               auto *cam = dynamic_cast<CameraObj *>(o);
+               s->cameraId = cam ? cam->id : 0; s->cameraScale = 1;
+               float distance = a.num(1, -1);
+               if (cam && distance > 0) {
+                   float h = static_cast<float>(D(v)->screenHeight());
+                   if (auto *rt = dynamic_cast<SpriteObj *>(D(v)->object(s->captureTarget))) {
+                       if (rt->height > 0) h = rt->height;
+                   }
+                   if (h > 0) s->cameraScale = cam->screenHeightAt(distance, a.num(2, -1)) / h;
+               }
+               return 0;),
+        METHOD("create", SELF(SpriteObj); if (a.kind(0) != OT_STRING) { s->unloadMovie(); s->kind = SpriteObj::Empty; float w = a.num(0), h = a.num(1);
                    s->width = w; s->height = h; return retInt(v, 0); }
                bool ok = s->loadImage(a.str(0));
                if (ok && a.count() >= 5) {
@@ -378,7 +493,7 @@ std::vector<MethodDef> spriteMethods() {
         METHOD("createSubresource", SELF(SpriteObj); bool ok = s->loadImage(a.str(0)); float x = 0, y = 0, w = s->width, h = s->height;
                a.rect(1, x, y, w, h); s->srcX = x; s->srcY = y; s->srcW = w; s->srcH = h; s->width = w; s->height = h;
                return retInt(v, ok ? 0 : -1);),
-        METHOD("createColor", SELF(SpriteObj); s->kind = SpriteObj::ColorFill; float w = static_cast<float>(D(v)->screenWidth()),
+        METHOD("createColor", SELF(SpriteObj); s->unloadMovie(); s->kind = SpriteObj::ColorFill; float w = static_cast<float>(D(v)->screenWidth()),
                h = static_cast<float>(D(v)->screenHeight()); int ci = 2;
                if (a.kind(0) == OT_INSTANCE || a.kind(0) == OT_TABLE) { a.vec2(0, w, h); ci = 1; } else if (a.has(0)) { w = a.num(0); h = a.num(1, h); }
                float c[4] = {1, 1, 1, 1};
@@ -390,16 +505,19 @@ std::vector<MethodDef> spriteMethods() {
                }
                s->fillR = c[0]; s->fillG = c[1]; s->fillB = c[2]; s->fillA = c[3];
                s->width = w; s->height = h; return retInt(v, 0);),
-        METHOD("createScreen", SELF(SpriteObj); s->kind = SpriteObj::Screen; s->capture = true;
+        METHOD("createScreen", SELF(SpriteObj); s->unloadMovie(); s->kind = SpriteObj::Screen; s->capture = true;
                s->width = static_cast<float>(D(v)->screenWidth());
                s->texture.clear(); s->srcX = s->srcY = 0;
                s->height = static_cast<float>(D(v)->screenHeight()); s->srcW = s->width; s->srcH = s->height;
                s->screenVersion = D(v)->nextScreenVersion(); return retInt(v, 0);),
-        METHOD("createScene", SELF(SpriteObj); s->kind = SpriteObj::Scene; s->width = a.num(1, static_cast<float>(D(v)->screenWidth()));
+        METHOD("createScene", SELF(SpriteObj); s->unloadMovie(); s->kind = SpriteObj::Scene; s->width = a.num(1, static_cast<float>(D(v)->screenWidth()));
                s->height = a.num(2, static_cast<float>(D(v)->screenHeight())); if (DObject *o = objectAt(v, 2)) s->sceneId = o->id;
                return retInt(v, 0);),
-        METHOD("createMovie", SELF(SpriteObj); const SQPakEntry *e = D(v)->archive().find(a.str(0)); s->kind = SpriteObj::Movie;
-               s->texture = e ? e->key : SQPakArchive::normalize(a.str(0)); s->movieLoop = a.flag(1, false);
+        METHOD("createMovie", SELF(SpriteObj); const SQPakEntry *e = D(v)->archive().find(a.str(0));
+               s->unloadMovie(); s->kind = SpriteObj::Movie;
+               // The optional second argument describes alpha, not playback looping.
+               s->texture = e ? e->key : SQPakArchive::normalize(a.str(0));
+               s->srcX = s->srcY = 0;
                s->width = static_cast<float>(D(v)->screenWidth()); s->height = static_cast<float>(D(v)->screenHeight());
                s->srcW = s->width; s->srcH = s->height;
                MediaCommand c; c.op = MediaCommand::Load; c.movie = true; c.id = s->id; c.path = s->texture; D(v)->queueMedia(c);
@@ -456,8 +574,7 @@ std::vector<MethodDef> spriteMethods() {
                return 0;),
         METHOD("setDelayRendering", SELF(SpriteObj); s->delayRendering = a.flag(0, true); return 0;),
         METHOD("isDelayedRendering", SELF(SpriteObj); return retBool(v, s->delayRendering);),
-        METHOD("clear", SELF(SpriteObj); if (s->kind == SpriteObj::Movie) { MediaCommand c; c.op = MediaCommand::Unload; c.movie = true;
-                   c.id = s->id; D(v)->queueMedia(c); }
+        METHOD("clear", SELF(SpriteObj); s->unloadMovie();
                s->kind = SpriteObj::Empty; s->texture.clear(); s->width = s->height = 0; s->maskTexture.clear(); s->rule.clear();
                s->splitCols = s->splitRows = 0; s->splitActions.clear(); return 0;),
         METHOD("transition", SELF(SpriteObj);
@@ -503,26 +620,34 @@ std::vector<MethodDef> spriteMethods() {
         METHOD("play", SELF(SpriteObj);
                if (s->kind == SpriteObj::Screen) { s->capture = true; return 0; }
                if (s->kind != SpriteObj::Movie) return 0; if (a.has(0)) s->movieLoop = a.flag(0);
+               if (s->movieFinished) s->moviePosMs = 0;
                s->moviePlaying = true; s->moviePaused = false; s->movieFinished = false;
                MediaCommand c; c.op = MediaCommand::Play; c.movie = true; c.id = s->id; c.path = s->texture; D(v)->queueMedia(c); return 0;),
         METHOD("stop", SELF(SpriteObj);
                if (s->kind == SpriteObj::Screen) { s->capture = false; return 0; }
-               if (s->kind != SpriteObj::Movie) return 0; s->moviePlaying = false; s->moviePaused = false;
+               if (s->kind != SpriteObj::Movie) return 0; s->moviePlaying = false; s->moviePaused = false; s->moviePosMs = 0;
                MediaCommand c; c.op = MediaCommand::Stop; c.movie = true; c.id = s->id; D(v)->queueMedia(c); return 0;),
         METHOD("pause", SELF(SpriteObj); if (s->kind != SpriteObj::Movie || !s->moviePlaying) return 0; s->moviePaused = true;
                MediaCommand c; c.op = MediaCommand::Pause; c.movie = true; c.id = s->id; D(v)->queueMedia(c); return 0;),
         METHOD("onResume", SELF(SpriteObj); if (s->kind != SpriteObj::Movie || !s->moviePaused) return 0; s->moviePaused = false;
                MediaCommand c; c.op = MediaCommand::Resume; c.movie = true; c.id = s->id; D(v)->queueMedia(c); return 0;),
-        METHOD("setVolume", SELF(SpriteObj); s->movieVolume = normVolume(a.num(0, 1)); return 0;),
-        METHOD("getVolume", SELF(SpriteObj); return retFloat(v, s->movieVolume);),
+        METHOD("seek", SELF(SpriteObj); if (s->kind == SpriteObj::Movie) {
+                   seekMedia(*s, true, a.integer(0), s->moviePosMs, s->movieDurMs);
+                   s->movieFinished = false;
+               } return 0;),
+        METHOD("setVolume", SELF(SpriteObj); s->movieVolumeTw.setScalar(s->movieVolume, normVolume(a.num(0, 1)), a.num(1), a.integer(2)); return 0;),
+        METHOD("getVolume", SELF(SpriteObj); return retFloat(v, s->movieVolumeTw.current(s->movieVolume));),
+        METHOD("getVolumeTimer", SELF(SpriteObj); return retFloat(v, static_cast<float>(s->movieVolumeTw.elapsed));),
+        METHOD("setVolumeTimer", SELF(SpriteObj); s->movieVolumeTw.seekScalar(a.num(0)); return 0;),
         METHOD("setLoop", SELF(SpriteObj); s->movieLoop = a.flag(0, true); return 0;),
         METHOD("isPlaying", SELF(SpriteObj); return retBool(v, s->moviePlaying && !s->moviePaused);),
         METHOD("isPaused", SELF(SpriteObj); return retBool(v, s->moviePaused);),
-        METHOD("getDurationTime", SELF(SpriteObj); return retInt(v, static_cast<int>(s->moviePosMs));),
+        METHOD("getDurationTime", SELF(SpriteObj); return retInt(v, static_cast<int>(s->movieDurMs));),
         METHOD("getRemainTime", SELF(SpriteObj); return retInt(v, static_cast<int>(std::max(0.0, s->movieDurMs - s->moviePosMs)));),
         METHOD("getTotalTime", SELF(SpriteObj); return retInt(v, static_cast<int>(s->movieDurMs));),
-        METHOD("addSoundGroup", SELF(SpriteObj); (void)s; return 0;),
-        METHOD("getCameraScale", SELF(SpriteObj); (void)s; return retVec2(v, 1.0f, 1.0f);),
+        METHOD("addSoundGroup", SELF(SpriteObj); addGroup(s->movieGroups, a); return 0;),
+        METHOD("setVolumeControlFadeTime", SELF(SpriteObj); setGroupFade(s->movieGroups, a); return 0;),
+        METHOD("getCameraScale", SELF(SpriteObj); float sc = s->projectedCameraScale(); return retVec2(v, sc, sc);),
         METHOD("getTexturePath", SELF(SpriteObj); return retString(v, s->texture);),
         METHOD("saveImage", SELF(SpriteObj);
                std::string real = D(v)->sandboxPath(a.str(0));
@@ -695,50 +820,76 @@ std::vector<MethodDef> textMethods() {
 
 // ------------------------------------------------------------ SQSound / SQSound3D / SQSoundDevice
 
+void setPlayCount(SoundObj &sound, int count) {
+    sound.playCount = count;
+    sound.loop = count < 0 || count > 1;
+}
+
+template <class Key>
+void setMixVolume(std::map<Key, float> &values, std::map<Key, Tween> &fades, const Key &key, const Args &a) {
+    float &target = values.emplace(key, 1.0f).first->second;
+    fades[key].setScalar(target, normVolume(a.num(1, 1)), a.num(2), a.integer(3));
+}
+
 std::vector<MethodDef> soundMethods() {
     return {
         METHOD("create", SELF(SoundObj); if (a.kind(0) == OT_STRING) return retInt(v, s->load(a.str(0)) ? 0 : -1); return retInt(v, 0);),
         METHOD("load", SELF(SoundObj); return retInt(v, s->load(a.str(0)) ? 0 : -1);),
-        METHOD("play", SELF(SoundObj); if (a.kind(0) == OT_BOOL) { s->loop = a.flag(0); s->play(a.num(1)); }
-               else { if (a.has(1)) s->loop = a.flag(1); s->play(a.num(0)); } return 0;),
+        METHOD("play", SELF(SoundObj); if (a.kind(0) == OT_BOOL) { setPlayCount(*s, a.flag(0) ? -1 : 0); s->play(a.num(1)); }
+               else { if (a.has(1)) setPlayCount(*s, a.flag(1) ? -1 : 0); s->play(a.num(0)); } return 0;),
+        METHOD("seek", SELF(SoundObj); if (s->path.empty()) return 0;
+               seekMedia(*s, false, a.integer(0), s->posMs, s->durMs);
+               s->seekPending = !s->playing; s->finished = false; s->pulse = s->amplitude = 0; return 0;),
         METHOD("stop", SELF(SoundObj); s->stop(a.num(0)); return 0;),
         METHOD("pause", SELF(SoundObj); if (!s->playing) return 0; s->paused = true; MediaCommand c; c.op = MediaCommand::Pause; c.id = s->id;
                D(v)->queueMedia(c); return 0;),
         METHOD("onResume", SELF(SoundObj); if (!s->paused) return 0; s->paused = false; MediaCommand c; c.op = MediaCommand::Resume; c.id = s->id;
                D(v)->queueMedia(c); return 0;),
-        METHOD("setVolume", SELF(SoundObj); float to = normVolume(a.num(0, 1)); double t = a.num(1);
-               if (t > 0) { float from = s->volume; if (s->volumeTw.active) { float cur[1]; s->volumeTw.value(cur); from = cur[0]; }
-                   s->volumeTw.start(1, &from, &to, t, a.num(2)); s->stopAfterFade = false; }
-               else { s->volumeTw.active = false; s->stopAfterFade = false; }
-               s->volume = to; return 0;),
-        METHOD("getVolume", SELF(SoundObj); return retFloat(v, s->volume);),
-        METHOD("setPan", SELF(SoundObj); float p = a.num(0); if (p > 1 || p < -1) p /= 100.0f; s->pan = std::max(-1.0f, std::min(1.0f, p)); return 0;),
-        METHOD("getPan", SELF(SoundObj); return retFloat(v, s->pan);),
-        METHOD("setFrequency", SELF(SoundObj); float f = a.num(0, 1); if (f > 8.0f) f /= 44100.0f; s->frequency = std::max(0.05f, std::min(8.0f, f));
+        METHOD("setVolume", SELF(SoundObj); s->volumeTw.setScalar(s->volume, normVolume(a.num(0, 1)), a.num(1), a.integer(2));
+               s->stopAfterFade = s->volume == 0 && s->playing;
+               if (s->stopAfterFade && !s->volumeTw.active) s->stop(0);
                return 0;),
-        METHOD("getFrequency", SELF(SoundObj); return retFloat(v, s->frequency);),
+        METHOD("getVolume", SELF(SoundObj); return retFloat(v, s->volumeTw.current(s->volume));),
+        METHOD("setPan", SELF(SoundObj); float p = a.num(0); if (p > 1 || p < -1) p /= 100.0f;
+               s->panTw.setScalar(s->pan, std::clamp(p, -1.0f, 1.0f), a.num(1), a.integer(2)); return 0;),
+        METHOD("getPan", SELF(SoundObj); return retFloat(v, s->panTw.current(s->pan));),
+        METHOD("setFrequency", SELF(SoundObj); float f = a.num(0, 1); if (f > 8.0f) f /= 44100.0f;
+               s->frequencyTw.setScalar(s->frequency, std::clamp(f, 0.0f, 8.0f), a.num(1), a.integer(2));
+               return 0;),
+        METHOD("getFrequency", SELF(SoundObj); return retFloat(v, s->frequencyTw.current(s->frequency));),
         METHOD("setType", SELF(SoundObj); s->type = a.integer(0); return 0;),
         METHOD("getType", SELF(SoundObj); return retInt(v, s->type);),
-        METHOD("setLoop", SELF(SoundObj);
-               if (a.kind(0) == OT_BOOL) { s->loop = a.flag(0, true); }
-               else { int c = a.integer(0, 0); s->loop = (c < 0 || c > 1); }
+        METHOD("setLoop", SELF(SoundObj); int start = a.integer(1), end = a.integer(2);
+               if (start < 0 || end < start) return 0;
+               setPlayCount(*s, a.kind(0) == OT_BOOL ? (a.flag(0) ? -1 : 0) : a.integer(0));
+               s->loopStartMs = start; s->loopEndMs = end;
                return 0;),
         METHOD("isPlaying", SELF(SoundObj); return retBool(v, s->playing && !s->paused);),
         METHOD("isPaused", SELF(SoundObj); return retBool(v, s->paused);),
-        METHOD("getDurationTime", SELF(SoundObj); return retInt(v, static_cast<int>(s->posMs));),
+        METHOD("getDurationTime", SELF(SoundObj); return retInt(v, static_cast<int>(s->durMs));),
         METHOD("getRemainTime", SELF(SoundObj); return retInt(v, static_cast<int>(std::max(0.0, s->durMs - s->posMs)));),
         METHOD("getTotalTime", SELF(SoundObj); return retInt(v, static_cast<int>(s->durMs));),
         METHOD("getPulse", SELF(SoundObj); return retFloat(v, s->pulse);),
         METHOD("getAmplitude", SELF(SoundObj); return retFloat(v, s->amplitude);),
         METHOD("setEcho", SELF(SoundObj); if (a.kind(0) == OT_BOOL && !a.flag(0)) { s->echoDelay = s->echoFeedback = s->echoMix = 0; return 0; }
+               if (a.count() >= 5) {
+                   // The host has a single delay line. The framework sends equal L/R delays.
+                   s->echoMix = std::clamp(a.num(0) * 0.01f, 0.0f, 1.0f);
+                   s->echoFeedback = std::clamp(a.num(1) * 0.01f, 0.0f, 1.0f);
+                   s->echoDelay = std::clamp(a.num(2), 1.0f, 2000.0f); return 0;
+               }
                s->echoDelay = a.num(0, 250); s->echoFeedback = a.num(1, 0.3f); s->echoMix = a.num(2, 0.3f); return 0;),
         METHOD("setPresetReverb", SELF(SoundObj); s->reverbPreset = a.integer(0, -1); return 0;),
-        METHOD("addSoundGroup", SELF(SoundObj); std::string g = a.str(0);
-               if (std::find(s->groups.begin(), s->groups.end(), g) == s->groups.end()) s->groups.push_back(g); return 0;),
-        METHOD("removeSoundGroup", SELF(SoundObj); std::string g = a.str(0);
-               s->groups.erase(std::remove(s->groups.begin(), s->groups.end(), g), s->groups.end()); return 0;),
-        METHOD("getVolumeTimer", SELF(SoundObj); return retInt(v, static_cast<int>(s->volumeTw.remaining()));),
-        METHOD("setVolumeTimer", SELF(SoundObj); s->volumeTw.setElapsed(a.num(0)); return 0;),
+        METHOD("addSoundGroup", SELF(SoundObj); addGroup(s->groups, a); return 0;),
+        METHOD("removeSoundGroup", SELF(SoundObj); s->groups.members.erase(a.str(0)); return 0;),
+        METHOD("setVolumeControlFadeTime", SELF(SoundObj); setGroupFade(s->groups, a); return 0;),
+        METHOD("getVolumeTimer", SELF(SoundObj); return retFloat(v, static_cast<float>(s->volumeTw.elapsed));),
+        METHOD("setVolumeTimer", SELF(SoundObj); s->volumeTw.seekScalar(a.num(0));
+               if (!s->volumeTw.active && s->stopAfterFade) s->stop(0); return 0;),
+        METHOD("getPanTimer", SELF(SoundObj); return retFloat(v, static_cast<float>(s->panTw.elapsed));),
+        METHOD("setPanTimer", SELF(SoundObj); s->panTw.seekScalar(a.num(0)); return 0;),
+        METHOD("getFrequencyTimer", SELF(SoundObj); return retFloat(v, static_cast<float>(s->frequencyTw.elapsed));),
+        METHOD("setFrequencyTimer", SELF(SoundObj); s->frequencyTw.seekScalar(a.num(0)); return 0;),
         METHOD("isFading", SELF(SoundObj); return retBool(v, s->volumeTw.active);),
     };
 }
@@ -755,12 +906,10 @@ std::vector<MethodDef> soundDeviceMethods() {
     return {
         METHOD("setMasterVolume", Args a(v); D(v)->masterVolume = normVolume(a.num(0, 1)); return 0;),
         METHOD("getMasterVolume", return retFloat(v, D(v)->masterVolume);),
-        METHOD("setTypeVolume", Args a(v); D(v)->typeVolumes[a.integer(0)] = normVolume(a.num(1, 1)); return 0;),
-        METHOD("getTypeVolume", Args a(v); auto &m = D(v)->typeVolumes; auto it = m.find(a.integer(0));
-               return retFloat(v, it == m.end() ? 1.0f : it->second);),
-        METHOD("setGroupVolume", Args a(v); D(v)->groupVolumes[a.str(0)] = normVolume(a.num(1, 1)); return 0;),
-        METHOD("getGroupVolume", Args a(v); auto &m = D(v)->groupVolumes; auto it = m.find(a.str(0));
-               return retFloat(v, it == m.end() ? 1.0f : it->second);),
+        METHOD("setTypeVolume", Args a(v); setMixVolume(D(v)->typeVolumes, D(v)->typeFades, a.integer(0), a); return 0;),
+        METHOD("getTypeVolume", Args a(v); return retFloat(v, D(v)->typeVolume(a.integer(0)));),
+        METHOD("setGroupVolume", Args a(v); setMixVolume(D(v)->groupVolumes, D(v)->groupFades, a.str(0), a); return 0;),
+        METHOD("getGroupVolume", Args a(v); return retFloat(v, D(v)->groupVolume(a.str(0)));),
         METHOD("isAvailable", return retBool(v, true);),
         METHOD("stopAll", for (auto &kv : D(v)->objects()) { if (auto *s = dynamic_cast<SoundObj *>(kv.second)) { if (s->playing) s->stop(0); } }
                return 0;),
@@ -990,6 +1139,10 @@ std::vector<MethodDef> appMethods() {
         METHOD("getGamepadThumbValue", return retVec2(v, 0.0f, 0.0f);),
         METHOD("getGamepadNum", return retInt(v, 0);),
         METHOD("isFullScreen", return retBool(v, true);),
+        METHOD("setFullScreen", return retInt(v, 0);),
+        METHOD("loadParticle", return retInt(v, 0);),
+        METHOD("unloadParticle", return retInt(v, 0);),
+        METHOD("getParticleNameList", sq_newarray(v, 0); return 1;),
         METHOD("getConfig_ScreenSize", return retVec2(v, static_cast<float>(D(v)->screenWidth()), static_cast<float>(D(v)->screenHeight()));),
         METHOD("getConfig_FullScreen", return retBool(v, true);),
         METHOD("getConfig_FixedAspect", return retBool(v, true);),
@@ -1012,9 +1165,9 @@ std::vector<MethodDef> appMethods() {
                D(v)->queueMedia(c); return retInt(v, D(v)->archive().contains(a.str(0)) ? 0 : -1);),
         METHOD("ejectSoundFile", return retInt(v, 0);),
         METHOD("defineSoundGroup", Args a(v); std::string g = a.str(0); if (!D(v)->groupVolumes.count(g)) D(v)->groupVolumes[g] = 1; return 0;),
-        METHOD("setSoundTypeVolume", Args a(v); D(v)->typeVolumes[a.integer(0)] = normVolume(a.num(1, 1)); return 0;),
-        METHOD("setSoundGroupVolume", Args a(v); D(v)->groupVolumes[a.str(0)] = normVolume(a.num(1, 1)); return 0;),
-        METHOD("getSoundTypeVolume", Args a(v); auto &m = D(v)->typeVolumes; auto it = m.find(a.integer(0)); return retFloat(v, it == m.end() ? 1.0f : it->second);),
+        METHOD("setSoundTypeVolume", Args a(v); setMixVolume(D(v)->typeVolumes, D(v)->typeFades, a.integer(0), a); return 0;),
+        METHOD("setSoundGroupVolume", Args a(v); setMixVolume(D(v)->groupVolumes, D(v)->groupFades, a.str(0), a); return 0;),
+        METHOD("getSoundTypeVolume", Args a(v); return retFloat(v, D(v)->typeVolume(a.integer(0)));),
         METHOD("createDirectory", Args a(v); std::string real = D(v)->sandboxPath(a.str(0)); return retInt(v, (!real.empty() && D(v)->ensureDirectory(real)) ? 0 : -1);),
         METHOD("getFileTime", Args a(v); std::string real = D(v)->sandboxPath(a.str(0)); struct stat st;
                if (real.empty() || stat(real.c_str(), &st) != 0) return retInt(v, 0); return retInt(v, static_cast<int>(st.st_mtime));),
@@ -1123,6 +1276,7 @@ std::vector<MethodDef> textureHolderMethods() {
 std::vector<MethodDef> particleMethods() {
     return {
         METHOD("create", SELF(ParticleObj); if (a.kind(0) == OT_STRING) s->texture = SQPakArchive::normalize(a.str(0)); return retInt(v, 0);),
+        METHOD("createFromTable", SELF(ParticleObj); (void)s; return retInt(v, 0);),
         METHOD("start", SELF(ParticleObj); s->active = true; return 0;),
         METHOD("stop", SELF(ParticleObj); s->active = false; if (a.flag(0)) s->parts.clear(); return 0;),
         METHOD("isActivle", SELF(ParticleObj); return retBool(v, s->active || !s->parts.empty());),
@@ -1140,10 +1294,30 @@ std::vector<MethodDef> particleMethods() {
 
 std::vector<MethodDef> cameraMethods() {
     return {
+        METHOD("create", SELF(CameraObj);
+               s->fov = a.num(0, 45); s->aspect = a.num(1, 1);
+               s->nearZ = a.num(2, 1); s->farZ = a.num(3, 10000); return retInt(v, 0);),
+        METHOD("getFov", SELF(CameraObj); return retFloat(v, s->fov);),
+        METHOD("calcScreenSize", SELF(CameraObj); float h = s->screenHeightAt(a.num(0)); return retVec2(v, h * s->aspect, h);),
+        METHOD("setSceneCamera", SELF(CameraObj); D(v)->sceneCamera = s->id; return 0;),
+        METHOD("move3D", SELF(CameraObj);
+               float from[3] = {s->x, s->y, s->z}, to[3] = {a.num(0), a.num(1), a.num(2)};
+               int tempo = a.integer(4);
+               s->timelineMs = 0;
+               s->moveTw.start(3, from, to, a.num(3), tempo >= 0 && tempo <= 60 ? tempo : 0);
+               s->setMoveTimer(0); return 0;),
+        METHOD("getMove", SELF(CameraObj); return retVec3(v, s->x, s->y, s->z);),
+        METHOD("isMoving", SELF(CameraObj); return retBool(v, s->moveTw.active);),
+        METHOD("getMoveTimer", SELF(CameraObj); return retFloat(v, static_cast<float>(s->moveTw.elapsed));),
+        METHOD("setMoveTimer", SELF(CameraObj); s->setMoveTimer(a.num(0)); return 0;),
+        // The framework resets the timeline *before* direct motion. It must not stop a move in progress.
+        METHOD("resetTimeline", SELF(CameraObj); s->timelineMs = 0; return 0;),
+        METHOD("getTimelineTimer", SELF(CameraObj); return retFloat(v, s->timelineMs);),
+        METHOD("setTimelineTimer", SELF(CameraObj); s->timelineMs = std::max(0.0f, a.num(0)); return 0;),
         METHOD("setPosition", SELF(CameraObj); a.vec2(0, s->x, s->y); s->moveTw.active = false; return 0;),
         METHOD("getPosition", SELF(CameraObj); return retVec2(v, s->x, s->y);),
         METHOD("move", SELF(CameraObj); double t; float x = s->x, y = s->y, acc; timedPair(a, t, x, y, acc);
-               float from[2] = {s->x, s->y}, to[2] = {x, y}; if (t <= 0) { s->x = x; s->y = y; } else s->moveTw.start(2, from, to, t, acc); return 0;),
+               float from[2] = {s->x, s->y}, to[2] = {x, y}; s->moveTw.start(2, from, to, t, acc); s->setMoveTimer(0); return 0;),
         METHOD("setZoom", SELF(CameraObj); float to = a.num(0, 1), from = s->zoom; double t = a.num(1);
                if (t <= 0) { s->zoom = to; s->zoomTw.active = false; } else s->zoomTw.start(1, &from, &to, t, a.num(2)); return 0;),
         METHOD("getZoom", SELF(CameraObj); return retFloat(v, s->zoom);),

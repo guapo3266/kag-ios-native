@@ -103,6 +103,19 @@ SQInteger fallbackCall(HSQUIRRELVM v) {
         if (!r) return nullptr;
         std::string c = lowerAscii(ch);
         if (c == "move" || c == "position") return &r->moveTw;
+        if (c == "movevertex") {
+            int i = top >= 4 ? static_cast<int>(toNumber(v, 2)) : 0;
+            return i >= 0 && i < 4 ? &r->fxTw[FX_VERTEX_X0 + i * 2] : nullptr;
+        }
+        static const std::map<std::string, int> effects = {
+            {"lens", FX_LENS}, {"raster", FX_RASTER_AMP}, {"ripple", FX_RIPPLE_AMP},
+            {"monochromepower", FX_MONOCHROME}, {"sepiapower", FX_SEPIA}, {"negaposipower", FX_NEGAPOSI},
+            {"shadingpower", FX_SHADING}, {"colorbrightness", FX_BRIGHTNESS}, {"colorbalance", FX_BALANCE_R},
+            {"colorhue", FX_HUE}, {"colorsaturation", FX_SATURATION}, {"colorglow", FX_GLOW},
+            {"colorlevel", FX_LEVEL_LOW}, {"radialblur", FX_RADIAL_BLUR}, {"directionalblur", FX_DIR_BLUR}
+        };
+        auto fx = effects.find(c);
+        if (fx != effects.end()) return &r->fxTw[fx->second];
         if (c == "fade" || c == "alpha") return &r->fadeTw;
         if (c == "scale") return &r->scaleTw;
         if (c == "rotate" || c == "rotation") return &r->rotateTw;
@@ -117,11 +130,25 @@ SQInteger fallbackCall(HSQUIRRELVM v) {
     };
     if (n.size() > 8 && n.compare(0, 3, "get") == 0 && n.compare(n.size() - 5, 5, "Timer") == 0) {
         Tween *t = channel(n.substr(3, n.size() - 8));
-        return retInt(v, t ? static_cast<int>(t->remaining()) : 0);
+        return retFloat(v, t ? static_cast<float>(t->elapsed) : 0);
     }
     if (n.size() > 8 && n.compare(0, 3, "set") == 0 && n.compare(n.size() - 5, 5, "Timer") == 0) {
         Tween *t = channel(n.substr(3, n.size() - 8));
-        if (t && top - 2 >= 2) t->setElapsed(toNumber(v, 2));
+        if (t && top >= 4) {
+            double ms = toNumber(v, top - 2);
+            r->seekTween(*t, ms);
+            auto seek = [&](int index) { r->seekTween(r->fxTw[index], ms); };
+            if (t == &r->fxTw[FX_LENS]) { seek(FX_LENS_X); seek(FX_LENS_Y); seek(FX_LENS_RADIUS); }
+            if (t == &r->fxTw[FX_RIPPLE_AMP]) {
+                seek(FX_RIPPLE_X); seek(FX_RIPPLE_Y); seek(FX_RIPPLE_FREQ); seek(FX_RIPPLE_SPEED);
+            }
+            if (t == &r->fxTw[FX_RASTER_AMP]) { seek(FX_RASTER_ROTATE); seek(FX_RASTER_FREQ); seek(FX_RASTER_SPEED); }
+            if (t == &r->fxTw[FX_MONOCHROME]) { seek(FX_MONO_CB); seek(FX_MONO_CR); }
+            if (t == &r->fxTw[FX_LEVEL_LOW]) { seek(FX_LEVEL_HIGH); seek(FX_LEVEL_GAMMA); }
+            if (t == &r->fxTw[FX_BALANCE_R]) { seek(FX_BALANCE_G); seek(FX_BALANCE_B); }
+            for (int i = FX_VERTEX_X0; i <= FX_VERTEX_X3; i += 2)
+                if (t == &r->fxTw[i]) seek(i + 1);
+        }
         return 0;
     }
     if (n.size() > 2 && n.compare(0, 2, "is") == 0) {

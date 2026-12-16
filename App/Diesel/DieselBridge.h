@@ -36,6 +36,14 @@ typedef NS_ENUM(NSInteger, DSLFx) {
     DSLFxRasterPhase,
     DSLFxLens,
     DSLFxDisplacement,
+    DSLFxLensX, DSLFxLensY, DSLFxLensRadius,
+    DSLFxRippleX, DSLFxRippleY, DSLFxRippleSpeed,
+    DSLFxRasterRotate, DSLFxRasterSpeed,
+    DSLFxMonoCb, DSLFxMonoCr,
+    DSLFxShadeLevel, DSLFxShadeDensity,
+    DSLFxTrailCount, DSLFxTrailAlpha, DSLFxTrailInterval, DSLFxTrailBack,
+    DSLFxVertexX0, DSLFxVertexY0, DSLFxVertexX1, DSLFxVertexY1,
+    DSLFxVertexX2, DSLFxVertexY2, DSLFxVertexX3, DSLFxVertexY3,
     DSLFxCount
 };
 
@@ -85,6 +93,7 @@ typedef struct {
     int32_t path;
     float volume, pan, rate;
     uint8_t loop, playing, paused;
+    int32_t playCount, loopStartMs, loopEndMs;
     int32_t reverbPreset;
     float echoDelayMs, echoFeedback, echoMix;
 } DSLMediaState;
@@ -226,6 +235,8 @@ typedef NS_ENUM(NSInteger, DSLMediaOp) {
 @property (nonatomic, readonly) int64_t loopLength;  // -1 = none
 @property (nonatomic, readonly) int64_t position;
 - (BOOL)seekToFrame:(int64_t)frame NS_SWIFT_NAME(seek(toFrame:));
+- (void)setLoopCount:(int32_t)count startMs:(int32_t)startMs endMs:(int32_t)endMs
+    NS_SWIFT_NAME(setLoop(count:startMs:endMs:));
 /// Decodes up to `frames` frames into a new buffer (nil at the end). `rms` receives the RMS level.
 - (nullable AVAudioPCMBuffer *)readBufferWithFrames:(AVAudioFrameCount)frames format:(AVAudioFormat *)format
                                              looping:(BOOL)looping rms:(float *)rms

@@ -67,6 +67,7 @@ final class DieselAudioManager {
         let delay = AVAudioUnitDelay()
         let reverb = AVAudioUnitReverb()
         var loop = false
+        var loopSettings: (Int32, Int32, Int32)?
         var playing = false
         var paused = false
         var finished = false
@@ -498,6 +499,7 @@ final class DieselAudioManager {
     }
 
     private func start(_ voice: Voice) {
+        voice.loopSettings = nil
         voice.playing = true
         voice.paused = false
         voice.finished = false
@@ -588,6 +590,13 @@ final class DieselAudioManager {
                 let state = states[i]
                 guard state.movie == 0, let voice = voices[state.id] else { continue }
                 voice.loop = state.loop != 0
+                if case .vorbis(let decoder) = voice.source {
+                    let settings = (state.playCount, state.loopStartMs, state.loopEndMs)
+                    if voice.loopSettings == nil || voice.loopSettings! != settings {
+                        decoder.setLoop(count: settings.0, startMs: settings.1, endMs: settings.2)
+                        voice.loopSettings = settings
+                    }
+                }
                 if voice.needsStart && !voice.paused { shouldStart = true }
                 voice.player.volume = max(0, min(1, state.volume))
                 voice.player.pan = max(-1, min(1, state.pan))

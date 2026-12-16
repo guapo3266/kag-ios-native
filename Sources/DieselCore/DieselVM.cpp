@@ -709,6 +709,18 @@ void DieselVM::tick(double dtSeconds) {
     hitTest();
     double begin = steadyMs();
     runTasks();
+    // Squirrel's reference counting cannot release cycles (for example a tween
+    // and its owner). Collect between script calls, before drawing or reporting
+    // media, so release hooks can safely remove unreachable native instances.
+    // Bound the frequency during bursts and sweep even when live counts are flat.
+    ++framesSinceCollection_;
+    if (collectionPending_ || framesSinceCollection_ >= 300 ||
+        (framesSinceCollection_ >= 30 && objects_.size() >= objectsAfterCollection_ + 128)) {
+        sq_collectgarbage(vm_);
+        objectsAfterCollection_ = objects_.size();
+        framesSinceCollection_ = 0;
+        collectionPending_ = false;
+    }
     double spent = steadyMs() - begin;
     stats_.scriptMs = spent;
     stats_.maxScriptMs = std::max(stats_.maxScriptMs, spent);
@@ -868,6 +880,8 @@ void DieselVM::updateInputEdges() {
 }
 
 void DieselVM::updateObjects(double dtMs) {
+    for (auto &entry : typeFades) entry.second.step(dtMs);
+    for (auto &entry : groupFades) entry.second.step(dtMs);
     std::vector<DObject *> list;
     list.reserve(objects_.size());
     for (auto &kv : objects_) list.push_back(kv.second);
@@ -975,32 +989,49 @@ void DieselVM::buildDisplayList() {
     }
 }
 
+float DieselVM::typeVolume(int type) const {
+    auto it = typeVolumes.find(type);
+    if (it == typeVolumes.end()) return 1;
+    auto fade = typeFades.find(type);
+    return fade == typeFades.end() ? it->second : fade->second.current(it->second);
+}
+
+float DieselVM::groupVolume(const std::string &name) const {
+    auto it = groupVolumes.find(name);
+    if (it == groupVolumes.end()) return 1;
+    auto fade = groupFades.find(name);
+    return fade == groupFades.end() ? it->second : fade->second.current(it->second);
+}
+
 void DieselVM::buildMediaStates() {
     mediaStates_.clear();
+    std::map<std::string, int> priorities;
+    const float all = typeVolume(99);
+    for (const auto &kv : objects_) {
+        if (auto *s = dynamic_cast<SoundObj *>(kv.second)) {
+            if (s->playing && !s->paused && s->volumeTw.current(s->volume) > 0.001f && typeVolume(s->type) > 0)
+                s->groups.collect(priorities);
+        } else if (auto *sp = dynamic_cast<SpriteObj *>(kv.second)) {
+            if (sp->moviePlaying && !sp->moviePaused && sp->movieVolumeTw.current(sp->movieVolume) > 0.001f)
+                sp->movieGroups.collect(priorities);
+        }
+    }
     for (auto &kv : objects_) {
         if (auto *s = dynamic_cast<SoundObj *>(kv.second)) {
             if (s->path.empty()) continue;
             MediaState m;
             m.id = s->id;
             m.path = s->path;
-            float vol = s->volume;
-            if (s->volumeTw.active || s->stopAfterFade) {
-                float v[1];
-                s->volumeTw.value(v);
-                vol = v[0];
-            }
-            auto tv = typeVolumes.find(s->type);
-            if (tv != typeVolumes.end()) vol *= tv->second;
-            auto tvAll = typeVolumes.find(99);
-            if (s->type != 99 && tvAll != typeVolumes.end()) vol *= tvAll->second;
-            for (const std::string &g : s->groups) {
-                auto gv = groupVolumes.find(g);
-                if (gv != groupVolumes.end()) vol *= gv->second;
-            }
+            float vol = s->volumeTw.current(s->volume) * typeVolume(s->type);
+            if (s->type != 99) vol *= all;
+            vol *= s->groups.mix(*this, priorities, frameMs_);
             m.volume = std::max(0.0f, std::min(1.0f, vol * masterVolume));
-            m.pan = s->pan;
-            m.rate = s->frequency;
+            m.pan = s->panTw.current(s->pan);
+            m.rate = s->frequencyTw.current(s->frequency);
             m.loop = s->loop;
+            m.playCount = s->playCount;
+            m.loopStartMs = s->loopStartMs;
+            m.loopEndMs = s->loopEndMs;
             m.playing = s->playing;
             m.paused = s->paused;
             m.reverbPreset = s->reverbPreset;
@@ -1014,7 +1045,9 @@ void DieselVM::buildMediaStates() {
             m.id = sp->id;
             m.movie = true;
             m.path = sp->texture;
-            m.volume = std::max(0.0f, std::min(1.0f, sp->movieVolume * masterVolume));
+            float vol = sp->movieVolumeTw.current(sp->movieVolume);
+            vol *= sp->movieGroups.mix(*this, priorities, frameMs_);
+            m.volume = std::clamp(vol * masterVolume * all, 0.0f, 1.0f);
             m.loop = sp->movieLoop;
             m.playing = sp->moviePlaying;
             m.paused = sp->moviePaused;
@@ -1085,10 +1118,17 @@ void DieselVM::unregisterObject(DObject *o) {
     uint32_t deadId = o->id;
     auto it = objects_.find(deadId);
     if (it != objects_.end() && it->second == o) objects_.erase(it);
+    if (activeCamera == deadId) activeCamera = 0;
+    if (sceneCamera == deadId) sceneCamera = 0;
     if (closing_) return;
     for (auto &kv : objects_) {
         if (auto *r = dynamic_cast<Renderable *>(kv.second)) {
             if (r->captureTarget == deadId) r->captureTarget = 0;
+            if (r->linkParent == deadId) r->linkParent = 0;
+            if (r->cameraId == deadId) {
+                r->cameraId = 0;
+                r->cameraScale = 1;
+            }
         }
         if (auto *s = dynamic_cast<SpriteObj *>(kv.second)) {
             if (s->maskSprite == deadId) s->maskSprite = 0;

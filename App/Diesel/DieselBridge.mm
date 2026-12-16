@@ -20,6 +20,11 @@
 static_assert(static_cast<int>(DSLFxCount) == static_cast<int>(diesel::FX_COUNT), "DSLFx must mirror diesel::FxIndex");
 static_assert(static_cast<int>(DSLFxDisplacement) == static_cast<int>(diesel::FX_DISPLACEMENT), "DSLFx must mirror diesel::FxIndex");
 static_assert(static_cast<int>(DSLFxRipplePhase) == static_cast<int>(diesel::FX_RIPPLE_PHASE), "DSLFx must mirror diesel::FxIndex");
+static_assert(static_cast<int>(DSLFxMonoCb) == static_cast<int>(diesel::FX_MONO_CB), "DSLFx must mirror diesel::FxIndex");
+static_assert(static_cast<int>(DSLFxShadeLevel) == static_cast<int>(diesel::FX_SHADE_LEVEL), "DSLFx must mirror diesel::FxIndex");
+static_assert(static_cast<int>(DSLFxTrailCount) == static_cast<int>(diesel::FX_TRAIL_COUNT), "DSLFx must mirror diesel::FxIndex");
+static_assert(static_cast<int>(DSLFxVertexX0) == static_cast<int>(diesel::FX_VERTEX_X0), "DSLFx must mirror diesel::FxIndex");
+static_assert(static_cast<int>(DSLFxVertexY3) == static_cast<int>(diesel::FX_VERTEX_Y3), "DSLFx must mirror diesel::FxIndex");
 static_assert(static_cast<int>(DSLDrawKindGroup) == static_cast<int>(diesel::DrawItem::Group),
               "DSLDrawKind must mirror diesel::DrawItem::Kind");
 static_assert(static_cast<int>(DSLMediaOpPreload) == static_cast<int>(diesel::MediaCommand::Preload),
@@ -396,6 +401,9 @@ public:
         d.pan = m.pan;
         d.rate = m.rate;
         d.loop = m.loop ? 1 : 0;
+        d.playCount = m.playCount;
+        d.loopStartMs = m.loopStartMs;
+        d.loopEndMs = m.loopEndMs;
         d.playing = m.playing ? 1 : 0;
         d.paused = m.paused ? 1 : 0;
         d.reverbPreset = m.reverbPreset;
@@ -584,6 +592,10 @@ public:
 
 - (BOOL)seekToFrame:(int64_t)frame {
     return dv_seek(_decoder, frame) != 0;
+}
+
+- (void)setLoopCount:(int32_t)count startMs:(int32_t)startMs endMs:(int32_t)endMs {
+    dv_set_loop(_decoder, count, startMs, endMs);
 }
 
 - (AVAudioPCMBuffer *)readBufferWithFrames:(AVAudioFrameCount)frames format:(AVAudioFormat *)format

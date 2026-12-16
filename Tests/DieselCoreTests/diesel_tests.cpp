@@ -890,8 +890,8 @@ TEST(audio_restore_requeues_position_pause_groups_fades_and_one_shots) {
     vm.takeMediaCommands();
     CHECK(env.run("back <- {};\nok = ok && DeserializeRootTable(\"audio.dat\", back, null, null);"));
     CHECK_EQ(env.eval("ok && back.music.isPaused() && back.effect.isPlaying()"), std::string("true"));
-    CHECK_EQ(env.eval("back.music.isFading() && back.music.getVolumeTimer() == 600"), std::string("true"));
-    CHECK_EQ(env.eval("back.music.getDurationTime()"), std::string("2600"));
+    CHECK_EQ(env.eval("back.music.isFading() && back.music.getVolumeTimer() == 400"), std::string("true"));
+    CHECK_EQ(env.eval("back.music.getDurationTime() == back.music.getTotalTime() && back.music.getTotalTime() == 4000"), std::string("true"));
     CHECK_EQ(env.eval("back.music.getRemainTime()"), std::string("1400"));
     CHECK_EQ(env.eval("back.music.serialize().groups.len()"), std::string("2"));
     uint32_t id = static_cast<uint32_t>(std::strtoul(env.eval("back.music.getObjectId()").c_str(), nullptr, 10));
@@ -2273,6 +2273,331 @@ TEST(screen_capture_live_until_stopped_and_render_target_capture_mode) {
         if (item.kind == DrawItem::Screen && item.liveCapture) ++liveAfterPlay;
     }
     CHECK_EQ(liveAfterPlay, 2);
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(camera_projection_link_chain_and_serialization) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/actor.png", bytes("\x89PNG"), "image", "png", 200, 100);
+    Env env(w, "camera_link");
+    CHECK(env.run(R"(
+        cam <- SQCamera("cam0");
+        cam.create(32.13, 1024.0 / 576.0, 1.0, 100000.0);
+        cam.move3D(0, 0, -1000, 0, 0);
+        zoomRoot <- SQSprite("zoom_root");
+        zoomRoot.createColor(0, 0, ColorF(1, 0, 0, 1));
+        zoomRoot.setPivot(640, 360);
+        zoomRoot.scale(2.0, 2.0, 0, 0);
+        posRoot <- SQSprite("pos_root");
+        posRoot.createColor(0, 0, ColorF(1, 0, 0, 1));
+        posRoot.move(50, -20, 0, 0);
+        posRoot.link("zoom_root");
+        actor <- SQSprite("actor");
+        actor.create("media/image/actor.png");
+        actor.move(540, 310, 0, 0);  // center at (640, 360)
+        actor.link("pos_root");
+        actor.setCamera("cam0", 1000, 32.13);
+        camFov <- cam.getFov();
+        camScr <- cam.calcScreenSize(1000);
+        camSc <- actor.getCameraScale();
+        cam.move3D(80, 0, -500, 400, 0);
+        cam.resetTimeline();  // must not cancel active move3D
+        camMovingAfterReset <- cam.isMoving();
+    )"));
+    CHECK(std::fabs(std::atof(env.eval("camFov").c_str()) - 32.13) < 0.01);
+    CHECK(std::fabs(std::atof(env.eval("camScr.y").c_str()) - 576.0) < 0.5);
+    CHECK(std::fabs(std::atof(env.eval("camSc.x").c_str()) - 1.0) < 0.01);
+    CHECK_EQ(env.eval("camMovingAfterReset"), std::string("true"));
+
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);  // halfway through cam.move3D: cam=(40, 0, -750)
+    CHECK(std::fabs(std::atof(env.eval("cam.getMove().x").c_str()) - 40.0) < 0.5);
+    CHECK(std::fabs(std::atof(env.eval("cam.getMove().z").c_str()) - (-750.0)) < 0.5);
+    CHECK(std::fabs(std::atof(env.eval("actor.getCameraScale().x").c_str()) - (1000.0 / 750.0)) < 0.02);
+
+    // Serialize mid-move, then restore into a fresh table and mutate originals.
+    CHECK(env.run(R"(
+        pack <- { cam = cam, zoomRoot = zoomRoot, posRoot = posRoot, actor = actor };
+        ok <- SerializeRootTable("cam.dat", pack, null, null);
+        rest <- {};
+        ok = ok && DeserializeRootTable("cam.dat", rest, null, null);
+        cam.move3D(0, 0, -1000, 0, 0);
+        posRoot.move(0, 0, 0, 0);
+        zoomRoot.scale(1, 1, 0, 0);
+        origId <- actor.getObjectId();
+        restId <- rest.actor.getObjectId();
+        restScale <- rest.actor.getCameraScale().x;
+    )"));
+    CHECK_EQ(env.eval("ok"), std::string("true"));
+    uint32_t origId = static_cast<uint32_t>(std::strtoul(env.eval("origId").c_str(), nullptr, 10));
+    uint32_t restId = static_cast<uint32_t>(std::strtoul(env.eval("restId").c_str(), nullptr, 10));
+    CHECK(origId != restId);
+    CHECK(std::fabs(std::atof(env.eval("restScale").c_str()) - (1000.0 / 750.0)) < 0.02);
+
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);  // restored camera finishes at (80, 0, -500) => projection 2x * zoomRoot 2x = 4x
+    bool foundOrig = false, foundRest = false;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.kind == DrawItem::Image && item.objectId == origId) {
+            foundOrig = true;
+            CHECK(std::fabs(item.scaleX - 1.0f) < 0.02f);
+        } else if (item.kind == DrawItem::Image && item.objectId == restId) {
+            foundRest = true;
+            CHECK(std::fabs(item.scaleX - 4.0f) < 0.05f);
+            // posRoot (+50) * zoomRoot (2) * cameraScale (0.8) = +80, minus cam.x (+80) = 0 -> pivotX = 640
+            CHECK(std::fabs(item.pivotX - 640.0f) < 1.0f);
+        }
+    }
+    CHECK(foundOrig && foundRest);
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(sound_seek_loop_segments_ducking_and_movie_controls) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.addText("media/sound/bgm/track.ogg", "OggS", "audio", "ogg");
+    w.addText("media/sound/voice/line.ogg", "OggS", "audio", "ogg");
+    w.addText("media/dx/intro.mp4", "ftyp", "movie", "mp4");
+    Env env(w, "sound_seek_mix");
+    CHECK(env.run(R"(
+        bgm <- SQSound("bgm");
+        bgm.load("media/sound/bgm/track.ogg");
+        bgm.setLoop(2, 1000, 3000);
+        bgm.seek(1500);
+        bgm.play();
+        bgm.addSoundGroup("duck", 1, 0.25);
+        bgm.setVolumeControlFadeTime(100, 0, 100, 0);
+        bgm.setPan(-0.5, 200, 0);
+        bgm.setFrequency(1.5, 200, 0);
+
+        vo <- SQSound("vo");
+        vo.load("media/sound/voice/line.ogg");
+        vo.addSoundGroup("duck", 10, 1.0);
+        vo.play();
+
+        mv <- SQSprite("mv");
+        mv.createMovie("media/dx/intro.mp4", 0);
+        mv.play();
+        mv.seek(2500);
+        mv.setVolume(0.5, 200, 0);
+        mv.addSoundGroup("duck", 1, 0.5);
+        mvId <- mv.getObjectId();
+        bgmId <- bgm.getObjectId();
+    )"));
+    uint32_t bgmId = static_cast<uint32_t>(std::strtoul(env.eval("bgmId").c_str(), nullptr, 10));
+    uint32_t mvId = static_cast<uint32_t>(std::strtoul(env.eval("mvId").c_str(), nullptr, 10));
+
+    // Verify Seek commands were queued for both sound (pre-play seek consumed on play) and movie.
+    auto cmds = env.vm->takeMediaCommands();
+    bool sawBgmSeek = false, sawMvSeek = false;
+    for (const auto &c : cmds) {
+        if (!c.movie && c.id == bgmId && c.op == MediaCommand::Seek && std::fabs(c.valueMs - 1500.0) < 1.0)
+            sawBgmSeek = true;
+        if (c.movie && c.id == mvId && c.op == MediaCommand::Seek && std::fabs(c.valueMs - 2500.0) < 1.0)
+            sawMvSeek = true;
+    }
+    CHECK(sawBgmSeek);
+    CHECK(sawMvSeek);
+
+    // Tick 200ms: ducking fades bgm down to 0.25 while higher-priority voice plays; movie fades to 0.5 * 0.5 = 0.25.
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);
+    bool checkedBgm = false, checkedMv = false;
+    for (const auto &m : env.vm->mediaStates()) {
+        if (!m.movie && m.id == bgmId) {
+            checkedBgm = true;
+            CHECK_EQ(m.playCount, 2);
+            CHECK_EQ(m.loopStartMs, 1000);
+            CHECK_EQ(m.loopEndMs, 3000);
+            CHECK(std::fabs(m.volume - 0.25f) < 0.05f);
+            CHECK(std::fabs(m.pan - (-0.5f)) < 0.05f);
+            CHECK(std::fabs(m.rate - 1.5f) < 0.05f);
+        } else if (m.movie && m.id == mvId) {
+            checkedMv = true;
+            CHECK(std::fabs(m.volume - 0.25f) < 0.05f);
+        }
+    }
+    CHECK(checkedBgm && checkedMv);
+
+    // Fading a playing sound to volume 0 stops it cleanly (needed by WaitPlay after fade-out).
+    CHECK(env.run("vo.setVolume(0, 100, 0);"));
+    CHECK_EQ(env.eval("vo.isPlaying()"), std::string("true"));
+    env.vm->tick(0.12);
+    CHECK_EQ(env.eval("vo.isPlaying()"), std::string("false"));
+
+    // Seeking a volume fade timer straight to the end also stops a fading-to-zero sound.
+    CHECK(env.run("bgm.setVolume(0, 500, 0); bgm.setVolumeTimer(500);"));
+    CHECK_EQ(env.eval("bgm.isPlaying()"), std::string("false"));
+
+    // Movie serialization preserves position, volume fade, and pause state.
+    CHECK(env.run(R"(
+        mv.pause();
+        snap <- { mv = mv };
+        ok <- SerializeRootTable("mv.dat", snap, null, null);
+        rest <- {};
+        ok = ok && DeserializeRootTable("mv.dat", rest, null, null);
+    )"));
+    CHECK_EQ(env.eval("ok && rest.mv.isPaused()"), std::string("true"));
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(diesel_tempo_curves_and_bezier_spline_3d_restore) {
+    // Tempo curves: 1=Axl1 (ease-in < 0.5), 2=Dxl1 (ease-out > 0.5), 4=Dxl2 (ease-out > 0.5),
+    // 5=Axl3 (ease-in < 0.5), 7=AxlDxl1 (S-curve: 0.5 at mid, < 0.25 at quarter).
+    CHECK(std::fabs(easeAccel(0.5f, 0.0f) - 0.5f) < 0.001f);
+    CHECK(easeAccel(0.5f, 1.0f) < 0.3f);
+    CHECK(easeAccel(0.5f, 2.0f) > 0.7f);
+    CHECK(easeAccel(0.5f, 4.0f) > 0.8f);
+    CHECK(easeAccel(0.5f, 5.0f) < 0.1f);
+    CHECK(easeAccel(0.5f, 6.0f) > 0.9f);
+    CHECK(std::fabs(easeAccel(0.5f, 7.0f) - 0.5f) < 0.001f);
+    CHECK(easeAccel(0.25f, 7.0f) < 0.2f);
+    CHECK(easeAccel(0.75f, 7.0f) > 0.8f);
+    // Negative legacy float accel remains ease-out.
+    CHECK(easeAccel(0.5f, -1.0f) > 0.7f);
+
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "paths_3d");
+    CHECK(env.run(R"(
+        sp <- SQSprite("path_sp");
+        sp.createColor(10, 10, ColorF(1, 1, 1, 1));
+        sp.move3D(0, 0, 0, 0, 0);
+        sp.resetBezier();
+        sp.setBezier(100, 200, 50);
+        sp.setBezier(200, 0, 100);
+        sp.beginBezier(400, 0);
+    )"));
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);  // t = 0.5 on quadratic Bezier (0,0,0)-(100,200,50)-(200,0,100) => (100, 100, 50)
+    CHECK(std::fabs(std::atof(env.eval("sp.getMove().x").c_str()) - 100.0) < 1.0);
+    CHECK(std::fabs(std::atof(env.eval("sp.getMove().y").c_str()) - 100.0) < 1.0);
+    CHECK(std::fabs(std::atof(env.eval("sp.getMove().z").c_str()) - 50.0) < 1.0);
+
+    // Serialize mid-path and finish on restored copy.
+    CHECK(env.run(R"(
+        s <- { sp = sp };
+        ok <- SerializeRootTable("path.dat", s, null, null);
+        r <- {};
+        ok = ok && DeserializeRootTable("path.dat", r, null, null);
+    )"));
+    CHECK_EQ(env.eval("ok"), std::string("true"));
+    env.vm->tick(0.1);
+    env.vm->tick(0.1);
+    env.vm->tick(0.05);
+    CHECK(std::fabs(std::atof(env.eval("r.sp.getMove().x").c_str()) - 200.0) < 1.0);
+    CHECK(std::fabs(std::atof(env.eval("r.sp.getMove().z").c_str()) - 100.0) < 1.0);
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(extended_effects_monochrome_shading_lens_ripple_raster_blur_vertex) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/fx.png", bytes("\x89PNG"), "image", "png", 640, 360);
+    Env env(w, "ext_fx");
+    CHECK(env.run(R"(
+        sp <- SQSprite("fx_sp");
+        sp.create("media/image/fx.png");
+        sp.setMonochromePower(1.0, -0.2, 0.3, 200, 0);
+        sp.setShadingParameter(3, 0.25);
+        sp.setShadingPower(0.8, 0, 0);
+        sp.setLens(320, 180, 0.65, 400, 0, 0);
+        sp.setRipple(100, 90, 0.2, 2.5, 1.5, 0, 0);
+        sp.setRaster(45, 0.1, 0.8, 2.0, 0, 0);
+        sp.setBlur(true, 4, 0.25, 100, 1);
+        sp.moveVertex(0, 12, -8, 200, 0);
+        sp.moveVertex(3, -15, 20, 0, 0);
+        spId <- sp.getObjectId();
+    )"));
+    env.vm->tick(0.1);  // halfway through 200ms monochrome + vertex 0 tweens
+    CHECK(std::fabs(std::atof(env.eval("sp.getMonochromePower()").c_str()) - 0.5) < 0.05);
+    CHECK(std::fabs(std::atof(env.eval("sp.getMonochromeCb()").c_str()) - (-0.1)) < 0.05);
+    CHECK(std::fabs(std::atof(env.eval("sp.getMonochromeCr()").c_str()) - 0.15) < 0.05);
+    CHECK_EQ(env.eval("sp.getShadingLevel()"), std::string("3"));
+    CHECK(std::fabs(std::atof(env.eval("sp.getShadingDensity()").c_str()) - 0.25) < 0.01);
+    CHECK(std::fabs(std::atof(env.eval("sp.getLensCenter().x").c_str()) - 320.0) < 0.5);
+    CHECK(std::fabs(std::atof(env.eval("sp.getLensRadius()").c_str()) - 400.0) < 0.5);
+    CHECK(std::fabs(std::atof(env.eval("sp.getRasterRotate()").c_str()) - 45.0) < 0.5);
+    CHECK(std::fabs(std::atof(env.eval("sp.getVertexMove(0).x").c_str()) - 6.0) < 0.5);
+    CHECK(std::fabs(std::atof(env.eval("sp.getVertexMove(3).y").c_str()) - 20.0) < 0.5);
+
+    // Serialize mid-effect and verify restored DrawItem retains every extended FX slot.
+    CHECK(env.run(R"(
+        s <- { sp = sp };
+        ok <- SerializeRootTable("fx.dat", s, null, null);
+        r <- {};
+        ok = ok && DeserializeRootTable("fx.dat", r, null, null);
+        rId <- r.sp.getObjectId();
+    )"));
+    CHECK_EQ(env.eval("ok"), std::string("true"));
+    env.vm->tick(0.12);  // finish remaining 100ms of tweens
+    uint32_t rId = static_cast<uint32_t>(std::strtoul(env.eval("rId").c_str(), nullptr, 10));
+    bool found = false;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.kind == DrawItem::Image && item.objectId == rId) {
+            found = true;
+            CHECK(std::fabs(item.fx[FX_MONOCHROME] - 1.0f) < 0.02f);
+            CHECK(std::fabs(item.fx[FX_MONO_CB] - (-0.2f)) < 0.02f);
+            CHECK(std::fabs(item.fx[FX_MONO_CR] - 0.3f) < 0.02f);
+            CHECK(std::fabs(item.fx[FX_SHADE_LEVEL] - 3.0f) < 0.02f);
+            CHECK(std::fabs(item.fx[FX_SHADE_DENSITY] - 0.25f) < 0.02f);
+            CHECK(std::fabs(item.fx[FX_LENS_X] - 320.0f) < 0.5f);
+            CHECK(std::fabs(item.fx[FX_LENS_RADIUS] - 400.0f) < 0.5f);
+            CHECK(std::fabs(item.fx[FX_TRAIL_COUNT] - 4.0f) < 0.02f);
+            CHECK(std::fabs(item.fx[FX_VERTEX_X0] - 12.0f) < 0.5f);
+            CHECK(std::fabs(item.fx[FX_VERTEX_Y0] - (-8.0f)) < 0.5f);
+            CHECK(std::fabs(item.fx[FX_VERTEX_X3] - (-15.0f)) < 0.5f);
+        }
+    }
+    CHECK(found);
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(gc_reclaims_cyclic_native_object_wrappers_without_leak) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "gc_cycles");
+    env.vm->tick(1.0 / 60);
+    size_t baseline = env.vm->stats().objects;
+    CHECK(env.run(R"(
+        for (local i = 0; i < 200; ++i) {
+            local a = { sp = SQSprite("tmp_" + i) };
+            local b = { owner = a };
+            a.child <- b;
+        }
+    )"));
+    CHECK(env.vm->objects().size() >= baseline + 200);
+    // Periodic GC in tick() triggers once objects grow by >= 128 after 30 frames.
+    for (int f = 0; f < 35; ++f) env.vm->tick(1.0 / 60);
+    CHECK(env.vm->stats().objects <= baseline + 4);
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(vorbis_set_loop_and_app_particle_fullscreen_bindings) {
+    dv_set_loop(nullptr, 2, 0, 1000);
+    CHECK_EQ(dv_seek(nullptr, 0), 0);
+
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "app_bindings");
+    CHECK(env.run(R"(
+        app <- SQApp();
+        fsOk <- app.setFullScreen(1);
+        lpOk <- app.loadParticle("fx");
+        pl <- app.getParticleNameList();
+        upOk <- app.unloadParticle("fx");
+        pt <- SQParticle("p0");
+        pOk <- pt.createFromTable({}, 0);
+        pt.setDither(true);
+    )"));
+    CHECK_EQ(env.eval("fsOk == 0 && lpOk == 0 && upOk == 0 && pOk == 0 && pl.len() == 0"), std::string("true"));
     CHECK_EQ(env.host.warnings(), 0);
     CHECK_EQ(env.host.errors(), 0);
 }

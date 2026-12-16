@@ -19,6 +19,8 @@ struct DieselVorbis {
     int rate;
     long long loopStart;
     long long loopLength;
+    long long scriptStart, scriptEnd;
+    int playsLeft;
     long long totalFrames;
     long long position;
 };
@@ -62,6 +64,7 @@ DieselVorbis *dv_open_memory(const unsigned char *data, int length) {
     v->rate = (int)info.sample_rate;
     v->loopStart = -1;
     v->loopLength = -1;
+    v->playsLeft = -1;
     v->totalFrames = -1;
     comments = stb_vorbis_get_comment(v->decoder);
     for (i = 0; i < comments.comment_list_length; ++i) {
@@ -102,13 +105,20 @@ int dv_read(DieselVorbis *v, float *const *channels, int channelCount, int frame
 }
 
 int dv_seek(DieselVorbis *v, long long frame) {
-    if (!v || frame < 0) return 0;
+    if (!v || frame < 0 || frame > dv_total_frames(v)) return 0;
     if (!stb_vorbis_seek(v->decoder, (unsigned int)frame)) return 0;
     v->position = frame;
     return 1;
 }
 
 long long dv_tell(DieselVorbis *v) { return v ? v->position : 0; }
+
+void dv_set_loop(DieselVorbis *v, int count, int startMs, int endMs) {
+    if (!v || startMs < 0 || endMs < startMs) return;
+    v->playsLeft = count;
+    v->scriptStart = (long long)startMs * v->rate / 1000;
+    v->scriptEnd = (long long)endMs * v->rate / 1000;
+}
 
 int dv_read_looped(DieselVorbis *v, float *const *channels, int channelCount, int frames) {
     long long start, end;
@@ -117,14 +127,21 @@ int dv_read_looped(DieselVorbis *v, float *const *channels, int channelCount, in
     end = dv_total_frames(v);
     if (end <= 0) return 0;
     start = 0;
-    if (v->loopStart >= 0 && v->loopStart < end) {
+    if (v->playsLeft == 0 || v->playsLeft == 1) return dv_read(v, channels, channelCount, frames);
+    if (v->scriptEnd > v->scriptStart && v->scriptStart < end) {
+        start = v->scriptStart;
+        if (v->scriptEnd < end) end = v->scriptEnd;
+    } else if (v->loopStart >= 0 && v->loopStart < end) {
         start = v->loopStart;
         if (v->loopLength > 0 && v->loopLength < end - start) end = start + v->loopLength;
     }
     while (filled < frames) {
         float *dest[2];
         int i, got, next = frames - filled;
-        if (v->position >= end && !dv_seek(v, start)) break;
+        if (v->position >= end) {
+            if (v->playsLeft == 1 || !dv_seek(v, start)) break;
+            if (v->playsLeft > 1 && --v->playsLeft == 1) end = dv_total_frames(v);
+        }
         if (next > end - v->position) next = (int)(end - v->position);
         for (i = 0; i < channelCount; ++i) dest[i] = channels[i] + filled;
         got = dv_read(v, dest, channelCount, next);
