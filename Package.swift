@@ -23,5 +23,15 @@ let package = Package(
             dependencies: ["KAGCore"],
             path: "Tests/KAGCoreTests"
         ),
+        // Pure app rules (no UIKit/AVFoundation) that the iOS app compiles directly from App/.
+        .target(
+            name: "DieselAppLogic",
+            path: "App/Diesel/Logic"
+        ),
+        .testTarget(
+            name: "DieselAppLogicTests",
+            dependencies: ["DieselAppLogic"],
+            path: "Tests/DieselAppLogicTests"
+        ),
     ]
 )

@@ -192,6 +192,7 @@ invalid thread record says which call frame failed.
 | `DieselText.swift` | fonts from the archive (CoreText), glyph metrics for the engine, glyph textures |
 | `DieselSession.swift` | Owns the engine, the menu actions and the log: every DieselCore message (info, warnings, errors) goes to `Documents/DieselLogs/<game>-<hash>.txt`, visible in the Files app and shared from the native menu ("Compartir registro"), rotated at 2 MB |
 | `DieselAudioManager.swift` | `AVAudioEngine`. Each sound runs player → varispeed (pitch) → delay (echo) → reverb → mixer. Ogg is streamed through stb_vorbis with seamless loop points, and the RMS level is reported back to the engine. |
+| `Logic/DieselAudioGate.swift` | Pure rules for when audio may play (background, interruptions, waiting for the player) and when to reclaim the audio session; also built as the `DieselAppLogic` package target for tests |
 | `DieselMovieManager.swift` | `AVPlayer` + `AVAssetResourceLoaderDelegate` (scheme `sqpak://`) reading byte ranges straight from the archive, drawn with `SKVideoNode` |
 | `DieselSession.swift` | owns the engine and the managers, pumps one frame per scene update, reports performance |
 | `DieselContainerView.swift` | SwiftUI screen: native menu, script message boxes, performance overlay |
@@ -219,6 +220,16 @@ A memory warning evicts unused images, glyphs, inactive screen captures and audi
 Audio pauses during interruptions and backgrounding. A route or graph change rebuilds
 scheduled buffers from the last completed chunk. Script-paused voices stay paused.
 After headphones disconnect or iOS withholds automatic resumption, use “Reanudar audio”.
+iOS does not always end an interruption (for example, another app kept playing while the
+game was away). So `DieselAudioGate` (`App/Diesel/Logic/`, tested by `swift test`) also
+reactivates the session in four cases:
+
+* when the app returns to the foreground or becomes active;
+* on “Reanudar audio”;
+* when “Silencio” is turned off;
+* every 1.5 s at most while a sound waits to play.
+
+A call that still holds the audio makes activation fail, and the interruption stays.
 
 ### Screen captures and render targets
 

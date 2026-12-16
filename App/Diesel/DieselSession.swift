@@ -113,6 +113,9 @@ final class DieselSession: ObservableObject {
         didSet {
             audio.muted = muted
             movies.setMuted(muted)
+            // Turning "Silencio" off is the player asking for sound: also recover a session that
+            // iOS left interrupted, as "Reanudar audio" does.
+            if oldValue && !muted { resumeAudio() }
         }
     }
     @Published private(set) var messageBox: DSLMessageBox?

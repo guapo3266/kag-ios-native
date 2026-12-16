@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import UIKit
 
 /// Sound for Diesel games on AVAudioEngine. Each SQSound is a voice: player → varispeed (pitch /
 /// frequency) → delay (echo) → reverb (preset) → main mixer. Ogg Vorbis is decoded with
@@ -10,6 +11,8 @@ import Foundation
 /// Everything here runs on the main thread except the blocking work done on `loadQueue`:
 /// reading a payload from the archive, opening the decoder / AVAudioFile, creating the voice's
 /// nodes, `.preload` reads and the audio session warm-up. Results come back on the main queue.
+/// When audio may play (background, interruptions, waiting for the player) is decided by
+/// `DieselAudioGate`, which also reclaims the session when iOS never ends an interruption.
 final class DieselAudioManager {
     private let archive: DSLArchive
     private let engine = AVAudioEngine()
@@ -23,10 +26,10 @@ final class DieselAudioManager {
     private var warmGeneration = 0
     private var engineReady = false
     private var observers: [NSObjectProtocol] = []
-    private var inBackground = false
-    private var interrupted = false
-    private var awaitingUser = false
-    private var suspended: Bool { inBackground || interrupted || awaitingUser }
+    private var gate = DieselAudioGate()
+    private var suspended: Bool { gate.suspended }
+    /// Session reactivation runs here, never behind a long decode on `loadQueue`.
+    private let sessionQueue = DispatchQueue(label: "diesel.audio.session", qos: .userInitiated)
     var onNeedsResume: (() -> Void)?
     private let cacheFolder: URL
     private var preloaded: [String: Data] = [:]
@@ -149,10 +152,10 @@ final class DieselAudioManager {
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             switch type {
             case .began:
-                self.interrupted = true
+                self.gate.interruptionBegan()
                 self.suspendPlayback()
             case .ended:
-                self.interrupted = false
+                self.gate.interruptionEnded()
                 let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                 if AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
                     self.resumePlayback()
@@ -174,6 +177,12 @@ final class DieselAudioManager {
                 self.rebuildPlayback()
             default: break
             }
+        })
+        // A `.began` can arrive with no `.ended` ever after it (another app kept the audio while
+        // the game was away): becoming active again is the moment to take the session back.
+        observers.append(center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.reclaimSession(force: true)
         })
     }
 
@@ -237,13 +246,37 @@ final class DieselAudioManager {
 
     private func waitForUser() {
         guard voices.values.contains(where: { $0.playing }) else { return }
-        awaitingUser = true
+        gate.waitForUser()
         onNeedsResume?()
     }
 
+    /// "Reanudar audio" or "Silencio" turned off: the player wants sound now, so a stale
+    /// interruption is reclaimed without waiting for the retry interval.
     func resumeFromUser() {
-        awaitingUser = false
+        gate.userResumed()
+        reclaimSession(force: true)
         resumePlayback()
+    }
+
+    /// Reactivates the audio session while an interruption is still flagged (see
+    /// `DieselAudioGate`). Activation runs off the main thread; if it succeeds and no newer
+    /// interruption began meanwhile, playback resumes from the last completed chunk.
+    private func reclaimSession(force: Bool) {
+        guard let token = gate.reclaimToken(now: CACurrentMediaTime(), force: force) else { return }
+        sessionQueue.async { [weak self] in
+            let session = AVAudioSession.sharedInstance()
+            var activated = true
+            do {
+                if session.category != .playback { try session.setCategory(.playback, mode: .default) }
+                try session.setActive(true)
+            } catch {
+                activated = false  // another app still holds the audio (a call): try again later
+            }
+            DispatchQueue.main.async {
+                guard let self, self.gate.reclaimFinished(token: token, activated: activated) else { return }
+                self.resumePlayback()
+            }
+        }
     }
 
     private func rebuildPlayback() {
@@ -580,7 +613,10 @@ final class DieselAudioManager {
                 }
             }
         }
-        if shouldStart { resumePlayback() }
+        if shouldStart {
+            reclaimSession(force: false)  // rate-limited retry while an interruption never ended
+            resumePlayback()
+        }
         for voice in voices.values where voice.playing || voice.finished {
             report(voice, to: dsl)
         }
@@ -594,12 +630,13 @@ final class DieselAudioManager {
     }
 
     func pauseAll() {
-        inBackground = true
+        gate.enterBackground()
         suspendPlayback()
     }
 
     func resumeAll() {
-        inBackground = false
+        gate.enterForeground()
+        reclaimSession(force: true)
         resumePlayback()
     }
 
@@ -610,7 +647,7 @@ final class DieselAudioManager {
     }
 
     func shutdown() {
-        awaitingUser = false
+        gate.userResumed()
         warmGeneration &+= 1  // a pending prewarm() must not restart the engine
         purgePreloads()
         pendingPaths.removeAll()
