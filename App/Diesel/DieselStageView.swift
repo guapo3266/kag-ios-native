@@ -614,12 +614,31 @@ final class DieselRenderer {
     }
 
     /// Snapshot for createScreen(): taken before this frame's changes, i.e. what was on screen.
+    /// Live screen sprites (`liveCapture != 0`) refresh every visible frame until frozen with stop()/Passive.
     private func captureScreens(_ items: UnsafePointer<DSLDrawItem>, count: Int, view: SKView?) {
         var active: Set<UInt32> = []
+        var groupById: [UInt32: (parentId: UInt32, visible: Bool)] = [:]
+        for i in 0..<count where items[i].kind == DSLDrawKind.group.rawValue {
+            let item = items[i]
+            groupById[item.objectId] = (item.parentId, item.w > 0 && item.h > 0 && item.a > 0)
+        }
+        func isVisibleInHierarchy(_ item: DSLDrawItem) -> Bool {
+            if item.w <= 0 || item.h <= 0 || item.a <= 0 { return false }
+            var parent = item.parentId
+            var steps = groupById.count
+            while parent != 0 {
+                guard steps > 0, let group = groupById[parent], group.visible else { return false }
+                parent = group.parentId
+                steps -= 1
+            }
+            return true
+        }
         for i in 0..<count where items[i].kind == DSLDrawKind.screen.rawValue {
-            let version = items[i].mediaId
+            let item = items[i]
+            let version = item.mediaId
             active.insert(version)
-            if screens[version] == nil, let texture = captureCanvas(view: view, before: items[i].captureIndex) {
+            let needsCapture = screens[version] == nil || (item.liveCapture != 0 && isVisibleInHierarchy(item))
+            if needsCapture, let texture = captureCanvas(view: view, before: item.captureIndex) {
                 screens[version] = texture
             }
         }
@@ -684,7 +703,9 @@ final class DieselRenderer {
         captureScreens(items, count: count, view: view)
         var children: [UInt32: [Int]] = [:]
         for i in 0..<count { children[items[i].parentId, default: []].append(i) }
-        draw(items, children: children, target: 0, container: scene, height: scene.size.height, engine: engine)
+        var visitedGroups: Set<UInt32> = []
+        draw(items, children: children, target: 0, container: scene, height: scene.size.height, engine: engine,
+             visitedGroups: &visitedGroups)
         removeUnseen()
     }
 
@@ -698,7 +719,7 @@ final class DieselRenderer {
     // Each group is composited in its own coordinates before its transform and
     // effects are applied once in its parent. Only root items enter the scene.
     private func draw(_ items: UnsafePointer<DSLDrawItem>, children: [UInt32: [Int]], target: UInt32,
-                      container: SKNode, height: CGFloat, engine: DSLEngine) {
+                      container: SKNode, height: CGFloat, engine: DSLEngine, visitedGroups: inout Set<UInt32>) {
         guard let indices = children[target] else { return }
         for i in indices {
             let item = items[i]
@@ -708,10 +729,14 @@ final class DieselRenderer {
             switch item.kind {
             case DSLDrawKind.group.rawValue:
                 let size = CGSize(width: CGFloat(item.srcW), height: CGFloat(item.srcH))
-                guard let view, item.objectId != 0, size.width > 0, size.height > 0,
-                      size.width.isFinite, size.height.isFinite, children[item.objectId] != nil else { continue }
+                let sourceId = item.mediaId != 0 ? item.mediaId : item.objectId
+                guard let view, sourceId != 0, size.width > 0, size.height > 0,
+                      size.width.isFinite, size.height.isFinite, children[sourceId] != nil,
+                      visitedGroups.insert(sourceId).inserted else { continue }
                 let surface = SKNode()
-                draw(items, children: children, target: item.objectId, container: surface, height: size.height, engine: engine)
+                draw(items, children: children, target: sourceId, container: surface, height: size.height, engine: engine,
+                     visitedGroups: &visitedGroups)
+                visitedGroups.remove(sourceId)
                 snapshot = view.texture(from: surface, crop: CGRect(origin: .zero, size: size))
                 surface.removeAllChildren()
                 if snapshot == nil { warnOnce("No se pudo capturar el grupo de sprites.") }

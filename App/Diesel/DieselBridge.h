@@ -75,6 +75,7 @@ typedef struct {
     uint8_t ruleReverse;
     uint32_t mediaId;
     uint32_t captureIndex;
+    uint8_t liveCapture;
     float fx[DSLFxCount];
 } DSLDrawItem;
 

@@ -1354,9 +1354,11 @@ struct Loader {
     void runHooks() {
         SQObjectPtr key(SQString::Create(_ss(v), "deserialize", -1));
         SQObjectPtr targetKey(SQString::Create(_ss(v), "renderTargetId", -1));
+        SQObjectPtr spriteKey(SQString::Create(_ss(v), "savedSpriteId", -1));
         SQObjectPtr parentKey(SQString::Create(_ss(v), "captureTarget", -1));
         std::unordered_map<uint32_t, uint32_t> targets;
-        std::vector<uint32_t> children;
+        std::unordered_map<uint32_t, uint32_t> sprites;
+        std::vector<uint32_t> linked;
         for (auto &item : insr) {
             SQObjectPtr inst = objs[item.first];
             if (type(inst) != OT_INSTANCE) continue;
@@ -1377,9 +1379,15 @@ struct Loader {
                 if (_table(data)->Get(parentKey, saved)) {
                     v->Push(inst);
                     if (auto *r = dynamic_cast<Renderable *>(objectAt(v, -1))) {
-                        if (r->captureTarget) children.push_back(r->id);
+                        auto *sp = dynamic_cast<SpriteObj *>(r);
+                        if (r->captureTarget || (sp && (sp->copyTarget || sp->maskSprite))) linked.push_back(r->id);
                         if (_table(data)->Get(targetKey, saved) && type(saved) == OT_INTEGER) {
-                            targets[static_cast<uint32_t>(_integer(saved))] = r->id;
+                            uint32_t oldId = static_cast<uint32_t>(_integer(saved));
+                            targets[oldId] = r->id;
+                            sprites[oldId] = r->id;
+                        }
+                        if (_table(data)->Get(spriteKey, saved) && type(saved) == OT_INTEGER) {
+                            sprites[static_cast<uint32_t>(_integer(saved))] = r->id;
                         }
                     }
                 }
@@ -1388,10 +1396,22 @@ struct Loader {
         }
         // Native IDs are allocated afresh. Resolve links only after both ends
         // have run their hooks, independently of the order in the saved table.
-        for (uint32_t id : children) {
+        for (uint32_t id : linked) {
             if (auto *r = dynamic_cast<Renderable *>(d->object(id))) {
-                auto found = targets.find(r->captureTarget);
-                if (found != targets.end()) r->captureTarget = found->second;
+                if (r->captureTarget) {
+                    auto found = targets.find(r->captureTarget);
+                    r->captureTarget = found != targets.end() ? found->second : 0;
+                }
+                if (auto *sp = dynamic_cast<SpriteObj *>(r)) {
+                    if (sp->copyTarget) {
+                        auto found = sprites.find(sp->copyTarget);
+                        sp->copyTarget = found != sprites.end() ? found->second : 0;
+                    }
+                    if (sp->maskSprite) {
+                        auto found = sprites.find(sp->maskSprite);
+                        sp->maskSprite = found != sprites.end() ? found->second : 0;
+                    }
+                }
             }
         }
     }

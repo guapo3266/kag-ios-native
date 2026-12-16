@@ -104,6 +104,11 @@ struct TestHost : DieselHost {
         }
         return false;
     }
+    int warnings() const {
+        int n = 0;
+        for (const auto &l : lines) n += l.level == LogWarning ? 1 : 0;
+        return n;
+    }
     int errors() const {
         int n = 0;
         for (const auto &l : lines) n += l.level == LogError ? 1 : 0;
@@ -2044,6 +2049,231 @@ TEST(touched_button_returns_to_free_after_hidden_toggle) {
     CHECK_EQ(env.eval("State + \",\" + Focus"), std::string("free,false"));
     tap(300, 300);  // later taps elsewhere neither highlight nor trigger it
     CHECK_EQ(env.eval("State == \"free\" && Toggles == 1"), std::string("true"));
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(named_surface_setSurface_attaches_and_detaches_without_clobbering_texture) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/hero.png", bytes("\x89PNG"), "image", "png", 120, 200);
+    Env env(w, "named_surfaces");
+    CHECK(env.run(R"(
+        surf <- SQSpriteRenderTarget("surf_main");
+        surf.create(320, 240, 0);
+        surf.setPriority(5);
+        inner <- SQSpriteRenderTarget("surf_inner");
+        inner.create(160, 120, 0);
+        inner.setPriority(6);
+        hero <- SQSprite("hero_sp");
+        hero.create("media/image/hero.png");
+        hero.setPriority(7);
+        caption <- SQText("caption_tx");
+        caption.setTypingSpeed(0);
+        caption.print("Hi");
+        caption.setPriority(8);
+        spark <- SQParticle("spark_pt");
+        spark.create("media/image/hero.png");
+        spark.setSurface("surf_main");
+        okInner <- inner.setSurface("surf_main");
+        badCycle <- surf.setSurface("surf_inner");
+        okHero <- hero.setSurface("surf_inner");
+        okText <- caption.setSurface("surf_main");
+    )"));
+    CHECK_EQ(env.eval("surf.getName()"), std::string("surf_main"));
+    CHECK_EQ(env.eval("okInner"), std::string("true"));
+    CHECK_EQ(env.eval("badCycle"), std::string("false"));
+    CHECK_EQ(env.eval("okHero && okText"), std::string("true"));
+    CHECK_EQ(env.eval("hero.getTexturePath()"), std::string("media/image/hero.png"));
+    env.vm->tick(1.0 / 60);
+    uint32_t surfId = 0, innerId = 0, innerParent = 0, heroParent = 0, glyphParent = 0;
+    std::string heroTex;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.kind == DrawItem::Group) {
+            if (!item.parentId) surfId = item.objectId;
+            else {
+                innerId = item.objectId;
+                innerParent = item.parentId;
+            }
+        } else if (item.kind == DrawItem::Image) {
+            heroParent = item.parentId;
+            heroTex = item.texture;
+        } else if (item.kind == DrawItem::Glyph) {
+            glyphParent = item.parentId;
+        }
+    }
+    CHECK(surfId != 0 && innerId != 0);
+    CHECK_EQ(innerParent, surfId);
+    CHECK_EQ(heroParent, innerId);
+    CHECK_EQ(glyphParent, surfId);
+    CHECK_EQ(heroTex, std::string("media/image/hero.png"));
+
+    // Detaching with "null" returns the sprite and text to root without touching hero's texture.
+    CHECK(env.run(R"(
+        okDetachHero <- hero.setSurface("null");
+        okDetachText <- caption.setSurface("null");
+        badMissing <- hero.setSurface("does_not_exist");
+    )"));
+    CHECK_EQ(env.eval("okDetachHero && okDetachText"), std::string("true"));
+    CHECK_EQ(env.eval("badMissing"), std::string("false"));
+    CHECK_EQ(env.eval("hero.getTexturePath()"), std::string("media/image/hero.png"));
+    env.vm->tick(1.0 / 60);
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.kind == DrawItem::Image) {
+            CHECK_EQ(item.parentId, 0u);
+            CHECK_EQ(item.texture, std::string("media/image/hero.png"));
+        } else if (item.kind == DrawItem::Glyph) {
+            CHECK_EQ(item.parentId, 0u);
+        }
+    }
+
+    // Re-attach and destroy the surface: surviving child is unparented safely.
+    CHECK(env.run(R"(
+        hero.setSurface("surf_inner");
+        inner = null;
+    )"));
+    env.vm->tick(1.0 / 60);
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.kind == DrawItem::Image) CHECK_EQ(item.parentId, 0u);
+    }
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(named_mask_displacement_and_copy_target_resolve_and_serialize) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/hero.png", bytes("\x89PNG"), "image", "png", 64, 64);
+    w.add("media/image/mask.png", bytes("\x89PNG"), "image", "png", 64, 64);
+    w.add("media/image/map.png", bytes("\x89PNG"), "image", "png", 64, 64);
+    Env env(w, "named_links");
+    CHECK(env.run(R"(
+        srcRt <- SQSpriteRenderTarget("rt_src"); srcRt.create(128, 96, 0); srcRt.setPriority(2);
+        dupRt <- SQSpriteRenderTarget("rt_dup"); dupRt.create(128, 96, 0); dupRt.setPriority(3);
+        dupRt.setCopyTarget("rt_src");
+        maskSp <- SQSpriteMask("mask_nut"); maskSp.create("media/image/mask.png");
+        disp <- SQDisplacementMap("disp_nut"); disp.create("media/image/map.png", 4);
+        disp.setSurface("rt_src");
+        actor <- SQSprite("actor_nut"); actor.create("media/image/hero.png"); actor.setPriority(4);
+        actor.setSurface("rt_src");
+        actor.setMask("mask_nut");
+        actor.setDisplacementMap("disp_nut");
+    )"));
+    env.vm->tick(1.0 / 60);
+    uint32_t srcId = 0, dupCopy = 0, actorParent = 0;
+    std::string actorMask, actorDisp;
+    float dispPower = 0;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.kind == DrawItem::Group) {
+            if (item.mediaId == 0) srcId = item.objectId;
+            else dupCopy = item.mediaId;
+        } else if (item.kind == DrawItem::Image) {
+            actorParent = item.parentId;
+            actorMask = item.mask;
+            actorDisp = item.displacementMap;
+            dispPower = item.fx[FX_DISPLACEMENT];
+        }
+    }
+    CHECK(srcId != 0);
+    CHECK_EQ(dupCopy, srcId);
+    CHECK_EQ(actorParent, srcId);
+    CHECK_EQ(actorMask, std::string("media/image/mask.png"));
+    CHECK_EQ(actorDisp, std::string("media/image/map.png"));
+    CHECK(dispPower == 4.0f);
+
+    CHECK(env.run(R"(
+        saved <- { src = srcRt, dup = dupRt, mask = maskSp, actor = actor };
+        restored <- {};
+        ok <- SerializeRootTable("links.dat", saved, null, null)
+              && DeserializeRootTable("links.dat", restored, null, null);
+    )"));
+    CHECK_EQ(env.eval("ok"), std::string("true"));
+    CHECK_EQ(env.eval("restored.src.getName()"), std::string("rt_src"));
+    CHECK_EQ(env.eval("restored.actor.serialize().captureTarget == restored.src.getObjectId()"), std::string("true"));
+    CHECK_EQ(env.eval("restored.dup.serialize().copyTarget == restored.src.getObjectId()"), std::string("true"));
+    CHECK_EQ(env.eval("restored.actor.serialize().maskSprite == restored.mask.getObjectId()"), std::string("true"));
+
+    CHECK(env.run(R"(
+        actor.setMask("null");
+        actor.setDisplacementMap("null");
+        dupRt.setCopyTarget("null");
+    )"));
+    uint32_t origActorId = static_cast<uint32_t>(std::atoi(env.eval("actor.getObjectId()").c_str()));
+    uint32_t origDupId = static_cast<uint32_t>(std::atoi(env.eval("dupRt.getObjectId()").c_str()));
+    uint32_t restActorId = static_cast<uint32_t>(std::atoi(env.eval("restored.actor.getObjectId()").c_str()));
+    uint32_t restSrcId = static_cast<uint32_t>(std::atoi(env.eval("restored.src.getObjectId()").c_str()));
+    uint32_t restDupId = static_cast<uint32_t>(std::atoi(env.eval("restored.dup.getObjectId()").c_str()));
+    env.vm->tick(1.0 / 60);
+    bool checkedOrigActor = false, checkedOrigDup = false, checkedRestActor = false, checkedRestDup = false;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.kind == DrawItem::Image && item.objectId == origActorId) {
+            checkedOrigActor = true;
+            CHECK(item.mask.empty());
+            CHECK(item.displacementMap.empty());
+            CHECK(item.fx[FX_DISPLACEMENT] == 0.0f);
+        } else if (item.kind == DrawItem::Image && item.objectId == restActorId) {
+            checkedRestActor = true;
+            CHECK_EQ(item.parentId, restSrcId);
+            CHECK_EQ(item.mask, std::string("media/image/mask.png"));
+            CHECK_EQ(item.displacementMap, std::string("media/image/map.png"));
+            CHECK(item.fx[FX_DISPLACEMENT] == 4.0f);
+        } else if (item.kind == DrawItem::Group && item.objectId == origDupId) {
+            checkedOrigDup = true;
+            CHECK_EQ(item.mediaId, 0u);
+        } else if (item.kind == DrawItem::Group && item.objectId == restDupId) {
+            checkedRestDup = true;
+            CHECK_EQ(item.mediaId, restSrcId);
+        }
+    }
+    CHECK(checkedOrigActor && checkedOrigDup && checkedRestActor && checkedRestDup);
+    CHECK_EQ(env.host.warnings(), 0);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(screen_capture_live_until_stopped_and_render_target_capture_mode) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "live_capture");
+    CHECK(env.run(R"(
+        grp <- SQSpriteRenderTarget("grp_surf"); grp.create(320, 180, 0); grp.setPriority(5);
+        cap <- SQSpriteRenderTarget("cap_surf"); cap.create(320, 180, 1); cap.setPriority(2);
+        cap.setSurface("grp_surf");
+        snap <- SQSprite("bg_snap"); snap.createScreen(); snap.setPriority(3);
+    )"));
+    env.vm->tick(1.0 / 60);
+    uint32_t grpId = 0, capParent = 0;
+    int liveScreens = 0;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.kind == DrawItem::Group) grpId = item.objectId;
+        if (item.kind == DrawItem::Screen) {
+            if (item.liveCapture) ++liveScreens;
+            if (item.parentId != 0) capParent = item.parentId;
+        }
+    }
+    CHECK(grpId != 0);
+    CHECK_EQ(capParent, grpId);
+    CHECK_EQ(liveScreens, 2);
+
+    // Passive / stop freezes a screen capture; play resumes live capture.
+    CHECK(env.run("snap.stop();"));
+    env.vm->tick(1.0 / 60);
+    int liveAfterStop = 0, frozenAfterStop = 0;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.kind == DrawItem::Screen) {
+            if (item.liveCapture) ++liveAfterStop;
+            else ++frozenAfterStop;
+        }
+    }
+    CHECK_EQ(liveAfterStop, 1);
+    CHECK_EQ(frozenAfterStop, 1);
+
+    CHECK(env.run("snap.play();"));
+    env.vm->tick(1.0 / 60);
+    int liveAfterPlay = 0;
+    for (const auto &item : env.vm->drawItems()) {
+        if (item.kind == DrawItem::Screen && item.liveCapture) ++liveAfterPlay;
+    }
+    CHECK_EQ(liveAfterPlay, 2);
+    CHECK_EQ(env.host.warnings(), 0);
     CHECK_EQ(env.host.errors(), 0);
 }
 

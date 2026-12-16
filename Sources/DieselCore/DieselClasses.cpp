@@ -54,7 +54,24 @@ std::vector<MethodDef> objectBaseMethods() {
         METHOD("setTimeScale", SELF(DObject); s->timeScale = std::max(0.0f, a.num(0, 1)); return retInt(v, 0);),
         METHOD("getTimeScale", SELF(DObject); return retFloat(v, s->timeScale);),
         METHOD("getObjectId", SELF(DObject); return retInt(v, static_cast<int>(s->id));),
+        METHOD("getName", SELF(DObject); return retString(v, s->name);),
     };
+}
+
+SpriteObj *spriteArg(HSQUIRRELVM v, SQInteger idx) { return dynamic_cast<SpriteObj *>(objectAt(v, idx)); }
+
+bool attachSurface(DieselVM *dvm, Renderable *s, SpriteObj *target) {
+    if (!dvm || !s || !target || target->kind != SpriteObj::RenderTarget) {
+        if (s) s->captureTarget = 0;
+        return false;
+    }
+    // A target may itself belong to a group. Reject cycles before changing the graph.
+    size_t remaining = dvm->objects().size();
+    for (auto *p = target; p; p = dynamic_cast<SpriteObj *>(dvm->object(p->captureTarget))) {
+        if (p == s || remaining-- == 0) return false;
+    }
+    s->captureTarget = target->id;
+    return true;
 }
 
 // ------------------------------------------------------------ SQRendererBase
@@ -277,15 +294,50 @@ std::vector<MethodDef> rendererMethods() {
         METHOD("setRaster", SELF(Renderable); s->fx[FX_RASTER_AMP] = a.num(0); s->fx[FX_RASTER_FREQ] = a.num(1, 4);
                s->rasterSpeed = a.num(2, 3.0f); return 0;),
         METHOD("setLens", SELF(Renderable); effect(s, a, FX_LENS); return 0;),
-        METHOD("setCaptureTarget", SELF(Renderable);
-               auto *target = dynamic_cast<SpriteObj *>(objectAt(v, 2));
-               if (!target || target->kind != SpriteObj::RenderTarget) { s->captureTarget = 0; return 0; }
-               // A target may itself belong to a group. Reject cycles before changing the graph.
-               size_t remaining = D(v)->objects().size();
-               for (auto *p = target; p; p = dynamic_cast<SpriteObj *>(D(v)->object(p->captureTarget))) {
-                   if (p == s || remaining-- == 0) return 0;
+        METHOD("setSurface", SELF(Renderable);
+               if (!a.has(0)) { s->captureTarget = 0; return retBool(v, true); }
+               if (a.kind(0) == OT_STRING) {
+                   std::string name = a.str(0);
+                   if (name.empty() || name == "null") { s->captureTarget = 0; return retBool(v, true); }
+                   if (SpriteObj *rt = D(v)->findRenderTarget(name)) return retBool(v, attachSurface(D(v), s, rt));
+                   if (D(v)->findNamedObject(name)) { s->captureTarget = 0; return retBool(v, true); }
+                   if (auto *sp = dynamic_cast<SpriteObj *>(s)) {
+                       if (D(v)->archive().find(name)) return retBool(v, sp->loadImage(name));
+                   }
+                   s->captureTarget = 0;
+                   return retBool(v, false);
                }
-               s->captureTarget = target->id; return 0;),
+               if (auto *o = spriteArg(v, 2)) {
+                   if (o->kind == SpriteObj::RenderTarget) return retBool(v, attachSurface(D(v), s, o));
+                   if (auto *sp = dynamic_cast<SpriteObj *>(s)) {
+                       sp->texture = o->texture; sp->kind = o->kind; sp->srcX = o->srcX; sp->srcY = o->srcY;
+                       sp->srcW = o->srcW; sp->srcH = o->srcH; sp->width = o->width; sp->height = o->height;
+                       sp->screenVersion = o->screenVersion;
+                   }
+                   return retBool(v, true);
+               }
+               s->captureTarget = 0;
+               return retBool(v, false);),
+        METHOD("setCaptureTarget", SELF(Renderable);
+               if (!a.has(0)) {
+                   if (auto *sp = dynamic_cast<SpriteObj *>(s); sp && sp->kind == SpriteObj::Screen) sp->copyTarget = 0;
+                   else s->captureTarget = 0;
+                   return 0;
+               }
+               if (a.kind(0) == OT_STRING) {
+                   std::string name = a.str(0);
+                   if (auto *sp = dynamic_cast<SpriteObj *>(s); sp && sp->kind == SpriteObj::Screen) {
+                       if (name.empty() || name == "null") { sp->copyTarget = 0; return 0; }
+                       SpriteObj *target = D(v)->findNamedSprite(name);
+                       sp->copyTarget = (target && target != sp) ? target->id : 0;
+                       return 0;
+                   }
+                   if (name.empty() || name == "null") { s->captureTarget = 0; return 0; }
+                   attachSurface(D(v), s, D(v)->findRenderTarget(name));
+                   return 0;
+               }
+               attachSurface(D(v), s, dynamic_cast<SpriteObj *>(objectAt(v, 2)));
+               return 0;),
         METHOD("setTextureFiltering", SELF(Renderable); s->filtering = a.integer(0, 1) ? 1 : 0; return 0;),
         // Interaction
         METHOD("setClickable", SELF(Renderable); s->clickable = a.flag(0, true); return 0;),
@@ -313,8 +365,6 @@ std::vector<MethodDef> rendererMethods() {
 
 // ------------------------------------------------------------ SQSprite
 
-SpriteObj *spriteArg(HSQUIRRELVM v, SQInteger idx) { return dynamic_cast<SpriteObj *>(objectAt(v, idx)); }
-
 std::vector<MethodDef> spriteMethods() {
     return {
         METHOD("create", SELF(SpriteObj); if (a.kind(0) != OT_STRING) { s->kind = SpriteObj::Empty; float w = a.num(0), h = a.num(1);
@@ -340,7 +390,8 @@ std::vector<MethodDef> spriteMethods() {
                }
                s->fillR = c[0]; s->fillG = c[1]; s->fillB = c[2]; s->fillA = c[3];
                s->width = w; s->height = h; return retInt(v, 0);),
-        METHOD("createScreen", SELF(SpriteObj); s->kind = SpriteObj::Screen; s->width = static_cast<float>(D(v)->screenWidth());
+        METHOD("createScreen", SELF(SpriteObj); s->kind = SpriteObj::Screen; s->capture = true;
+               s->width = static_cast<float>(D(v)->screenWidth());
                s->texture.clear(); s->srcX = s->srcY = 0;
                s->height = static_cast<float>(D(v)->screenHeight()); s->srcW = s->width; s->srcH = s->height;
                s->screenVersion = D(v)->nextScreenVersion(); return retInt(v, 0);),
@@ -355,23 +406,54 @@ std::vector<MethodDef> spriteMethods() {
                if (!e) D(v)->log(LogWarning, "vídeo no encontrado: " + a.str(0));
                return retInt(v, e != nullptr ? 0 : -1);),
         METHOD("setMask", SELF(SpriteObj); s->maskTexture.clear(); s->maskSprite = 0;
-               if (a.kind(0) == OT_STRING) s->maskTexture = SQPakArchive::normalize(a.str(0));
-               else if (DObject *o = objectAt(v, 2)) { if (auto *g = dynamic_cast<GenericObj *>(o)) s->maskTexture = g->props["texture"];
-                   else s->maskSprite = o->id; }
+               if (!a.has(0)) return 0;
+               if (a.kind(0) == OT_STRING) {
+                   std::string name = a.str(0);
+                   if (name.empty() || name == "null") return 0;
+                   if (SpriteObj *m = D(v)->findNamedSprite(name)) {
+                       if (m != s) s->maskSprite = m->id;
+                   } else {
+                       s->maskTexture = SQPakArchive::normalize(name);
+                   }
+               } else if (DObject *o = objectAt(v, 2)) {
+                   if (auto *g = dynamic_cast<GenericObj *>(o)) s->maskTexture = g->props["texture"];
+                   else if (o != s) s->maskSprite = o->id;
+               }
                return 0;),
-        METHOD("setSurface", SELF(SpriteObj); if (a.kind(0) == OT_STRING) return retBool(v, s->loadImage(a.str(0)));
-               if (auto *o = spriteArg(v, 2)) { s->texture = o->texture; s->kind = o->kind; s->srcX = o->srcX; s->srcY = o->srcY;
-                   s->srcW = o->srcW; s->srcH = o->srcH; s->width = o->width; s->height = o->height;
-                   s->screenVersion = o->screenVersion; }
-               return retBool(v, true);),
         METHOD("setDisplacementMap", SELF(SpriteObj); s->displacementMap.clear(); s->fx[FX_DISPLACEMENT] = 0;
-               if (a.kind(0) == OT_STRING) { s->displacementMap = SQPakArchive::normalize(a.str(0)); s->fx[FX_DISPLACEMENT] = a.num(1, 8); }
-               else if (auto *g = dynamic_cast<GenericObj *>(objectAt(v, 2))) { s->displacementMap = g->props["texture"];
-                   s->fx[FX_DISPLACEMENT] = static_cast<float>(std::atof(g->props["strength"].c_str())); if (a.has(1)) s->fx[FX_DISPLACEMENT] = a.num(1); }
+               if (!a.has(0)) return 0;
+               if (a.kind(0) == OT_STRING) {
+                   std::string name = a.str(0);
+                   if (name.empty() || name == "null") return 0;
+                   if (auto *g = dynamic_cast<GenericObj *>(D(v)->findNamedObject(name, "SQDisplacementMap"))) {
+                       s->displacementMap = g->props["texture"];
+                       float strength = static_cast<float>(std::atof(g->props["strength"].c_str()));
+                       s->fx[FX_DISPLACEMENT] = a.has(1) ? a.num(1) : (strength != 0 ? strength : 8.0f);
+                   } else {
+                       s->displacementMap = SQPakArchive::normalize(name);
+                       s->fx[FX_DISPLACEMENT] = a.num(1, 8);
+                   }
+               } else if (auto *g = dynamic_cast<GenericObj *>(objectAt(v, 2))) {
+                   s->displacementMap = g->props["texture"];
+                   s->fx[FX_DISPLACEMENT] = static_cast<float>(std::atof(g->props["strength"].c_str()));
+                   if (a.has(1)) s->fx[FX_DISPLACEMENT] = a.num(1);
+               }
                return 0;),
         METHOD("setDiffuseOnly", SELF(SpriteObj); s->diffuseOnly = a.flag(0, true); return 0;),
         METHOD("setCapture", SELF(SpriteObj); s->capture = a.flag(0, true); return 0;),
-        METHOD("setCopyTarget", SELF(SpriteObj); DObject *o = objectAt(v, 2); s->copyTarget = o ? o->id : 0; return 0;),
+        METHOD("setCopyTarget", SELF(SpriteObj);
+               if (!a.has(0)) { s->copyTarget = 0; return 0; }
+               if (a.kind(0) == OT_STRING) {
+                   std::string name = a.str(0);
+                   if (name.empty() || name == "null") { s->copyTarget = 0; return 0; }
+                   SpriteObj *target = D(v)->findRenderTarget(name);
+                   if (!target) target = D(v)->findNamedSprite(name);
+                   s->copyTarget = (target && target != s) ? target->id : 0;
+                   return 0;
+               }
+               DObject *o = objectAt(v, 2);
+               s->copyTarget = (o && o != s) ? o->id : 0;
+               return 0;),
         METHOD("setDelayRendering", SELF(SpriteObj); s->delayRendering = a.flag(0, true); return 0;),
         METHOD("isDelayedRendering", SELF(SpriteObj); return retBool(v, s->delayRendering);),
         METHOD("clear", SELF(SpriteObj); if (s->kind == SpriteObj::Movie) { MediaCommand c; c.op = MediaCommand::Unload; c.movie = true;
@@ -417,11 +499,15 @@ std::vector<MethodDef> spriteMethods() {
                double end = 0; size_t n = static_cast<size_t>(std::max(1, s->splitCols * s->splitRows));
                for (auto &act : s->splitActions) end = std::max(end, act.delayMs * (s->splitActions.size() == 1 ? n : 1) + act.timeMs);
                return retBool(v, s->splitElapsed < end);),
-        // Movie playback (createMovie)
-        METHOD("play", SELF(SpriteObj); if (s->kind != SpriteObj::Movie) return 0; if (a.has(0)) s->movieLoop = a.flag(0);
+        // Movie playback (createMovie) and live screen capture (createScreen / capture sprite)
+        METHOD("play", SELF(SpriteObj);
+               if (s->kind == SpriteObj::Screen) { s->capture = true; return 0; }
+               if (s->kind != SpriteObj::Movie) return 0; if (a.has(0)) s->movieLoop = a.flag(0);
                s->moviePlaying = true; s->moviePaused = false; s->movieFinished = false;
                MediaCommand c; c.op = MediaCommand::Play; c.movie = true; c.id = s->id; c.path = s->texture; D(v)->queueMedia(c); return 0;),
-        METHOD("stop", SELF(SpriteObj); if (s->kind != SpriteObj::Movie) return 0; s->moviePlaying = false; s->moviePaused = false;
+        METHOD("stop", SELF(SpriteObj);
+               if (s->kind == SpriteObj::Screen) { s->capture = false; return 0; }
+               if (s->kind != SpriteObj::Movie) return 0; s->moviePlaying = false; s->moviePaused = false;
                MediaCommand c; c.op = MediaCommand::Stop; c.movie = true; c.id = s->id; D(v)->queueMedia(c); return 0;),
         METHOD("pause", SELF(SpriteObj); if (s->kind != SpriteObj::Movie || !s->moviePlaying) return 0; s->moviePaused = true;
                MediaCommand c; c.op = MediaCommand::Pause; c.movie = true; c.id = s->id; D(v)->queueMedia(c); return 0;),
@@ -456,8 +542,21 @@ std::vector<MethodDef> spriteMethods() {
 
 std::vector<MethodDef> renderTargetMethods() {
     return {
-        METHOD("create", SELF(SpriteObj); s->kind = SpriteObj::RenderTarget; float w = static_cast<float>(D(v)->screenWidth()),
-               h = static_cast<float>(D(v)->screenHeight()); if (a.has(0)) a.vec2(0, w, h); s->width = w; s->height = h; return retInt(v, 0);),
+        METHOD("create", SELF(SpriteObj);
+               float w = static_cast<float>(D(v)->screenWidth()), h = static_cast<float>(D(v)->screenHeight());
+               if (a.has(0)) a.vec2(0, w, h);
+               bool captureMode = a.count() >= 3 && a.flag(2);
+               s->width = w; s->height = h;
+               s->srcX = s->srcY = 0; s->srcW = w; s->srcH = h;
+               if (captureMode) {
+                   s->kind = SpriteObj::Screen;
+                   s->capture = true;
+                   s->texture.clear();
+                   s->screenVersion = D(v)->nextScreenVersion();
+               } else {
+                   s->kind = SpriteObj::RenderTarget;
+               }
+               return retInt(v, 0);),
     };
 }
 
@@ -1017,6 +1116,7 @@ std::vector<MethodDef> textureHolderMethods() {
         METHOD("setStrength", SELF(GenericObj); s->props["strength"] = std::to_string(a.num(0)); return 0;),
         METHOD("getStrength", SELF(GenericObj); return retFloat(v, static_cast<float>(std::atof(s->props["strength"].c_str())));),
         METHOD("setThreshold", SELF(GenericObj); s->props["threshold"] = std::to_string(a.num(0)); return 0;),
+        METHOD("setSurface", return retBool(v, true);),
     };
 }
 

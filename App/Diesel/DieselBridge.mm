@@ -381,6 +381,7 @@ public:
         d.ruleReverse = src.ruleReverse ? 1 : 0;
         d.mediaId = src.mediaId;
         d.captureIndex = src.captureIndex;
+        d.liveCapture = src.liveCapture ? 1 : 0;
         for (int k = 0; k < diesel::FX_COUNT; ++k) d.fx[k] = src.fx[k];
     }
     const auto &media = _vm->mediaStates();

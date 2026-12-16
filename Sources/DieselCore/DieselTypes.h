@@ -72,8 +72,9 @@ struct DrawItem {
     float ruleProgress = 1;      // 0..1
     float ruleVague = 0;         // softness 0..1
     bool ruleReverse = false;
-    uint32_t mediaId = 0;        // movie id (Movie) / screen capture version (Screen)
+    uint32_t mediaId = 0;        // movie id (Movie) / screen capture version (Screen) / copy source (Group)
     uint32_t captureIndex = 0;   // first excluded draw index in the previously presented frame
+    bool liveCapture = false;    // Screen item updates its capture every frame while active
     float fx[FX_COUNT] = {};
 };
 

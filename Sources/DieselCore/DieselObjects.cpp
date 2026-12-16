@@ -116,7 +116,16 @@ DObject::~DObject() {
     if (vm) vm->unregisterObject(this);
 }
 
+void DObject::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
+    if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING) {
+        const SQChar *s = "";
+        sq_getstring(v, firstArg, &s);
+        if (s) name = s;
+    }
+}
+
 void DObject::reflect(Reflector &r) {
+    r.str("objectName", name);
     r.flag("lock", lock);
     r.flag("disused", disused);
     r.flag("erase", erase);
@@ -463,6 +472,7 @@ bool SpriteObj::loadImage(const std::string &path) {
 }
 
 void SpriteObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
+    DObject::construct(v, firstArg, top);
     if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING && vm) {
         const SQChar *s = "";
         sq_getstring(v, firstArg, &s);
@@ -485,6 +495,8 @@ void SpriteObj::update(double dtMs) {
 void SpriteObj::reflect(Reflector &r) {
     Renderable::reflect(r);
     r.integer("kind", kind);
+    int spriteId = static_cast<int>(id);
+    r.integer("savedSpriteId", spriteId);
     if (kind == RenderTarget) {
         int targetId = static_cast<int>(id);
         r.integer("renderTargetId", targetId);
@@ -499,8 +511,15 @@ void SpriteObj::reflect(Reflector &r) {
     r.num("fillB", fillB);
     r.num("fillA", fillA);
     r.str("maskTexture", maskTexture);
+    int maskId = static_cast<int>(maskSprite);
+    r.integer("maskSprite", maskId);
+    maskSprite = static_cast<uint32_t>(maskId);
     r.str("displacementMap", displacementMap);
     r.flag("diffuseOnly", diffuseOnly);
+    r.flag("capture", capture);
+    int copyId = static_cast<int>(copyTarget);
+    r.integer("copyTarget", copyId);
+    copyTarget = static_cast<uint32_t>(copyId);
     r.flag("delayRendering", delayRendering);
     r.str("rule", rule);
     r.num("ruleVague", ruleVague);
@@ -557,6 +576,7 @@ void SpriteObj::emit(std::vector<DrawItem> &out) const {
         case Screen:
             item.kind = DrawItem::Screen;
             item.mediaId = screenVersion;
+            item.liveCapture = capture;
             if (vm) item.captureIndex = vm->captureIndex(*this);
             break;
         case Movie:
@@ -565,6 +585,7 @@ void SpriteObj::emit(std::vector<DrawItem> &out) const {
             break;
         case RenderTarget:
             item.kind = DrawItem::Group;
+            item.mediaId = copyTarget;
             break;
         default:
             item.kind = DrawItem::Image;
@@ -618,6 +639,7 @@ void SpriteObj::emit(std::vector<DrawItem> &out) const {
 TextObj::TextObj(DieselVM *owner) : Renderable(owner, "SQText") {}
 
 void TextObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
+    DObject::construct(v, firstArg, top);
     if (firstArg + 1 <= top && sq_gettype(v, firstArg) == OT_STRING) {
         const SQChar *s = "";
         sq_getstring(v, firstArg, &s);
@@ -1187,6 +1209,7 @@ SoundObj::~SoundObj() {
 }
 
 void SoundObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
+    DObject::construct(v, firstArg, top);
     if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING && vm) {
         const SQChar *s = "";
         sq_getstring(v, firstArg, &s);
@@ -1504,6 +1527,7 @@ void FileObj::close() {
 }
 
 void FileObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
+    DObject::construct(v, firstArg, top);
     if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING) {
         const SQChar *s = "";
         sq_getstring(v, firstArg, &s);
@@ -1522,6 +1546,7 @@ void FileObj::reflect(Reflector &r) {
 ParticleObj::ParticleObj(DieselVM *owner) : Renderable(owner, "SQParticle") {}
 
 void ParticleObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
+    DObject::construct(v, firstArg, top);
     if (firstArg <= top && sq_gettype(v, firstArg) == OT_STRING && vm) {
         const SQChar *s = "";
         sq_getstring(v, firstArg, &s);

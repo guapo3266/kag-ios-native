@@ -27,6 +27,7 @@ namespace diesel {
 
 class DObject;
 class Renderable;
+class SpriteObj;
 
 /// Platform services. The defaults make DieselCore fully usable headless (tests, tools).
 class DieselHost {
@@ -177,6 +178,9 @@ public:
     uint32_t registerObject(DObject *o);
     void unregisterObject(DObject *o);
     DObject *object(uint32_t id) const;
+    SpriteObj *findRenderTarget(const std::string &name) const;
+    SpriteObj *findNamedSprite(const std::string &name) const;
+    DObject *findNamedObject(const std::string &name, const char *cls = nullptr) const;
     const std::unordered_map<uint32_t, DObject *> &objects() const { return objects_; }
     void queueMedia(const MediaCommand &cmd) { mediaCommands_.push_back(cmd); }
     bool closing() const { return closing_; }

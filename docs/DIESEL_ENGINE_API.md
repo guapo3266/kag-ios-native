@@ -86,7 +86,7 @@ temporary folder (read-write). Paths that try to climb out (`..`, absolute paths
 | `SQObjectBase` | lock, disused, priority, erase, hidable, time scale, object id |
 | `SQRendererBase` | position/size/pivot, `move`/`fade`/`scale`/`rotate` with easing, Bézier and spline paths, `shake`, `scroll`, colour and blend mode, blur (box, radial, directional), colour balance, hue, saturation, brightness, glow, level, negative, monochrome, sepia, shading, ripple, raster, lens, clickable areas (`isOver`/`isDown`/`isUp`/`hitTest`) |
 | `SQSprite` | `create`, `createSubresource`, `createColor`, `createScreen` (snapshot), `createMovie`, rule transitions (`transition`, vague, reverse), masks, displacement maps, split-face actions, movie playback |
-| `SQSpriteMask`, `SQSpriteRenderTarget` | mask texture and offscreen sprite group. Assign a renderer with `setCaptureTarget(group)` and detach it with `setCaptureTarget(null)`. |
+| `SQSpriteMask`, `SQSpriteRenderTarget` | mask texture and offscreen sprite group (or live screen capture when created with a truthy third argument). Every native object stores the logical name passed to its constructor (`getName()`). Assign any renderer (`SQSprite`, `SQText`, `SQParticle`, nested `SQSpriteRenderTarget`) to a group with `setSurface(nameOrGroup)` or `setCaptureTarget(nameOrGroup)`, and detach it with `"null"` or `null`. `setMask`, `setDisplacementMap` and `setCopyTarget` also resolve logical object names. |
 | `SQText` | fields, fonts and sizes, ruby text (`[base|ruby]` markup), shadows, typing (speed, min/max time, threshold), per-character and per-ruby actions, character rectangles |
 | `SQSound`, `SQSound3D` | load, play, stop, pause, volume with fades, pan, frequency, loop (`LOOPSTART`/`LOOPLENGTH` tags), echo, reverb presets, amplitude and pulse, groups and types |
 | `SQSoundDevice` | master volume, type volume and group volume |
@@ -233,15 +233,18 @@ A call that still holds the audio makes activation fail, and the interruption st
 
 ### Screen captures and render targets
 
-`createScreen()` takes a canvas snapshot of the previous frame. The renderer hides nodes
-at or above the screen sprite in (priority, z, object id) order and restores visibility
-after capture. The same cutoff applies to an immediate `saveImage` before the next tick.
-Sandbox images are checked against file identity, modification time and size. Replacing
-a texture refreshes the displayed node even if the path and source rectangle stay the same.
+`createScreen()` (and `SQSpriteRenderTarget.create(w, h, 1)`) captures the canvas of the previous
+frame while active (`capture == true`) and freezes once `stop()` / `setCapture(false)` is called
+(`play()` resumes live capture). The renderer hides nodes at or above the screen sprite in
+(priority, z, object id) order and restores visibility after capture. The same cutoff applies to an
+immediate `saveImage` before the next tick. Sandbox images are checked against file identity,
+modification time and size. Replacing a texture refreshes the displayed node even if the path and
+source rectangle stay the same.
 
 Children of a render target draw in its local pixel coordinates. The resulting texture
-is blended, transformed and filtered once in its parent. Groups can nest. A save containing
-both the group and its children reconnects the children to the restored group's new id.
+is blended, transformed and filtered once in its parent. Groups can nest and `setCopyTarget` lets
+one render target draw another group's children. A save containing the group, copy target, mask
+and children reconnects all restored object IDs cleanly.
 The shader supports nine-sample radial and directional blur (clockwise degrees), radial
 lens distortion, and red/green displacement in source pixels. Transparent map areas have
 zero displacement. Cropped maps retain their original position.

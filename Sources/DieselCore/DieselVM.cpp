@@ -1082,13 +1082,71 @@ uint32_t DieselVM::registerObject(DObject *o) {
 
 void DieselVM::unregisterObject(DObject *o) {
     if (!o) return;
-    auto it = objects_.find(o->id);
+    uint32_t deadId = o->id;
+    auto it = objects_.find(deadId);
     if (it != objects_.end() && it->second == o) objects_.erase(it);
+    if (closing_) return;
+    for (auto &kv : objects_) {
+        if (auto *r = dynamic_cast<Renderable *>(kv.second)) {
+            if (r->captureTarget == deadId) r->captureTarget = 0;
+        }
+        if (auto *s = dynamic_cast<SpriteObj *>(kv.second)) {
+            if (s->maskSprite == deadId) s->maskSprite = 0;
+            if (s->copyTarget == deadId) s->copyTarget = 0;
+        }
+    }
 }
 
 DObject *DieselVM::object(uint32_t id) const {
     auto it = objects_.find(id);
     return it == objects_.end() ? nullptr : it->second;
+}
+
+SpriteObj *DieselVM::findRenderTarget(const std::string &name) const {
+    if (name.empty()) return nullptr;
+    SpriteObj *best = nullptr;
+    for (const auto &kv : objects_) {
+        auto *s = dynamic_cast<SpriteObj *>(kv.second);
+        if (!s || s->kind != SpriteObj::RenderTarget || s->name != name) continue;
+        if (!best || (best->disused && !s->disused) || (best->disused == s->disused && s->id > best->id)) best = s;
+    }
+    return best;
+}
+
+SpriteObj *DieselVM::findNamedSprite(const std::string &name) const {
+    if (name.empty()) return nullptr;
+    SpriteObj *best = nullptr;
+    auto rank = [](const SpriteObj *s) {
+        return (s->kind == SpriteObj::Mask || s->kind == SpriteObj::RenderTarget) ? 1 : 0;
+    };
+    for (const auto &kv : objects_) {
+        auto *s = dynamic_cast<SpriteObj *>(kv.second);
+        if (!s || s->name != name) continue;
+        if (!best) {
+            best = s;
+            continue;
+        }
+        if (best->disused != s->disused) {
+            if (!s->disused) best = s;
+        } else if (rank(s) != rank(best)) {
+            if (rank(s) > rank(best)) best = s;
+        } else if (s->id > best->id) {
+            best = s;
+        }
+    }
+    return best;
+}
+
+DObject *DieselVM::findNamedObject(const std::string &name, const char *cls) const {
+    if (name.empty()) return nullptr;
+    DObject *best = nullptr;
+    for (const auto &kv : objects_) {
+        DObject *o = kv.second;
+        if (!o || o->name != name) continue;
+        if (cls && o->className != cls) continue;
+        if (!best || (best->disused && !o->disused) || (best->disused == o->disused && o->id > best->id)) best = o;
+    }
+    return best;
 }
 
 // ---------------------------------------------------------------- paths

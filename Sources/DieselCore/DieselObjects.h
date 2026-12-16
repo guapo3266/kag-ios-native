@@ -65,6 +65,7 @@ public:
     DieselVM *vm;
     uint32_t id;
     std::string className;
+    std::string name;  // logical script name passed to the constructor (e.g. surface / mask name)
 
     // SQObjectBase
     bool lock = false;
@@ -78,7 +79,7 @@ public:
     virtual void reflect(Reflector &r);
     virtual void afterDeserialize() {}
     /// Constructor arguments `SQXxx(...)`; `firstArg` is the stack index of the first one.
-    virtual void construct(HSQUIRRELVM /*v*/, SQInteger /*firstArg*/, SQInteger /*top*/) {}
+    virtual void construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top);
     virtual bool isRenderable() const { return false; }
 };
 
