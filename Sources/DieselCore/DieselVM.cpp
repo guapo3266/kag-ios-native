@@ -1279,6 +1279,31 @@ static std::string resolveRelative(const std::string &rel, bool &escaped) {
     return out;
 }
 
+bool DieselVM::rebaseForeignPath(const std::string &path, std::string &root, std::string &rel) const {
+    // The last two folders of a root ("<saves folder>/<game id>/") identify it; one alone could
+    // be a common name.
+    auto marker = [](const std::string &dir) -> std::string {
+        std::string d = dir;
+        while (!d.empty() && d.back() == '/') d.pop_back();
+        size_t last = d.find_last_of('/');
+        if (last == std::string::npos || last == 0) return std::string();
+        size_t prev = d.find_last_of('/', last - 1);
+        if (prev == std::string::npos) return std::string();
+        std::string m = d.substr(prev) + "/";
+        return m.size() > 4 ? m : std::string();
+    };
+    for (const std::string *base : {&tempRoot_, &saveBase_}) {
+        std::string m = marker(*base);
+        if (m.empty()) continue;
+        size_t at = path.rfind(m);
+        if (at == std::string::npos) continue;
+        root = *base;
+        rel = path.substr(at + m.size());
+        return true;
+    }
+    return false;
+}
+
 std::string DieselVM::sandboxPath(const std::string &path) const {
     std::string p = path;
     for (char &c : p) {
@@ -1308,7 +1333,12 @@ std::string DieselVM::sandboxPath(const std::string &path) const {
         root = saveBase_;
         rel = p.substr(saveBase_.size());
     } else if (!p.empty() && (p[0] == '/' || (p.size() > 1 && p[1] == ':'))) {
-        return std::string();  // absolute path outside the sandbox
+        // An absolute path outside the sandbox. A save keeps the absolute save folder the
+        // scripts stored in their globals, and iOS moves the app's data container (its path
+        // carries a new identifier) when the app is reinstalled or updated: a path that still
+        // runs through this game's own folders is rebased onto the current ones. Anything else
+        // stays outside.
+        if (!rebaseForeignPath(p, root, rel)) return std::string();
     } else {
         rel = p;
     }

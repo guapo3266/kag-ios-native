@@ -7,9 +7,10 @@ import UniformTypeIdentifiers
 /// straight from the SQPAK01 through an AVAssetResourceLoaderDelegate (byte ranges, no temporary
 /// copy) and drawn in the stage with SKVideoNode.
 ///
-/// Seeks wait for the item to be ready and land exactly (zero tolerance); a looping movie seeks
-/// back to the start and only plays again once that seek completed. A movie whose item fails, or
-/// that fails to play to its end, is reported finished so scripts waiting for it carry on.
+/// Playback goes through the video node (see `startPlayback`). Seeks wait for the item to be
+/// ready and land exactly (zero tolerance); a looping movie seeks back to the start and only
+/// plays again once that seek completed. A movie whose item fails, or that fails to play to its
+/// end, is reported finished so scripts waiting for it carry on.
 final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
     static let scheme = "sqpak"
 
@@ -105,14 +106,44 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
 
     private var canPlay: Bool { !inBackground && !interrupted && !menuPaused }
 
+    /// SKVideoNode keeps a playing state of its own and only draws new frames while it is
+    /// playing: a player started behind its back runs on with a frozen picture. Playback
+    /// therefore goes through the node, which drives the player's rate.
+    private func startPlayback(_ movie: Movie) {
+        movie.node.play()
+        if movie.player.rate == 0 { movie.player.play() }
+    }
+
+    private func stopPlayback(_ movie: Movie) {
+        movie.node.pause()
+        movie.player.pause()
+    }
+
+    /// SpriteKit may also start or stop a video node on its own (the node leaves or joins the
+    /// scene, the scene pauses or resumes): once per frame the player follows the script again.
+    /// A seek in flight or not applied yet decides by itself when to play.
+    private func reconcile(_ movie: Movie) {
+        guard let item = movie.player.currentItem, item.status == .readyToPlay,
+              !movie.seeking, movie.pendingSeekMs == nil else { return }
+        let shouldPlay = movie.playing && !movie.paused && !movie.finished && canPlay
+        if shouldPlay {
+            guard movie.player.rate == 0 else { return }
+            let duration = item.duration
+            if duration.isNumeric, duration.seconds > 0, movie.player.currentTime() >= duration { return }
+            startPlayback(movie)
+        } else if movie.player.rate != 0 {
+            stopPlayback(movie)
+        }
+    }
+
     private func pauseActivePlayers() {
-        for movie in movies.values { movie.player.pause() }
+        for movie in movies.values { stopPlayback(movie) }
     }
 
     private func resumeActivePlayers() {
         guard canPlay else { return }
         for movie in movies.values where movie.playing && !movie.paused && !movie.seeking {
-            movie.player.play()
+            startPlayback(movie)
         }
     }
 
@@ -142,7 +173,7 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
                 guard let self, let movie, self.movies[movie.id] === movie, movie.seekGeneration == generation else { return }
                 movie.seeking = false
                 if resumeAfter && finished && movie.playing && !movie.paused && self.canPlay {
-                    movie.player.play()
+                    self.startPlayback(movie)
                 }
             }
         }
@@ -154,7 +185,7 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
         movie.finished = true
         movie.pendingSeekMs = nil
         movie.seeking = false
-        movie.player.pause()
+        stopPlayback(movie)
         if let reason, !reason.isEmpty {
             log?("Error de vídeo (\(movie.path)): \(reason)")
         }
@@ -184,7 +215,7 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
             if needsRewind {
                 performSeek(movie, ms: 0, resumeAfter: true)
             } else if !movie.seeking && canPlay {
-                movie.player.play()
+                startPlayback(movie)
             }
         case .stop:
             failedPlays.remove(command.mediaId)
@@ -192,17 +223,17 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
             movie.playing = false
             movie.paused = false
             movie.finished = false
-            movie.player.pause()
+            stopPlayback(movie)
             performSeek(movie, ms: 0, resumeAfter: false)
         case .pause:
             if let movie = movies[command.mediaId] {
                 movie.paused = true
-                movie.player.pause()
+                stopPlayback(movie)
             }
         case .resume:
             if let movie = movies[command.mediaId], movie.playing {
                 movie.paused = false
-                if !movie.seeking && canPlay { movie.player.play() }
+                if !movie.seeking && canPlay { startPlayback(movie) }
             }
         case .seek:
             if let movie = movies[command.mediaId] {
@@ -265,7 +296,7 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
                     if let target = movie.pendingSeekMs {
                         self.performSeek(movie, ms: target, resumeAfter: movie.playing && !movie.paused)
                     } else if movie.playing && !movie.paused && !movie.seeking && self.canPlay {
-                        movie.player.play()
+                        self.startPlayback(movie)
                     }
                 case .failed:
                     self.markFailed(movie, reason: message)
@@ -283,7 +314,7 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
         movie.seeking = false
         movie.pendingSeekMs = nil
         movie.seekGeneration &+= 1
-        movie.player.pause()
+        stopPlayback(movie)
         movie.statusObservation?.invalidate()
         movie.statusObservation = nil
         if let observer = movie.endObserver {
@@ -317,6 +348,7 @@ final class DieselMovieManager: NSObject, AVAssetResourceLoaderDelegate {
             }
         }
         for movie in movies.values {
+            reconcile(movie)
             let positionMs: Double
             if movie.seeking || movie.pendingSeekMs != nil {
                 positionMs = movie.reportedSeekPosMs

@@ -1121,6 +1121,27 @@ TEST(save_sandbox_and_config) {
     CHECK(fs::exists(env.dir / "save" / "system_config.json"));
 }
 
+TEST(save_paths_from_an_earlier_install_are_rebased) {
+    // A loaded save brings back the absolute save folder the scripts stored in a global; after
+    // the app moved to another data container that folder only shares its last two names.
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "moved_container");
+    const std::string save = env.vm->saveRoot();
+    const std::string temp = env.vm->tempRoot();
+    const std::string old = "/old/container/A1B2/Library/moved_container";
+    CHECK_EQ(env.vm->sandboxPath(old + "/save//0007/val.npf"), save + "0007/val.npf");
+    CHECK_EQ(env.vm->sandboxPath("file:///" + old + "/save//0007/thum.npf"), save + "0007/thum.npf");
+    CHECK_EQ(env.vm->sandboxPath(old + "/tmp/cap.png"), temp + "cap.png");
+    CHECK_EQ(env.vm->sandboxPath(old + "/save/"), save);
+    CHECK(env.vm->sandboxPath(old + "/save/../../escape").empty());
+    CHECK(env.vm->sandboxPath("/old/container/other/save/0007").empty());
+    CHECK(env.vm->sandboxPath("/etc/passwd").empty());
+    CHECK(env.run("Made <- SQApp().createDirectory(\"" + old + "/save//0009\");"));
+    CHECK_EQ(env.eval("Made"), std::string("0"));
+    CHECK(fs::is_directory(env.dir / "save" / "0009"));
+}
+
 TEST(fixture_pak_end_to_end) {
     const char *path = std::getenv("DIESEL_TEST_PAK");
     if (!path || !*path) {

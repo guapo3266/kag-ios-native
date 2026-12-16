@@ -78,6 +78,10 @@ Each frame, `tick(seconds)` does the following:
 
 Every path a script uses resolves inside the archive (read-only), or inside the game's save or
 temporary folder (read-write). Paths that try to climb out (`..`, absolute paths) are rejected.
+The one exception is an absolute path whose last two folders are those of the current save or
+temporary folder: scripts keep the absolute save folder in a global that travels inside every
+save, and iOS gives the app's data container a new path when the app is reinstalled or updated,
+so after loading an older save that path is rebased onto the current folder instead of failing.
 
 ### Classes
 
@@ -212,7 +216,7 @@ invalid thread record says which call frame failed.
 | `DieselSession.swift` | Owns the engine, the menu actions and the log: every DieselCore message (info, warnings, errors) goes to `Documents/DieselLogs/<game>-<hash>.txt`, visible in the Files app and shared from the native menu ("Compartir registro"), rotated at 2 MB |
 | `DieselAudioManager.swift` | `AVAudioEngine`. Each sound runs player → varispeed (pitch) → [delay (echo) → reverb, attached when first needed] → its own mixer (volume, pan) → main mixer, always in stereo. Ogg is streamed through stb_vorbis with seamless loop points; the RMS level and the lip-sync pulse (RMS on the 16-bit scale, 0..32767) are reported back to the engine. The whole graph is rebuilt when iOS resets its media services. |
 | `Logic/DieselAudioGate.swift` | Pure rules for when audio may play (background, interruptions, waiting for the player) and when to reclaim the audio session; also built as the `DieselAppLogic` package target for tests |
-| `DieselMovieManager.swift` | `AVPlayer` + `AVAssetResourceLoaderDelegate` (scheme `sqpak://`) reading byte ranges straight from the archive, drawn with `SKVideoNode`. Seeks wait until the item is ready and land exactly; a looping movie plays again once its seek back to the start completes; a movie that fails is reported finished. Movies hold while the native menu or a dialog is open, during interruptions and when the headphones are unplugged. |
+| `DieselMovieManager.swift` | `AVPlayer` + `AVAssetResourceLoaderDelegate` (scheme `sqpak://`) reading byte ranges straight from the archive, drawn with `SKVideoNode`. Playback goes through the node's own `play()` / `pause()` (a node whose player was started directly keeps showing the same frame), and once per frame the player is brought back to the state the script asked for, in case SpriteKit paused or started it. Seeks wait until the item is ready and land exactly; a looping movie plays again once its seek back to the start completes; a movie that fails is reported finished. Movies hold while the native menu or a dialog is open, during interruptions and when the headphones are unplugged. |
 | `DieselSession.swift` | owns the engine and the managers, pumps one frame per scene update, reports performance |
 | `DieselContainerView.swift` | SwiftUI screen: native menu, script message boxes, performance overlay |
 

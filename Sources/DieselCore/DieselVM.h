@@ -196,6 +196,9 @@ public:
     void setSaveSubfolder(const std::string &requested);
     /// Maps a script path to a real path inside the sandbox; empty when it escapes the sandbox.
     std::string sandboxPath(const std::string &path) const;
+    /// Rebases an absolute path from an earlier location of the save or temp folder (another
+    /// install of the app) onto the current one: `root` + `rel`. False when it is not one.
+    bool rebaseForeignPath(const std::string &path, std::string &root, std::string &rel) const;
     bool ensureDirectory(const std::string &realPath) const;
 
     // Fonts registered with SQApp.loadFont / loadSystemFont / [Font]
