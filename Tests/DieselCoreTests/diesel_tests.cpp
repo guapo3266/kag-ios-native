@@ -1046,16 +1046,39 @@ TEST(gesture_arbitration_hover_drag_wheel_and_cancel) {
     for (int i = 0; i < 10; ++i) tick();
     CHECK_EQ(env.eval("steps"), std::string("-3"));
     CHECK_EQ(env.eval("ups==1 && right==0 && log.top()[1]==0"), std::string("true"));
+    // A fast two-finger swipe down scrolls; it never opens the menu.
     pair(0, 30, 2);
-    CHECK(pair(1, 135, 2.2));
+    CHECK(!pair(1, 135, 2.2));
     pair(3, 135, 2.21);
-    tick();
-    CHECK_EQ(env.eval("steps"), std::string("-3"));
+    for (int i = 0; i < 6; ++i) tick();
+    CHECK_EQ(env.eval("steps"), std::string("-7"));
     pair(0, 30, 3);
     CHECK(!pair(1, 140, 3.5));
     pair(3, 140, 3.6);
     for (int i = 0; i < 6; ++i) tick();
-    CHECK_EQ(env.eval("steps"), std::string("-8"));
+    CHECK_EQ(env.eval("steps"), std::string("-12"));
+    // Scrolling starts on the next frame in either direction, before the fingers lift.
+    pair(0, 100, 5);
+    CHECK(!pair(1, 123, 5.01));
+    tick();
+    CHECK_EQ(env.eval("steps"), std::string("-13"));
+    CHECK(!pair(1, 78, 5.05));
+    tick();
+    CHECK_EQ(env.eval("steps"), std::string("-12"));
+    pair(3, 78, 5.1);  // 45 points back up: two steps
+    for (int i = 0; i < 4; ++i) tick();
+    CHECK_EQ(env.eval("steps"), std::string("-11"));
+    // A vertical pinch is not a scroll.
+    input.submit(vm, {{{1, 10, 100, 0}, 10, 100}, {{2, 60, 100, 0}, 60, 100}}, 200, 6);
+    input.submit(vm, {{{1, 10, 40, 1}, 10, 40}, {{2, 60, 170, 1}, 60, 170}}, 200, 6.1);
+    input.submit(vm, {{{1, 10, 40, 3}, 10, 40}, {{2, 60, 170, 3}, 60, 170}}, 200, 6.2);
+    for (int i = 0; i < 4; ++i) tick();
+    CHECK_EQ(env.eval("steps"), std::string("-11"));
+    // One finger swiping down from the top edge still opens the menu.
+    CHECK(!one(0, 30, 10));
+    CHECK(one(1, 32, 110));
+    one(3, 32, 110);
+    tick();
     pair(0, 30, 4);
     input.submit(vm, {{{1, 10, 30, 3}, 10, 30}, {{2, 60, 30, 2}, 60, 30}}, 200, 4.1);
     tick();
@@ -1262,6 +1285,47 @@ TEST(diesel_stream_serializer_and_nul_strings) {
     CHECK_EQ(env.eval("gSingle.tag"), std::string("kept"));
     CHECK_EQ(env.eval("gCo.getstatus()"), std::string("suspended"));
     CHECK_EQ(env.eval("gCo.wakeup(5)"), std::string("15"));
+}
+
+TEST(stream_load_excluded_transient_instances_restore_null_quietly) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "excluded_instances");
+    // The process performing a save excludes itself; it is gone by the time a load runs.
+    CHECK(env.run(
+        "class Proc { name = \"\"; }\n"
+        "gNuts <- { table = {} };\n"
+        "gNuts.table[\"::SAVING::\"] <- Proc();\n"
+        "gProcs <- [{ name = \"::SAVING::\", val = gNuts.table[\"::SAVING::\"] }];\n"
+        "gKeep <- Proc(); gKeep.name = \"live\";\n"
+        "function orderCb(o) { return 0; }\n"
+        "function dummyCb(o = null) { return 0; }\n"
+        "CreateReferenceTable(orderCb, [gNuts.table[\"::SAVING::\"], gKeep]);\n"
+        "local f = SQFile(\"::SAVEFILE::\");\n"
+        "f.open(\"slot_excluded.sav\", 1);\n"
+        "SerRc <- SerializeRootTable(\"::SAVEFILE::\", dummyCb, dummyCb);\n"
+        "f.close();\n"
+        "ClearReferenceTable();\n"
+        "delete gNuts.table[\"::SAVING::\"];\n"
+        "gProcs.remove(0);\n"
+        "gKeep.name = \"kept\";\n"
+        "local r = SQFile(\"::LOADFILE::\");\n"
+        "r.open(\"slot_excluded.sav\", 0);\n"
+        "DesRc <- DeserializeRootTable(\"::LOADFILE::\", dummyCb, dummyCb, dummyCb);\n"
+        "r.close();\n"));
+    CHECK_EQ(env.eval("SerRc"), std::string("0"));
+    CHECK_EQ(env.eval("DesRc"), std::string("0"));
+    CHECK_EQ(env.eval("gKeep.name"), std::string("kept"));  // still linked to the live object
+    CHECK_EQ(env.eval("gNuts.table[\"::SAVING::\"] == null && gProcs[0].val == null"), std::string("true"));
+    int warnings = 0;
+    bool noted = false;
+    for (const auto &l : env.host.lines) {
+        if (l.level == LogWarning) ++warnings;
+        if (l.level == LogInfo && l.text.find("excluida") != std::string::npos) noted = true;
+    }
+    CHECK_EQ(warnings, 0);
+    CHECK(noted);
+    CHECK_EQ(env.host.errors(), 0);
 }
 
 TEST(diesel_real_api_conventions) {
@@ -1757,6 +1821,229 @@ TEST(single_tap_triggers_dual_mouse_touch_wait_only_once) {
     CHECK_EQ(env.eval("SQApp().getTouchState(0)"), std::string("3"));
     CHECK(env.run("SQApp().clearTouchInput();"));
     CHECK_EQ(env.eval("SQApp().getTouchContactNum()"), std::string("0"));
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(text_typing_matches_reference_timing) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "typing_timing");
+    auto num = [&](const std::string &expr) { return std::atof(env.eval(expr).c_str()); };
+    auto tick = [&](int frames) {
+        for (int i = 0; i < frames; ++i) env.vm->tick(1.0 / 60);
+    };
+    // The framework hands SQText speed = text_speed * 0.001 and times in seconds (ms * 0.001).
+    CHECK(env.run(R"(
+        tx <- SQText(); tx.create("MAIN", 20);
+        tx.setMaxTypingTime(1200 * 0.001); tx.setTypingSpeed(550 * 0.001);
+        tx.print("abcdefghij"); tx.beginType(true);
+    )"));
+    // Alpha rate per frame: Rmax + (Rmin - Rmax) * (1 - speed)^4, Rmin/Rmax = 255 / (60 * time).
+    double rmax = 255.0 / (60 * 1.2), rmin = 255.0 / (60 * 0.02);
+    double rate = rmax + (rmin - rmax) * std::pow(1 - 0.55, 4);
+    double range = 255 + 48 * 9;  // ten slots, each 48 alpha units behind the previous one
+    double total = std::floor(16 * range / rate);
+    CHECK(std::fabs(num("tx.getTotalTime()") - total) <= 1.0);
+    CHECK(total > 850 && total < 950);  // ~16 characters per second at the default slider
+    CHECK_EQ(env.eval("tx.getDurationTime() == tx.getTotalTime()"), std::string("true"));
+    CHECK(std::fabs(num("tx.getTypingAlphaRange()") - range / 255) < 1e-3);
+    CHECK(std::fabs(num("tx.getMinTypingTime()") - 0.02) < 1e-5);
+    CHECK(std::fabs(num("tx.getMaxTypingTime()") - 1.2) < 1e-5);
+    CHECK_EQ(env.eval("tx.isTyping() && tx.getBeginType()"), std::string("true"));
+    CHECK_EQ(env.eval("tx.getVisibleLength()"), std::string("0"));
+    tick(1);
+    CHECK_EQ(env.eval("tx.getVisibleLength()"), std::string("1"));
+    tick(18);  // ~317 ms: glyph k shows once the sweep passes 48 * k
+    int shown = std::atoi(env.eval("tx.getVisibleLength()").c_str());
+    CHECK(shown >= 4 && shown <= 6);
+    CHECK(std::fabs(num("tx.getRemainTime()") - (num("tx.getTotalTime()") - num("tx.getTypingTimer()"))) < 0.5);
+    CHECK(num("tx.getTypingTimer()") > 300 && num("tx.getTypingTimer()") < 330);
+    // A speed change mid-sweep keeps the progress ratio.
+    double ratio = num("tx.getTypingTimer()") / num("tx.getTotalTime()");
+    CHECK(env.run("tx.setTypingSpeed(0.9);"));
+    CHECK(std::fabs(num("tx.getTypingTimer()") / num("tx.getTotalTime()") - ratio) < 0.01);
+    CHECK(env.run("tx.setTypingSpeed(0.55);"));
+    // One pushAll shows the whole line; the sweep reports its end on the next frame.
+    CHECK(env.run("tx.pushAll();"));
+    CHECK_EQ(env.eval("tx.getVisibleLength()"), std::string("10"));
+    tick(1);
+    CHECK_EQ(env.eval("tx.isTyping()"), std::string("false"));
+    CHECK_EQ(env.eval("tx.getVisibleLength()"), std::string("10"));
+    // Speed 0 (text_speed 0) prints instantly.
+    CHECK(env.run("tx.clear(); tx.setTypingSpeed(0); tx.print(\"xyz\"); tx.beginType(true);"));
+    CHECK_EQ(env.eval("tx.getTotalTime() == 0"), std::string("true"));
+    CHECK_EQ(env.eval("tx.isTyping()"), std::string("false"));
+    CHECK_EQ(env.eval("tx.getVisibleLength()"), std::string("3"));
+    // A threshold (ms * 0.001, stored as alpha * 255) makes whole glyphs pop in.
+    CHECK(env.run("tx.clear(); tx.setTypingSpeed(0.55); tx.setTypingThreshold(900 * 0.001); tx.print(\"abcd\");"));
+    CHECK_EQ(env.eval("tx.getVisibleLength()"), std::string("1"));
+    tick(6);
+    for (const auto &it : env.vm->drawItems()) {
+        if (it.kind == DrawItem::Glyph) CHECK(std::fabs(it.a - 1.0f) < 1e-4);
+    }
+    // print() appends: already shown glyphs stay, the new ones type from slot 0.
+    CHECK(env.run(R"(
+        ty <- SQText(); ty.create("MAIN", 20); ty.setTypingSpeed(0.55); ty.print("ab");
+    )"));
+    tick(40);
+    CHECK_EQ(env.eval("ty.isTyping()"), std::string("false"));
+    CHECK(env.run("ty.print(\"cd\");"));
+    CHECK_EQ(env.eval("ty.getString()"), std::string("abcd"));
+    CHECK_EQ(env.eval("ty.getVisibleLength()"), std::string("2"));
+    CHECK(std::fabs(num("ty.getTypingAlphaRange()") - (255.0 + 48) / 255) < 1e-3);
+    tick(40);
+    CHECK_EQ(env.eval("ty.getVisibleLength()"), std::string("4"));
+    // resetType re-types the current text; clear() lowers the begin flag.
+    CHECK(env.run("ty.resetType();"));
+    CHECK_EQ(env.eval("ty.getString() == \"abcd\" && ty.isTyping() && ty.getVisibleLength() == 0"), std::string("true"));
+    CHECK(env.run("ty.clear();"));
+    CHECK_EQ(env.eval("ty.getBeginType() || ty.isTyping()"), std::string("false"));
+    // Round trip keeps the sweep; saves from the old model come back fully shown.
+    CHECK(env.run(R"(
+        tz <- SQText(); tz.create("MAIN", 20); tz.setTypingSpeed(0.55); tz.print("hola mundo");
+        tz.setTypingTimer(200);
+        copy <- SQText(); copy.deserialize(tz.serialize());
+        legacy <- SQText();
+        legacy.deserialize({ markup = "hola", typingSpeed = 40.0, minTypingTime = 0.0,
+                             maxTypingTime = 1.2, typeAll = true });
+    )"));
+    CHECK_EQ(env.eval("copy.getTypingTimer() == tz.getTypingTimer() && copy.getTotalTime() == tz.getTotalTime()"),
+             std::string("true"));
+    CHECK_EQ(env.eval("copy.getVisibleLength() == tz.getVisibleLength() && copy.isTyping()"), std::string("true"));
+    CHECK_EQ(env.eval("legacy.getVisibleLength()"), std::string("4"));
+    CHECK(std::fabs(num("legacy.getMinTypingTime()") - 0.02) < 1e-5);
+    CHECK(std::fabs(num("legacy.getTypingSpeed()") - 0.2951) < 1e-3);
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(typing_tap_completes_line_then_next_tap_advances) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    // Mirrors the framework's wait-text / wait-read closures.
+    w.addText("media/script/main.nut", R"(
+        local app = SQApp();
+        Lines <- 0; Pushes <- 0; Typed <- 0;
+        tx <- SQText(); tx.create("MAIN", 20);
+        while (true) {
+            tx.clear(); tx.setTypingSpeed(550 * 0.001); tx.setMaxTypingTime(1200 * 0.001);
+            tx.print("linea de prueba " + Lines); tx.beginType(true);
+            while (true) {
+                local click = app.getMouseButtonStateL() == MOUSE_PUSH;
+                if (click && tx.isTyping()) { tx.pushAll(); Pushes++; Suspend(); continue; }
+                if (!tx.isTyping()) break;
+                Suspend();
+            }
+            Typed++;
+            while (true) {
+                local click = app.getMouseButtonStateL() == MOUSE_PUSH;
+                if (click) {
+                    if (tx.isTyping()) { tx.pushAll(); Suspend(); continue; }
+                    break;
+                }
+                Suspend();
+            }
+            Lines++;
+            Suspend();
+        }
+    )", "script", "nut");
+    Env env(w, "typing_tap");
+    CHECK(env.vm->start());
+    auto &vm = *env.vm;
+    DieselGestures input;
+    double now = 1.0;
+    auto tick = [&](int frames) {
+        for (int i = 0; i < frames; ++i) {
+            now += 1.0 / 60;
+            input.advance(vm, 1.0 / 60);
+            vm.tick(1.0 / 60);
+        }
+    };
+    auto tap = [&]() {
+        Contact c{{1, 400, 300, 0}, 200, 150};
+        input.submit(vm, {c}, 390, now);
+        tick(3);
+        c.canvas.phase = 3;
+        input.submit(vm, {c}, 390, now);
+        tick(3);
+    };
+    tick(10);  // ~170 ms into a ~1.3 s line: still typing
+    CHECK_EQ(env.eval("tx.isTyping() && tx.getVisibleLength() < tx.getLength()"), std::string("true"));
+    tap();     // completes the line, does not advance
+    CHECK_EQ(env.eval("Pushes == 1 && Lines == 0 && Typed == 1"), std::string("true"));
+    CHECK_EQ(env.eval("tx.getVisibleLength() == tx.getLength()"), std::string("true"));
+    tap();     // advances exactly one line, which starts typing again
+    CHECK_EQ(env.eval("Lines == 1 && Pushes == 1 && tx.isTyping()"), std::string("true"));
+    tick(120);  // let the line finish on its own
+    CHECK_EQ(env.eval("Typed == 2 && !tx.isTyping()"), std::string("true"));
+    tap();
+    CHECK_EQ(env.eval("Lines == 2 && Pushes == 1"), std::string("true"));
+    CHECK_EQ(env.host.errors(), 0);
+}
+
+TEST(touched_button_returns_to_free_after_hidden_toggle) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/btn.png", bytes("\x89PNG"), "image", "png", 100, 20);
+    // A minimal button in the style of script UI frameworks: hovering asks for focus, and focus is
+    // only kept on non-pointer platforms. The button hides while the mode it toggles is running.
+    w.addText("media/script/main.nut", R"(
+        App <- SQApp();
+        Focus <- false; State <- "free"; Mode <- false; Toggles <- 0;
+        function SetFocus(flag) { Focus = App.getPlatformName() == "Windows" ? false : flag; }
+        b <- SQSprite(); b.create("media/image/btn.png"); b.setPosition(Vector2D(880, 520)); b.setClickable(true);
+        while (true) {
+            local push = App.getMouseButtonStateL() == MOUSE_PUSH;
+            local release = App.getMouseButtonStateL() == MOUSE_RELEASE;
+            if (Mode) {
+                b.setErase(true);
+                if (push) Mode = false;   // any tap stops the mode
+            } else {
+                b.setErase(false);
+                local over = b.isOver();
+                if (State == "free" || State == "up") {
+                    if (Focus || over) { State = "over"; SetFocus(true); }
+                    else if (State == "up") State = "free";
+                } else if (State == "over") {
+                    if (!over && !Focus) State = "free";
+                    else if (over && push) State = "down";
+                } else if (State == "down") {
+                    if (!over && !Focus) State = "free";
+                    else if (release) { State = "up"; Mode = true; Toggles++; }
+                }
+            }
+            Suspend();
+        }
+    )", "script", "nut");
+    Env env(w, "touched_button_free");
+    CHECK(env.vm->start());
+    CHECK_EQ(env.eval("SQApp().getPlatformName()"), std::string("Windows"));
+    auto &vm = *env.vm;
+    DieselGestures input;
+    double now = 1.0;
+    auto tick = [&](int frames) {
+        for (int i = 0; i < frames; ++i) {
+            now += 1.0 / 60;
+            input.advance(vm, 1.0 / 60);
+            vm.tick(1.0 / 60);
+        }
+    };
+    auto tap = [&](float x, float y) {
+        Contact c{{7, x, y, 0}, x / 2, y / 2};
+        input.submit(vm, {c}, 390, now);
+        tick(3);
+        c.canvas.phase = 3;
+        input.submit(vm, {c}, 390, now);
+        tick(3);
+    };
+    tick(2);
+    tap(920, 530);  // touch the button: the mode starts and the button hides
+    CHECK_EQ(env.eval("Mode && Toggles == 1"), std::string("true"));
+    tap(300, 300);  // tap the text area: the mode stops and the button shows again
+    tick(4);
+    CHECK_EQ(env.eval("Mode"), std::string("false"));
+    CHECK_EQ(env.eval("State + \",\" + Focus"), std::string("free,false"));
+    tap(300, 300);  // later taps elsewhere neither highlight nor trigger it
+    CHECK_EQ(env.eval("State == \"free\" && Toggles == 1"), std::string("true"));
     CHECK_EQ(env.host.errors(), 0);
 }
 

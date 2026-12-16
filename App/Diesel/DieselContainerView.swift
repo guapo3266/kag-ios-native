@@ -217,17 +217,25 @@ struct DieselMenuView: View {
                 .onTapGesture { session.showMenu = false }
                 .accessibilityHidden(true)
             VStack(spacing: 12) {
-                HStack {
+                HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
+                        // Long game titles wrap to a second line (shrinking a little first) and only
+                        // then end in "…", instead of being cut on one line.
                         Text(session.title)
                             .font(.title3.bold())
-                            .lineLimit(1)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.8)
+                            .truncationMode(.tail)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                             .accessibilityAddTraits(.isHeader)
                         Text("Diesel · compilación \(BuildInfo.label)")
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.68))
+                            .lineLimit(1)
                     }
-                    Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(1)
                     Button {
                         HapticsManager.shared.buttonPress()
                         session.showMenu = false
@@ -264,10 +272,15 @@ struct DieselMenuView: View {
                     }
                 }
                 .onAppear { session.flushLog() }
-                Text("Dos dedos: clic derecho · Deslizar hacia abajo: este menú")
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.7))
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Un dedo: tocar = clic / avanzar texto · deslizar hacia abajo desde el borde superior = este menú (también el botón ☰ del margen)")
+                    Text("Dos dedos: arrastrar arriba o abajo = rueda (historial) · tocar = clic derecho")
+                }
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.7))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
             }
             .padding(16)
             .frame(maxWidth: 560)

@@ -49,6 +49,8 @@ public:
     virtual void flag(const char *name, bool &v) = 0;
     virtual void str(const char *name, std::string &v) = 0;
     virtual void strings(const char *name, std::vector<std::string> &values) = 0;
+    /// True while restoring state (fields absent from the table keep their value).
+    virtual bool reading() const { return false; }
     void dbl(const char *name, double &v);
     void tween(const char *name, Tween &t);
 };
@@ -184,6 +186,8 @@ struct Glyph {
     float x = 0, y = 0, w = 0, h = 0;  // relative to the text object, top-left of the cell
     bool ruby = false;
     int order = 0;                     // typing order (ruby glyphs share their base order)
+    int slot = 0;                      // typing slot: characters and line breaks each take one
+    float typeStart = 0;               // alpha offset while typing (see TextObj typing model)
     float r = 1, g = 1, b = 1, a = 1;
     bool customColor = false;
 };
@@ -215,13 +219,28 @@ public:
     float shadowR = 0, shadowG = 0, shadowB = 0, shadowA = 0.8f;
     float shadowShading = 0;
 
-    // typing
-    bool typing = false;
-    double typeElapsed = 0;
-    float typingSpeed = 40;  // ms per character
-    float minTypingTime = 0, maxTypingTime = 0, typingThreshold = 0;
+    // Typing, in the reference engine's units. print() starts it: glyph k (one slot per
+    // character or line break) starts at alpha -48*k and a linear sweep of the alpha
+    // range A = max(255 - start) runs for 16*A/R ms, where the per-frame alpha rate
+    // R = Rmax + (Rmin - Rmax) * (1 - speed)^4 and Rmin/Rmax = 255 / (60 * min/max time).
+    // speed <= 0 types instantly. A threshold >= 0 (alpha 0..255) makes glyphs appear
+    // whole once they reach it instead of fading in.
+    static constexpr float kTypingSlotAlpha = -48.0f;
+    float typingSpeed = 0.29511747f;
+    float minTypingTime = 0.02f, maxTypingTime = 0.8f;  // seconds
+    int typingThreshold = -1;
+    bool typeBegin = false;    // beginType flag (print raises it, clear lowers it)
+    bool typePushed = false;   // pushAll(): every glyph opaque
+    bool typeActive = false;   // the typing sweep is running
+    double typeElapsed = 0;    // ms into the sweep
+    float typeDuration = 0;    // ms
+    float typeRange = 0;       // alpha range A
+    double typeClock = 0;      // ms since the last print, drives per-glyph appear effects
+    int typeBase = 0;          // first typing slot of the last print
+    int typeSlots = 0;         // slots in the laid-out markup
+    std::vector<float> typeCarry;  // start alpha of glyphs printed before typeBase
+    bool typingLegacy = false;     // restored from a save written before this model
     float charBaseAlpha = 1.0f, rubyBaseAlpha = 1.0f;
-    bool typeAll = true;     // everything visible (no typing in progress)
 
     CharEffect charFx, rubyFx;
     std::map<int, std::vector<float>> charColors;
@@ -236,10 +255,23 @@ public:
     std::string plainString() const;
     int visibleCount() const;
     bool isTyping() const;
-    double totalTypeTime() const;
+    void pushAll();
+    void resetType();
+    void setTypingSpeed(float speed);
+    void setTypingTimer(double ms);
+    /// Starts the sweep over the current glyphs (what print() does after laying out).
+    void startTyping();
+    static float typingRateFor(float seconds);
+    float typingRate() const;
+    /// Current position of the sweep (0..typeRange).
+    float typeValue() const;
+    /// Visibility factor 0..1 of a glyph under the typing sweep.
+    float glyphTypeAlpha(const Glyph &g) const;
+    /// ms after print() at which the glyph starts to show.
+    double glyphAppearMs(const Glyph &g) const;
     void update(double dtMs) override;
     void reflect(Reflector &r) override;
-    void afterDeserialize() override { dirty = true; }
+    void afterDeserialize() override;
     void construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) override;
     void emit(std::vector<DrawItem> &out);
 };

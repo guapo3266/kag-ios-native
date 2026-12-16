@@ -627,18 +627,144 @@ void TextObj::construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) {
 }
 
 void TextObj::print(const std::string &text, bool append) {
-    if (append) markup += text;
-    else markup = text;
+    // print("") changes nothing, like the reference engine.
+    if (text.empty()) return;
+    if (append && !markup.empty()) {
+        // Glyphs already printed keep their current alpha as their start, so the new
+        // sweep finishes them and types the appended text from slot 0 again.
+        if (dirty) layout();
+        std::vector<float> carry(static_cast<size_t>(glyphCount), 255.0f);
+        for (const auto &g : glyphs) {
+            if (g.ruby || g.order < 0 || g.order >= glyphCount) continue;
+            float a = 255.0f;
+            if (!typePushed) {
+                float v = typeValue();
+                if (typingThreshold >= 0 && typeRange != 0) {
+                    float th = static_cast<float>(typingThreshold);
+                    v = (typeRange - th) * v / typeRange + th;
+                }
+                a = std::min(g.typeStart + v, 255.0f);
+            }
+            carry[static_cast<size_t>(g.order)] = a;
+        }
+        typeCarry = std::move(carry);
+        typeBase = typeSlots;
+        markup += text;
+    } else {
+        markup = text;
+        typeCarry.clear();
+        typeBase = 0;
+    }
     dirty = true;
+    layout();
+    startTyping();
 }
 
 void TextObj::clear() {
     markup.clear();
     glyphs.clear();
     glyphCount = 0;
-    typing = false;
+    typeBegin = false;
+    typePushed = false;
+    typeActive = false;
     typeElapsed = 0;
+    typeDuration = 0;
+    typeRange = 0;
+    typeClock = 0;
+    typeBase = 0;
+    typeSlots = 0;
+    typeCarry.clear();
     dirty = true;
+}
+
+float TextObj::typingRateFor(float seconds) {
+    // Alpha units per frame for a 0..255 fade lasting `seconds` (setMin/MaxTypingTime).
+    return (0.016666668f / seconds) * 255.0f;
+}
+
+float TextObj::typingRate() const {
+    if (!(typingSpeed > 0)) return 0;
+    float rmin = typingRateFor(minTypingTime), rmax = typingRateFor(maxTypingTime);
+    float k = 1.0f - typingSpeed;
+    k *= k;
+    k *= k;
+    float rate = (rmin - rmax) * k + rmax;
+    return std::isfinite(rate) ? rate : 0.0f;
+}
+
+void TextObj::startTyping() {
+    typeBegin = true;
+    typePushed = false;
+    typeElapsed = 0;
+    typeClock = 0;
+    float range = 0;
+    for (const auto &g : glyphs) range = std::max(range, 255.0f - g.typeStart);
+    typeRange = range;
+    float rate = typingRate();
+    float t = rate != 0 ? 16.0f / rate * range : 0.0f;
+    // The engine truncates the duration to whole milliseconds here.
+    typeDuration = std::isfinite(t) && t >= 1.0f ? static_cast<float>(static_cast<uint32_t>(t)) : 0.0f;
+    typeActive = typeDuration != 0 && range != 0;
+}
+
+float TextObj::typeValue() const {
+    if (!(typeDuration > 0)) return typeRange;
+    double p = std::max(0.0, std::min(1.0, typeElapsed / typeDuration));
+    return static_cast<float>(typeRange * p);
+}
+
+float TextObj::glyphTypeAlpha(const Glyph &g) const {
+    float a = 255.0f;
+    float th = static_cast<float>(typingThreshold);
+    if (!typePushed) {
+        float v = typeValue();
+        if (typingThreshold >= 0 && typeRange != 0) v = (typeRange - th) * v / typeRange + th;
+        a = std::min(g.typeStart + v, 255.0f);
+    }
+    if (typingThreshold >= 0) return a >= th ? 1.0f : 0.0f;
+    return std::max(0.0f, std::min(1.0f, a / 255.0f));
+}
+
+double TextObj::glyphAppearMs(const Glyph &g) const {
+    if (typePushed || !(typeDuration > 0) || !(typeRange > 0)) return 0;
+    double need = -g.typeStart;
+    if (typingThreshold >= 0) {
+        double th = typingThreshold;
+        need = typeRange != th ? (th - g.typeStart - th) * typeRange / (typeRange - th) : 0.0;
+    }
+    need = std::max(0.0, std::min<double>(typeRange, need));
+    return need / typeRange * typeDuration;
+}
+
+void TextObj::pushAll() {
+    typePushed = true;
+    typeElapsed = std::max(0.0f, typeDuration);
+    // Like the engine, the sweep stays "running" until the next update notices the end.
+    if (typeDuration > 0) typeActive = true;
+}
+
+void TextObj::resetType() {
+    std::string text = markup;
+    clear();
+    if (!text.empty()) print(text, false);
+}
+
+void TextObj::setTypingSpeed(float speed) {
+    typingSpeed = speed;
+    float rate = typingRate();
+    float t = rate != 0 ? 16.0f / rate * typeRange : 0.0f;
+    if (!std::isfinite(t)) t = 0;
+    double ratio = typeDuration > 0 ? typeElapsed / typeDuration : 1.0;
+    typeDuration = t + 0.5f;
+    double e = t * ratio;
+    typeElapsed = e < 0 ? 0.0 : std::min<double>(typeDuration, e);
+    if (typeDuration > 0) typeActive = true;
+}
+
+void TextObj::setTypingTimer(double ms) {
+    double d = std::max(0.0f, typeDuration);
+    typeElapsed = ms < 0 ? 0.0 : std::min(d, ms);
+    if (typeDuration > 0) typeActive = true;
 }
 
 static bool parseColorValue(const std::string &v, float rgba[4]) {
@@ -706,6 +832,7 @@ void TextObj::layout() {
     float cx = 0, cy = 0;
     float color[4] = {fontR, fontG, fontB, fontA};
     bool custom = false;
+    int slot = 0;
     KinsokuRules &kin = vm->kinsoku();
     auto newline = [&]() {
         cx = 0;
@@ -714,7 +841,10 @@ void TextObj::layout() {
     for (size_t i = 0; i < tokens.size(); ++i) {
         const auto &t = tokens[i];
         switch (t.kind) {
-            case TextToken::NewLine: newline(); break;
+            case TextToken::NewLine:
+                newline();
+                ++slot;
+                break;
             case TextToken::Tag:
                 if (t.tagName == "COLOR" || t.tagName == "FONTCOLOR") {
                     custom = parseColorValue(t.tagValue, color);
@@ -760,6 +890,7 @@ void TextObj::layout() {
                 g.w = adv;
                 g.h = fontSize;
                 g.order = glyphCount++;
+                g.slot = slot++;
                 g.r = color[0];
                 g.g = color[1];
                 g.b = color[2];
@@ -781,6 +912,7 @@ void TextObj::layout() {
                 if (fieldW > 0 && cx > 0 && cx + width > fieldW + 0.01f) newline();
                 float startX = cx;
                 int firstOrder = glyphCount;
+                int firstSlot = slot;
                 for (size_t k = 0; k < base.size(); ++k) {
                     Glyph g;
                     g.ch = utf8Encode(base[k]);
@@ -789,6 +921,7 @@ void TextObj::layout() {
                     g.w = adv[k];
                     g.h = fontSize;
                     g.order = glyphCount++;
+                    g.slot = slot++;
                     g.r = color[0];
                     g.g = color[1];
                     g.b = color[2];
@@ -820,6 +953,7 @@ void TextObj::layout() {
                         g.h = rubyFontSize;
                         g.ruby = true;
                         g.order = firstOrder;
+                        g.slot = firstSlot;
                         g.r = rubyR;
                         g.g = rubyG;
                         g.b = rubyB;
@@ -844,6 +978,14 @@ void TextObj::layout() {
             }
         }
     }
+    typeSlots = slot;
+    for (auto &g : glyphs) {
+        if (g.order >= 0 && static_cast<size_t>(g.order) < typeCarry.size()) {
+            g.typeStart = typeCarry[static_cast<size_t>(g.order)];
+        } else {
+            g.typeStart = kTypingSlotAlpha * static_cast<float>(g.slot - typeBase);
+        }
+    }
     // Content size (used by hit tests and getSize)
     float w = 0, h = 0;
     for (const auto &g : glyphs) {
@@ -864,36 +1006,27 @@ std::string TextObj::plainString() const {
     return out;
 }
 
-double TextObj::totalTypeTime() const {
-    double total = static_cast<double>(glyphCount) * typingSpeed;
-    if (maxTypingTime > 0) total = std::min(total, static_cast<double>(maxTypingTime));
-    if (minTypingTime > 0) total = std::max(total, static_cast<double>(minTypingTime));
-    return total;
-}
-
 int TextObj::visibleCount() const {
-    if (typeAll || !typing) return typeAll ? glyphCount : 0;
-    double total = totalTypeTime();
-    if (total <= 0 || glyphCount == 0) return glyphCount;
-    double perChar = total / glyphCount;
-    int n = static_cast<int>(typeElapsed / perChar) + 1;
-    return std::min(glyphCount, std::max(0, n));
+    int n = 0;
+    for (const auto &g : glyphs) {
+        if (!g.ruby && glyphTypeAlpha(g) > 0) ++n;
+    }
+    return n;
 }
 
-bool TextObj::isTyping() const {
-    if (!typing || typeAll) return false;
-    double effect = std::max(charFx.enabled ? charFx.timeMs : 0.0, rubyFx.enabled ? rubyFx.timeMs : 0.0);
-    return typeElapsed < totalTypeTime() + effect;
-}
+bool TextObj::isTyping() const { return typeBegin && typeActive; }
 
 void TextObj::update(double dtMs) {
     Renderable::update(dtMs);
     if (dirty) layout();
-    if (typing && !typeAll) {
-        typeElapsed += dtMs;
-        if (!isTyping()) {
-            typing = false;
-            typeAll = true;
+    if (typeBegin) {
+        typeClock += dtMs;
+        if (typeActive) {
+            typeElapsed += dtMs;
+            if (typeElapsed >= typeDuration) {
+                typeElapsed = std::max(0.0f, typeDuration);
+                typeActive = false;
+            }
         }
     }
 }
@@ -930,27 +1063,75 @@ void TextObj::reflect(Reflector &r) {
     r.num("typingSpeed", typingSpeed);
     r.num("minTypingTime", minTypingTime);
     r.num("maxTypingTime", maxTypingTime);
-    r.flag("typeAll", typeAll);
+    // Saves written before the reference typing model have no marker.
+    int model = r.reading() ? 0 : 2;
+    r.integer("typingModel", model);
+    if (r.reading()) typingLegacy = model < 2;
+    r.integer("typingThreshold", typingThreshold);
+    r.flag("typeBegin", typeBegin);
+    r.flag("typePushed", typePushed);
+    r.flag("typeActive", typeActive);
+    r.dbl("typeElapsed", typeElapsed);
+    r.num("typeDuration", typeDuration);
+    r.num("typeRange", typeRange);
+    r.dbl("typeClock", typeClock);
+    r.integer("typeBase", typeBase);
+    std::string carry;
+    for (size_t i = 0; i < typeCarry.size(); ++i) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, i ? ",%.3f" : "%.3f", typeCarry[i]);
+        carry += buf;
+    }
+    r.str("typeCarry", carry);
+    if (r.reading()) {
+        typeCarry.clear();
+        const char *p = carry.c_str();
+        while (*p) {
+            char *end = nullptr;
+            float f = std::strtof(p, &end);
+            if (end == p) break;
+            typeCarry.push_back(f);
+            p = *end == ',' ? end + 1 : end;
+        }
+    }
+}
+
+void TextObj::afterDeserialize() {
+    dirty = true;
+    if (!typingLegacy) return;
+    // Older saves stored 0 for unset typing times and 40 (ms per character) as the speed;
+    // their text was fully shown, so keep it that way.
+    typingLegacy = false;
+    if (!(minTypingTime > 0)) minTypingTime = 0.02f;
+    if (!(maxTypingTime > 0)) maxTypingTime = 0.8f;
+    if (typingSpeed == 40.0f) typingSpeed = 0.29511747f;
+    typePushed = true;
+    typeBegin = false;
+    typeActive = false;
+    typeElapsed = 0;
+    typeDuration = 0;
+    typeRange = 0;
+    typeClock = 0;
+    typeBase = 0;
+    typeCarry.clear();
 }
 
 void TextObj::emit(std::vector<DrawItem> &out) {
     if (dirty) layout();
-    int visible = visibleCount();
     std::string font = vm ? vm->resolveFont(fontName) : fontName;
     std::string rfont = vm ? vm->resolveFont(rubyFontName.empty() ? fontName : rubyFontName) : font;
-    double total = totalTypeTime();
-    double perChar = glyphCount > 0 && total > 0 ? total / glyphCount : 0;
     DrawItem base;
     fillTransform(base);
     base.kind = DrawItem::Glyph;
     uint32_t sub = 1;
     for (const auto &g : glyphs) {
-        if (g.order >= visible) continue;
+        float shown = glyphTypeAlpha(g);
+        if (shown <= 0) continue;
         const CharEffect &fxc = g.ruby ? rubyFx : charFx;
         float p = 1;
-        if (fxc.enabled && typing && !typeAll && fxc.timeMs > 0) {
-            double start = g.order * perChar;
-            p = static_cast<float>(std::max(0.0, std::min(1.0, (typeElapsed - start) / fxc.timeMs)));
+        if (fxc.enabled && !typePushed && fxc.timeMs > 0) {
+            double start = glyphAppearMs(g);
+            p = static_cast<float>(std::max(0.0, std::min(1.0, (typeClock - start) / fxc.timeMs)));
             p = easeAccel(p, fxc.accel);
         }
         DrawItem item = base;
@@ -976,7 +1157,7 @@ void TextObj::emit(std::vector<DrawItem> &out) {
         item.r = base.r * g.r;
         item.g = base.g * g.g;
         item.b = base.b * g.b;
-        item.a = base.a * g.a * (fxc.enabled ? lerp(fxc.fromAlpha, 1.0f, p) : 1.0f);
+        item.a = base.a * g.a * shown * (fxc.enabled ? lerp(fxc.fromAlpha, 1.0f, p) : 1.0f);
         if (shadow) {
             DrawItem s = item;
             s.shadow = true;

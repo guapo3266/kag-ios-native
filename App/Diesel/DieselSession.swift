@@ -253,6 +253,9 @@ final class DieselSession: ObservableObject {
         var tempURL = temp
         try? tempURL.setResourceValues(excluded)
 
+        // Audio session and Audio Units warm up in the background while DieselCore boots, so the
+        // first sound does not stall a frame (effect shaders warm up on the first frame).
+        audio.prewarm()
         let engine = DSLEngine(archive: archive, host: host)
         do {
             try engine.boot(withSaveRoot: saves.path, tempRoot: temp.path)
@@ -275,9 +278,10 @@ final class DieselSession: ObservableObject {
         }
         scene.resetClock()
         pollEngine()
-        if !UserDefaults.standard.bool(forKey: "DieselMenuHintShown") {
-            UserDefaults.standard.set(true, forKey: "DieselMenuHintShown")
-            showToast("Desliza con dos dedos para el historial. Baja rápido con ambos para abrir el menú.")
+        // New key: the gestures changed, so players who saw the previous hint get this one once.
+        if !UserDefaults.standard.bool(forKey: "DieselGestureHintShown2") {
+            UserDefaults.standard.set(true, forKey: "DieselGestureHintShown2")
+            showToast("Arrastra con dos dedos para el historial. Para abrir el menú, desliza un dedo hacia abajo desde el borde superior.")
         }
     }
 

@@ -217,6 +217,7 @@ private:
 class TableReader : public Reflector {
 public:
     TableReader(HSQUIRRELVM vm, SQInteger index) : v(vm), idx(index) {}
+    bool reading() const override { return true; }
     bool fetch(const char *name) {
         sq_pushstring(v, name, -1);
         if (SQ_FAILED(sq_rawget(v, idx))) return false;

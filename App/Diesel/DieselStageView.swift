@@ -34,15 +34,28 @@ final class DieselTextureCache {
     }
     private var stamps: [String: FileStamp] = [:]
     private var cache: [String: (image: Image, cost: Int, lastUse: Int)] = [:]
-    private var pending: Set<String> = []
-    private var generation = 0
+    /// A decode running on `queue`. The worker sets `cgImage` before leaving `group`, so the main
+    /// thread may read it after `group.wait()` or in the completion the worker posts afterwards.
+    private final class Decode {
+        let entry: DSLPakEntry
+        let group = DispatchGroup()
+        var cgImage: CGImage?
+
+        init(entry: DSLPakEntry) {
+            self.entry = entry
+        }
+    }
+    /// Background decodes in flight, by key (removeAll() drops them; late results are ignored).
+    private var pending: [String: Decode] = [:]
     private var failed: Set<String> = []
     private var totalCost = 0
     private var frame = 0
     private let queue = DispatchQueue(label: "diesel.textures", qos: .userInitiated, attributes: .concurrent)
     var budget = 192 << 20
-    /// Payloads up to this size decode synchronously (no blank frame); bigger ones in background.
+    /// Urgent requests for payloads up to this size decode synchronously (no blank frame); bigger
+    /// ones, and every non-urgent request, decode in the background.
     var syncLimit = 1_500_000
+    /// Main-thread decoding only (synchronous decodes and waits for a running background decode).
     var decodeSeconds = 0.0
     var decodeCount = 0
 
@@ -63,13 +76,13 @@ final class DieselTextureCache {
         return CGImageSourceCreateImageAtIndex(source, 0, options)
     }
 
-    private func makeImage(_ cgImage: CGImage, entry: DSLPakEntry) -> Image {
+    private func makeImage(_ cgImage: CGImage, entry: DSLPakEntry, texture preloaded: SKTexture? = nil) -> Image {
         let pixel = CGSize(width: cgImage.width, height: cgImage.height)
         var crop = CGRect(origin: .zero, size: pixel)
         if entry.origW > 0, entry.origH > 0, entry.cropW > 0, entry.cropH > 0 {
             crop = CGRect(x: entry.cropX, y: entry.cropY, width: entry.cropW, height: entry.cropH)
         }
-        let texture = SKTexture(cgImage: cgImage)
+        let texture = preloaded ?? SKTexture(cgImage: cgImage)
         texture.filteringMode = .linear
         var image = Image(texture: texture, crop: crop, pixelSize: pixel)
         if entry.origW > 0, entry.origH > 0 {
@@ -94,7 +107,11 @@ final class DieselTextureCache {
     }
 
     /// The image for an archive key or sandboxed file:// URL, or nil while decoding (or missing).
-    func image(_ key: String) -> Image? {
+    /// `urgent`: the caller draws it this frame and a blank would be visible, so payloads up to
+    /// `syncLimit` are decoded on the spot (or the decode already running is awaited). Otherwise
+    /// (nearly invisible items) the decode and the GPU upload run in the background and the image
+    /// is returned a frame or two later, without blocking the main thread.
+    func image(_ key: String, urgent: Bool = true) -> Image? {
         if key.hasPrefix("file://") {
             guard let stamp = FileStamp(String(key.dropFirst(7))) else {
                 invalidate(key)
@@ -126,12 +143,21 @@ final class DieselTextureCache {
             store(key, image)
             return image
         }
-        if failed.contains(key) || pending.contains(key) { return nil }
+        if failed.contains(key) { return nil }
+        if let running = pending[key] {
+            guard urgent, running.entry.length <= UInt64(syncLimit) else { return nil }
+            // Needed now: wait for the decode already in flight rather than decoding it twice.
+            let begin = CACurrentMediaTime()
+            running.group.wait()
+            decodeSeconds += CACurrentMediaTime() - begin
+            decodeCount += 1
+            return publish(key, running, texture: nil)
+        }
         guard let entry = archive.entry(forPath: key) else {
             failed.insert(key)
             return nil
         }
-        if entry.length <= UInt64(syncLimit) {
+        if urgent && entry.length <= UInt64(syncLimit) {
             let begin = CACurrentMediaTime()
             guard let data = archive.data(for: entry), let cgImage = DieselTextureCache.decode(data) else {
                 failed.insert(key)
@@ -143,22 +169,55 @@ final class DieselTextureCache {
             store(key, image)
             return image
         }
-        pending.insert(key)
+        decodeInBackground(key, entry: entry)
+        return nil
+    }
+
+    /// True while `key` is being decoded in the background (it will be available shortly).
+    func isPending(_ key: String) -> Bool {
+        pending[key] != nil
+    }
+
+    /// Reads and decodes off the main thread, then lets SpriteKit upload the bitmap (also off the
+    /// main thread, `SKTexture.preload`) before publishing it, so the first draw does not stall.
+    private func decodeInBackground(_ key: String, entry: DSLPakEntry) {
+        let decode = Decode(entry: entry)
+        pending[key] = decode
         let archive = self.archive
-        let requestGeneration = generation
+        decode.group.enter()
         queue.async { [weak self] in
-            let cgImage = archive.data(for: entry).flatMap(DieselTextureCache.decode)
+            decode.cgImage = archive.data(for: entry).flatMap(DieselTextureCache.decode)
+            decode.group.leave()
             DispatchQueue.main.async {
-                guard let self, self.generation == requestGeneration else { return }
-                self.pending.remove(key)
-                if let cgImage = cgImage {
-                    self.store(key, self.makeImage(cgImage, entry: entry))
-                } else {
-                    self.failed.insert(key)
+                // Superseded (removeAll, or an urgent request already published it): drop.
+                guard let self, self.pending[key] === decode else { return }
+                guard let cgImage = decode.cgImage else {
+                    self.publish(key, decode, texture: nil)  // records the failure
+                    return
+                }
+                let texture = SKTexture(cgImage: cgImage)
+                texture.preload { [weak self] in
+                    DispatchQueue.main.async {
+                        self?.publish(key, decode, texture: texture)
+                    }
                 }
             }
         }
-        return nil
+    }
+
+    /// Main thread: caches a finished background decode once. Returns the cached image, or nil
+    /// if the decode failed.
+    @discardableResult
+    private func publish(_ key: String, _ decode: Decode, texture: SKTexture?) -> Image? {
+        guard pending[key] === decode else { return cache[key]?.image }
+        pending.removeValue(forKey: key)
+        guard let cgImage = decode.cgImage else {
+            failed.insert(key)
+            return nil
+        }
+        let image = makeImage(cgImage, entry: decode.entry, texture: texture)
+        store(key, image)
+        return image
     }
 
     func invalidate(_ key: String) {
@@ -174,8 +233,7 @@ final class DieselTextureCache {
     }
 
     func removeAll() {
-        generation &+= 1
-        pending.removeAll()
+        pending.removeAll()  // completions of these decodes no longer match and are dropped
         stamps.removeAll()
         cache.removeAll()
         failed.removeAll()
@@ -319,20 +377,56 @@ final class DieselShaderCache {
         let key = Inputs(rule: rule.map { ObjectIdentifier($0) }, mask: mask.map { ObjectIdentifier($0) },
                          map: map.map { ObjectIdentifier($0) })
         if let shader = shaders[key] { return shader }
-        let shader = SKShader(source: Self.source(rule: rule != nil, mask: mask != nil, map: map != nil))
-        var uniforms: [SKUniform] = []
-        if let rule = rule { uniforms.append(SKUniform(name: "u_rule", texture: rule)) }
-        if let mask = mask { uniforms.append(SKUniform(name: "u_mask", texture: mask)) }
-        if let map { uniforms.append(SKUniform(name: "u_displacement", texture: map)) }
-        shader.uniforms = uniforms
-        shader.attributes = DieselShaderCache.attributeNames.map { SKAttribute(name: $0, type: .vectorFloat4) }
+        let shader = Self.makeShader(rule: rule, mask: mask, map: map)
         if shaders.count >= 64, let victim = shaders.keys.first { shaders.removeValue(forKey: victim) }
         shaders[key] = shader
         return shader
     }
 
+    private static func makeShader(rule: SKTexture?, mask: SKTexture?, map: SKTexture?) -> SKShader {
+        let shader = SKShader(source: source(rule: rule != nil, mask: mask != nil, map: map != nil))
+        var uniforms: [SKUniform] = []
+        if let rule = rule { uniforms.append(SKUniform(name: "u_rule", texture: rule)) }
+        if let mask = mask { uniforms.append(SKUniform(name: "u_mask", texture: mask)) }
+        if let map { uniforms.append(SKUniform(name: "u_displacement", texture: map)) }
+        shader.uniforms = uniforms
+        shader.attributes = attributeNames.map { SKAttribute(name: $0, type: .vectorFloat4) }
+        return shader
+    }
+
     func removeAll() {
         shaders.removeAll()
+    }
+
+    // MARK: Warm-up
+
+    /// Program variants (rule, mask, map textures present) compiled at session start: the plain
+    /// effects shader, each texture effect alone and the masked rule transition. Rarer
+    /// combinations still compile the first time they are drawn.
+    private static let warmVariants: [(rule: Bool, mask: Bool, map: Bool)] = [
+        (false, false, false), (true, false, false), (false, true, false), (false, false, true), (true, true, false),
+    ]
+
+    /// One invisible 1x1 sprite per common variant (a_tint = 0, so the shader writes transparent
+    /// black). SpriteKit compiles an SKShader (GLSL -> Metal library -> pipeline) synchronously on
+    /// the main thread the first time it is drawn; drawing these once at session start does that
+    /// work up front. They do not use the cache above: its keys are the real effect textures.
+    static func warmUpNodes() -> [SKSpriteNode] {
+        let pixel = SKTexture(data: Data([255, 255, 255, 255]), size: CGSize(width: 1, height: 1))
+        return warmVariants.map { variant in
+            let node = SKSpriteNode(texture: pixel, size: CGSize(width: 1, height: 1))
+            node.anchorPoint = .zero
+            node.position = .zero
+            node.blendMode = .alpha
+            node.shader = makeShader(rule: variant.rule ? pixel : nil, mask: variant.mask ? pixel : nil,
+                                     map: variant.map ? pixel : nil)
+            for name in attributeNames {
+                let unitRect = name == "a_rect" || name == "a_content" || name == "a_mapRect"
+                let value = unitRect ? SIMD4<Float>(0, 0, 1, 1) : SIMD4<Float>(0, 0, 0, 0)
+                node.setValue(SKAttributeValue(vectorFloat4: value), forAttribute: name)
+            }
+            return node
+        }
     }
 }
 
@@ -365,6 +459,8 @@ final class DieselRenderer {
     private var activeScreens: Set<UInt32> = []
     private var frame = 0
     private var warned: Set<String> = []
+    private var shadersWarmed = false
+    private var warmUpRoot: SKNode?
     weak var view: SKView?
     var log: ((String) -> Void)?
     private(set) var lastNodeCount = 0
@@ -417,17 +513,31 @@ final class DieselRenderer {
         return colorFx.contains { DieselRenderer.fx(item, $0) != 0 }
     }
 
+    /// Nearly invisible items (the first frames of an alpha fade-in or of a rule transition) may
+    /// wait a frame or two for a background decode instead of blocking the main thread; clearly
+    /// visible ones decode synchronously so they never pop in late.
+    private static func canWaitForTextures(_ item: DSLDrawItem) -> Bool {
+        item.a < 0.1 || (item.rule >= 0 && item.ruleProgress < 0.1)
+    }
+
+    /// Returns false while the rule or mask image is still decoding in the background: drawing
+    /// the sprite without it would flash it fully visible, so the caller hides it for that frame.
     private func applyShader(_ node: SKSpriteNode, item: DSLDrawItem, unitRect: CGRect, texturePixels: CGSize,
-                             content: CGRect, srcSize: CGSize, engine: DSLEngine) {
+                             content: CGRect, srcSize: CGSize, engine: DSLEngine) -> Bool {
+        let urgent = !Self.canWaitForTextures(item)
         let ruleKey = item.rule >= 0 ? engine.string(at: item.rule) : ""
         let maskKey = item.mask >= 0 ? engine.string(at: item.mask) : ""
-        let rule = ruleKey.isEmpty || item.ruleProgress >= 1 ? nil : textures.image(ruleKey)?.texture
-        let mask = maskKey.isEmpty ? nil : textures.image(maskKey)?.texture
+        let rule = ruleKey.isEmpty || item.ruleProgress >= 1 ? nil : textures.image(ruleKey, urgent: urgent)?.texture
+        let mask = maskKey.isEmpty ? nil : textures.image(maskKey, urgent: urgent)?.texture
+        if (rule == nil && !ruleKey.isEmpty && item.ruleProgress < 1 && textures.isPending(ruleKey))
+            || (mask == nil && !maskKey.isEmpty && textures.isPending(maskKey)) {
+            return false
+        }
         let map = item.displacementMap >= 0 && Self.fx(item, .displacement) != 0
-            ? textures.image(engine.string(at: item.displacementMap)) : nil
+            ? textures.image(engine.string(at: item.displacementMap), urgent: urgent) : nil
         guard map != nil || needsShader(item, hasRule: rule != nil, hasMask: mask != nil) else {
             node.shader = nil
-            return
+            return true
         }
         node.shader = shaders.shader(rule: rule, mask: mask, map: map?.texture)
         let f = { (i: DSLFx) in DieselRenderer.fx(item, i) }
@@ -459,9 +569,34 @@ final class DieselRenderer {
         for (name, value) in values {
             node.setValue(SKAttributeValue(vectorFloat4: value), forAttribute: name)
         }
+        return true
     }
 
     private static func layerZ(_ index: Int) -> CGFloat { CGFloat(index) * 0.01 }
+
+    /// Session start (first frame): compiles the common effect-shader variants before gameplay
+    /// needs them, so the first rule / mask / map effect does not stall the main thread mid-game.
+    /// SpriteKit offers no asynchronous shader compilation, so this is done once while the game is
+    /// still booting: the warm-up sprites are rendered offscreen right away (the pipelines used by
+    /// groups and captures) and stay in the scene for this frame (the on-screen pipelines). The
+    /// next frame removes them. Variants not warmed here still compile on first use, as before.
+    private func warmUpShaders(view: SKView?) {
+        if let root = warmUpRoot {
+            root.removeFromParent()
+            warmUpRoot = nil
+            return
+        }
+        guard !shadersWarmed, let view else { return }
+        shadersWarmed = true
+        let root = SKNode()
+        root.zPosition = -1  // below the display list (and transparent anyway)
+        for node in DieselShaderCache.warmUpNodes() { root.addChild(node) }
+        let begin = CACurrentMediaTime()
+        _ = view.texture(from: root)
+        PerformanceMonitor.shared.addStartup("precompilar shaders", seconds: CACurrentMediaTime() - begin)
+        scene.addChild(root)
+        warmUpRoot = root
+    }
 
     private func captureCanvas(view: SKView?, before index: UInt32? = nil) -> SKTexture? {
         guard let view = view ?? self.view else { return nil }
@@ -539,6 +674,7 @@ final class DieselRenderer {
         frame += 1
         textures.beginFrame()
         glyphs.beginFrame()
+        warmUpShaders(view: view ?? self.view)
         var count = 0
         guard let items = engine.drawItems(withCount: &count), count > 0 else {
             activeScreens.removeAll()
@@ -637,7 +773,9 @@ final class DieselRenderer {
                     let crop = CGRect(x: 0, y: 0, width: CGFloat(item.srcW), height: CGFloat(item.srcH))
                     base = snapshot.map { DieselTextureCache.Image(texture: $0, crop: crop, pixelSize: $0.size()) }
                 } else {
-                    base = item.texture >= 0 ? textures.image(engine.string(at: item.texture)) : nil
+                    // Not urgent while nearly invisible: decoded off the main thread, hidden meanwhile.
+                    base = item.texture >= 0
+                        ? textures.image(engine.string(at: item.texture), urgent: !Self.canWaitForTextures(item)) : nil
                 }
                 guard let image = base else {
                     node.texture = nil
@@ -675,8 +813,11 @@ final class DieselRenderer {
                 let tinted = item.r != 1 || item.g != 1 || item.b != 1
                 let content = CGRect(x: (visible.minX - src.minX) / src.width, y: 1 - (visible.maxY - src.minY) / src.height,
                                      width: visible.width / src.width, height: visible.height / src.height)
-                applyShader(node, item: item, unitRect: unit, texturePixels: image.pixelSize,
-                            content: content, srcSize: visible.size, engine: engine)
+                guard applyShader(node, item: item, unitRect: unit, texturePixels: image.pixelSize,
+                                  content: content, srcSize: visible.size, engine: engine) else {
+                    node.isHidden = true  // rule / mask still decoding: shown once it is ready
+                    continue
+                }
                 if node.shader != nil {
                     node.colorBlendFactor = 0
                     node.alpha = 1
@@ -714,6 +855,8 @@ final class DieselRenderer {
     func removeAll() {
         activeScreens.removeAll()
         warned.removeAll()
+        warmUpRoot?.removeFromParent()
+        warmUpRoot = nil
         lastNodeCount = 0
         for state in nodes.values { state.node.removeFromParent() }
         nodes.removeAll()
@@ -752,8 +895,9 @@ final class DieselScene: SKScene {
     }
 }
 
-/// SKView that turns UIKit touches into DieselCore touches (canvas coordinates) and recognises
-/// the two-finger tap (right click) and the downward swipe that opens the native menu.
+/// SKView that turns UIKit touches into DieselCore touches (canvas coordinates). DieselCore
+/// recognises the gestures: tap = click, two-finger tap = right click, two-finger vertical drag =
+/// wheel, one-finger swipe down from the top edge = native menu (submitTouches returns true).
 final class DieselSKView: SKView {
     weak var session: DieselSession?
 

@@ -12,7 +12,32 @@ enum Fixtures {
     static var appDirectory: URL { root.appendingPathComponent("fixtures/demo-game/resources/app", isDirectory: true) }
     static var dataDirectory: URL { appDirectory.appendingPathComponent("data", isDirectory: true) }
     static var patchZip: URL { root.appendingPathComponent("fixtures/demo-spanish-patch.zip") }
-    static var referenceConfig: URL { root.appendingPathComponent("reference-engine/Config.tjs") }
+
+    /// Synthetic, original `Config.tjs` authored for the tests (no third-party text). It mixes
+    /// the syntax the parser must cope with: free-form header lines that are not settings,
+    /// `;key = value;` settings, quoted values, trailing `//` comments and arithmetic values.
+    static let syntheticConfig = """
+    // Synthetic configuration used by KAGCoreTests.
+    // Only lines that start with ';' are settings; everything else is ignored.
+
+    [Screen]
+    ;scWidth = 1600;
+    ;scHeight = 900; // logical canvas height
+    ;ScreenRatio = fix;
+
+    [Text]
+    ;defaultFontSize = 27; // base size the macros scale against
+    ;userFace = "Test Serif, Test Sans";
+    ;chSpeed = 25;
+
+    [Message window]
+    ;mw = 960-32;
+    ;mh = 640-32;
+
+    [System]
+    ;System.title = Synthetic Test Game;
+    ;maxBackLogNum = 120;
+    """
 
     static func demoAssets(withPatch: Bool = false) throws -> DirectoryAssetProvider {
         let overlays = withPatch ? [try ZipArchive(url: patchZip)] : []

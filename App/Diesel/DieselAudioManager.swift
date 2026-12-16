@@ -6,11 +6,21 @@ import Foundation
 /// stb_vorbis (DSLVorbisDecoder) in small chunks, honouring LOOPSTART/LOOPLENGTH; AAC/MP3/WAV go
 /// through AVAudioFile. Volumes arrive already resolved by DieselCore (fades, type and group
 /// volumes, master volume); this layer only reports position, end of playback and RMS level.
+///
+/// Everything here runs on the main thread except the blocking work done on `loadQueue`:
+/// reading a payload from the archive, opening the decoder / AVAudioFile, creating the voice's
+/// nodes, `.preload` reads and the audio session warm-up. Results come back on the main queue.
 final class DieselAudioManager {
     private let archive: DSLArchive
     private let engine = AVAudioEngine()
     private var voices: [UInt32: Voice] = [:]
     private var pendingPaths: [UInt32: String] = [:]
+    /// Voices being opened on `loadQueue`, with the commands received for them meanwhile.
+    private var loading: [UInt32: Loading] = [:]
+    private let loadQueue = DispatchQueue(label: "diesel.audio.load", qos: .userInitiated)
+    /// The engine of the last update(), to report a voice as soon as its background open finishes.
+    private weak var reportTarget: DSLEngine?
+    private var warmGeneration = 0
     private var engineReady = false
     private var observers: [NSObjectProtocol] = []
     private var inBackground = false
@@ -20,6 +30,8 @@ final class DieselAudioManager {
     var onNeedsResume: (() -> Void)?
     private let cacheFolder: URL
     private var preloaded: [String: Data] = [:]
+    private var preloading: Set<String> = []
+    private var preloadGeneration = 0
     private var failedPlays: Set<UInt32> = []
 
     /// Native "Silencio" switch from the Diesel menu.
@@ -33,6 +45,13 @@ final class DieselAudioManager {
     private enum Source {
         case vorbis(DSLVorbisDecoder)
         case file(AVAudioFile)
+    }
+
+    /// A voice whose file is being opened in the background. Commands for it (play, seek, pause,
+    /// resume, stop) are kept in order and replayed once it is ready; unload, a new load of the
+    /// same id or shutdown() cancel it.
+    private final class Loading {
+        var commands: [DSLMediaCommand] = []
     }
 
     private final class Voice {
@@ -181,6 +200,25 @@ final class DieselAudioManager {
         return engineReady
     }
 
+    /// Session start: loads the effect Audio Units and activates the audio session in the
+    /// background, then starts the engine on the main thread while the game is still booting, so
+    /// the first sound of the game does not pay for any of it in the middle of a frame.
+    func prewarm() {
+        warmGeneration &+= 1
+        let generation = warmGeneration
+        loadQueue.async { [weak self] in
+            // The first instance of each Audio Unit type is the slow one; later voices reuse it.
+            _ = (AVAudioUnitVarispeed(), AVAudioUnitDelay(), AVAudioUnitReverb())
+            let session = AVAudioSession.sharedInstance()
+            if session.category != .playback { try? session.setCategory(.playback, mode: .default) }
+            try? session.setActive(true)
+            DispatchQueue.main.async {
+                guard let self, self.warmGeneration == generation else { return }  // shut down meanwhile
+                _ = self.ensureEngine()
+            }
+        }
+    }
+
     private func suspendPlayback() {
         // Hardware changes invalidate scheduled buffers. Restore the last completed
         // chunk, never the decoder's read-ahead position or a stale callback.
@@ -231,9 +269,35 @@ final class DieselAudioManager {
     // MARK: commands
 
     func handle(_ command: DSLMediaCommand) {
+        let id = command.mediaId
         switch command.op {
         case .load:
-            load(id: command.mediaId, path: command.path)
+            load(id: id, path: command.path)
+        case .unload:
+            unload(id: id)
+        case .preload:
+            preload(path: command.path)
+        default:
+            // play and seek need the opened source: open it off the main thread first.
+            if command.op == .play || command.op == .seek, voices[id] == nil, loading[id] == nil,
+               let path = pendingPaths[id] {
+                if archive.entry(forPath: path) != nil {
+                    beginLoading(id: id, path: path)
+                } else {
+                    pendingPaths.removeValue(forKey: id)  // missing file: fails right away, as before
+                }
+            }
+            if let pending = loading[id] {
+                pending.commands.append(command)  // replayed in order once the voice is ready
+            } else {
+                apply(command)
+            }
+        }
+    }
+
+    /// Runs a voice command once the voice is open (or known to be unavailable).
+    private func apply(_ command: DSLMediaCommand) {
+        switch command.op {
         case .play:
             play(id: command.mediaId)
         case .stop:
@@ -249,7 +313,7 @@ final class DieselAudioManager {
                 voice.needsStart = true
             }
         case .seek:
-            if let voice = materialize(id: command.mediaId) {
+            if let voice = voices[command.mediaId] {
                 let requested = command.valueMs / 1000 * voice.format.sampleRate
                 guard requested.isFinite else { break }
                 let frame = Int64(min(Double(voice.totalFrames), max(0, requested.rounded())))
@@ -261,39 +325,112 @@ final class DieselAudioManager {
                 if wasPlaying { start(voice) }
                 voice.paused = wasPaused
             }
-        case .unload:
-            unload(id: command.mediaId)
-        case .preload:
-            if preloaded[command.path] == nil, let data = archive.data(forPath: command.path), data.count < 4 << 20 {
-                preloaded[command.path] = data
-            }
-        @unknown default:
+        default:
             break
         }
     }
 
-    private func source(for path: String) -> (Source, AVAudioFormat)? {
-        guard let entry = archive.entry(forPath: path) else { return nil }
-        let data = preloaded[path] ?? archive.data(for: entry)
-        guard let data = data else { return nil }
+    /// Background (`loadQueue`): reads the payload, opens the decoder or AVAudioFile and creates
+    /// the voice's nodes. Attaching them to the engine is left to the main thread.
+    private static func openVoice(id: UInt32, path: String, archive: DSLArchive, cacheFolder: URL,
+                                  preloaded: Data?) -> Voice? {
+        guard let entry = archive.entry(forPath: path),
+              let data = preloaded ?? archive.data(for: entry) else { return nil }
+        let source: Source
+        let format: AVAudioFormat
         if entry.realFormat == "ogg" || data.prefix(4) == Data("OggS".utf8) {
             guard let decoder = DSLVorbisDecoder(data: data), decoder.channels > 0,
-                  let format = AVAudioFormat(standardFormatWithSampleRate: decoder.sampleRate,
-                                             channels: AVAudioChannelCount(min(decoder.channels, 2))) else { return nil }
-            return (.vorbis(decoder), format)
+                  let vorbisFormat = AVAudioFormat(standardFormatWithSampleRate: decoder.sampleRate,
+                                                   channels: AVAudioChannelCount(min(decoder.channels, 2))) else { return nil }
+            _ = decoder.totalFrames  // computed lazily by scanning to the last Ogg page: do it here
+            source = .vorbis(decoder)
+            format = vorbisFormat
+        } else {
+            // AVAudioFile needs a URL: payloads are copied once into Caches.
+            let name = entry.key.replacingOccurrences(of: "/", with: "_")
+            let url = cacheFolder.appendingPathComponent("\(archive.fileSize)_\(name)")
+            if !FileManager.default.fileExists(atPath: url.path) {
+                do {
+                    try data.write(to: url, options: .atomic)
+                } catch {
+                    return nil
+                }
+            }
+            guard let file = try? AVAudioFile(forReading: url) else { return nil }
+            source = .file(file)
+            format = file.processingFormat
         }
-        // AVAudioFile needs a URL: payloads are copied once into Caches.
-        let name = entry.key.replacingOccurrences(of: "/", with: "_")
-        let url = cacheFolder.appendingPathComponent("\(archive.fileSize)_\(name)")
-        if !FileManager.default.fileExists(atPath: url.path) {
-            do {
-                try data.write(to: url, options: .atomic)
-            } catch {
-                return nil
+        let voice = Voice(id: id, path: path, source: source, format: format)
+        voice.delay.bypass = true
+        voice.reverb.bypass = true
+        return voice
+    }
+
+    /// Opens `path` on `loadQueue`; back on the main thread the voice is attached and the commands
+    /// received meanwhile are replayed in order. Until then DieselCore keeps its own state for the
+    /// sound (playing, position 0) and no report is sent for it.
+    private func beginLoading(id: UInt32, path: String) {
+        let token = Loading()
+        loading[id] = token
+        let archive = self.archive
+        let cacheFolder = self.cacheFolder
+        let preloadedData = preloaded[path]
+        loadQueue.async { [weak self] in
+            let voice = DieselAudioManager.openVoice(id: id, path: path, archive: archive,
+                                                     cacheFolder: cacheFolder, preloaded: preloadedData)
+            DispatchQueue.main.async {
+                // Unloaded, loaded again or shut down meanwhile: drop the result.
+                guard let self, self.loading[id] === token else { return }
+                self.loading.removeValue(forKey: id)
+                if let voice {
+                    self.attachVoice(voice)
+                } else {
+                    self.pendingPaths.removeValue(forKey: id)  // a replayed play reports "finished"
+                }
+                for command in token.commands { self.apply(command) }
+                // Duration and state reach DieselCore before its next tick, as with a synchronous open.
+                if let dsl = self.reportTarget, let ready = self.voices[id], ready.playing || ready.finished {
+                    self.report(ready, to: dsl)
+                }
             }
         }
-        guard let file = try? AVAudioFile(forReading: url) else { return nil }
-        return (.file(file), file.processingFormat)
+    }
+
+    private func attachVoice(_ voice: Voice) {
+        let format = voice.format
+        engine.attach(voice.player)
+        engine.attach(voice.varispeed)
+        engine.attach(voice.delay)
+        engine.attach(voice.reverb)
+        engine.connect(voice.player, to: voice.varispeed, format: format)
+        engine.connect(voice.varispeed, to: voice.delay, format: format)
+        engine.connect(voice.delay, to: voice.reverb, format: format)
+        engine.connect(voice.reverb, to: engine.mainMixerNode, format: format)
+        voices[voice.id] = voice
+    }
+
+    /// `.preload` keeps small payloads in memory for a quick first play. The read happens on
+    /// `loadQueue`, so a burst of preloads never stalls a frame.
+    private func preload(path: String) {
+        guard preloaded[path] == nil, !preloading.contains(path) else { return }
+        preloading.insert(path)
+        let archive = self.archive
+        let generation = preloadGeneration
+        loadQueue.async { [weak self] in
+            let data = DieselAudioManager.preloadData(path: path, archive: archive)
+            DispatchQueue.main.async {
+                guard let self, self.preloadGeneration == generation else { return }  // purged meanwhile
+                self.preloading.remove(path)
+                if let data { self.preloaded[path] = data }
+            }
+        }
+    }
+
+    private static func preloadData(path: String, archive: DSLArchive) -> Data? {
+        let limit = 4 << 20
+        guard let entry = archive.entry(forPath: path), entry.length < UInt64(limit),
+              let data = archive.data(for: entry), data.count < limit else { return nil }
+        return data
     }
 
     private func load(id: UInt32, path: String) {
@@ -303,27 +440,9 @@ final class DieselAudioManager {
         pendingPaths[id] = path
     }
 
-    private func materialize(id: UInt32) -> Voice? {
-        if let existing = voices[id] { return existing }
-        guard let path = pendingPaths[id], let loaded = source(for: path) else { return nil }
-        let format = loaded.1
-        let voice = Voice(id: id, path: path, source: loaded.0, format: format)
-        engine.attach(voice.player)
-        engine.attach(voice.varispeed)
-        engine.attach(voice.delay)
-        engine.attach(voice.reverb)
-        engine.connect(voice.player, to: voice.varispeed, format: format)
-        engine.connect(voice.varispeed, to: voice.delay, format: format)
-        engine.connect(voice.delay, to: voice.reverb, format: format)
-        engine.connect(voice.reverb, to: engine.mainMixerNode, format: format)
-        voice.delay.bypass = true
-        voice.reverb.bypass = true
-        voices[id] = voice
-        return voice
-    }
-
     private func unload(id: UInt32) {
         pendingPaths.removeValue(forKey: id)
+        loading.removeValue(forKey: id)  // cancels a background open and its queued commands
         failedPlays.remove(id)
         guard let voice = voices.removeValue(forKey: id) else { return }
         voice.generation += 1
@@ -334,7 +453,7 @@ final class DieselAudioManager {
     }
 
     private func play(id: UInt32) {
-        guard let voice = materialize(id: id) else {
+        guard let voice = voices[id] else {
             failedPlays.insert(id)
             return
         }
@@ -416,8 +535,19 @@ final class DieselAudioManager {
         .cathedral, .largeRoom2, .mediumHall2, .mediumHall3, .largeHall2,
     ]
 
+    private func report(_ voice: Voice, to dsl: DSLEngine) {
+        let rate = voice.format.sampleRate
+        let total = Double(voice.totalFrames) / rate * 1000
+        let position = Double(voice.positionFrames) / rate * 1000
+        dsl.reportMedia(voice.id, movie: false, playing: voice.playing && !voice.paused && !suspended, finished: voice.finished,
+                        positionMs: position, durationMs: total, amplitude: voice.amplitude,
+                        pulse: voice.amplitude > 0.05 ? 1 : 0)
+        voice.finished = false
+    }
+
     /// Applies DieselCore's resolved state and reports playback back to it.
     func update(engine dsl: DSLEngine) {
+        reportTarget = dsl
         var count = 0
         var shouldStart = false
         if let states = dsl.mediaStates(withCount: &count) {
@@ -452,13 +582,7 @@ final class DieselAudioManager {
         }
         if shouldStart { resumePlayback() }
         for voice in voices.values where voice.playing || voice.finished {
-            let rate = voice.format.sampleRate
-            let total = Double(voice.totalFrames) / rate * 1000
-            let position = Double(voice.positionFrames) / rate * 1000
-            dsl.reportMedia(voice.id, movie: false, playing: voice.playing && !voice.paused && !suspended, finished: voice.finished,
-                            positionMs: position, durationMs: total, amplitude: voice.amplitude,
-                            pulse: voice.amplitude > 0.05 ? 1 : 0)
-            voice.finished = false
+            report(voice, to: dsl)
         }
         if !failedPlays.isEmpty {
             for id in failedPlays {
@@ -480,13 +604,17 @@ final class DieselAudioManager {
     }
 
     func purgePreloads() {
+        preloadGeneration &+= 1  // reads still in flight are discarded
+        preloading.removeAll()
         preloaded.removeAll()
     }
 
     func shutdown() {
         awaitingUser = false
+        warmGeneration &+= 1  // a pending prewarm() must not restart the engine
         purgePreloads()
         pendingPaths.removeAll()
+        loading.removeAll()
         failedPlays.removeAll()
         for id in Array(voices.keys) { unload(id: id) }
         engine.stop()

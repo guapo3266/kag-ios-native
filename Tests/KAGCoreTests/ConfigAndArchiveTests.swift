@@ -24,10 +24,25 @@ final class TJSConfigTests: XCTestCase {
         XCTAssertEqual(config["scPositionX.l"], "scPositionX.left")
     }
 
-    func testReferenceConfigMatchesFixture() throws {
-        let reference = TJSConfig.parse(try String(contentsOf: Fixtures.referenceConfig, encoding: .utf8))
-        XCTAssertEqual(reference.scWidth, 1600)
-        XCTAssertEqual(reference.defaultFontSize, 27)
+    func testSyntheticConfigMatchesFixture() throws {
+        let synthetic = TJSConfig.parse(Fixtures.syntheticConfig)
+        XCTAssertEqual(synthetic.scWidth, 1600)
+        XCTAssertEqual(synthetic.defaultFontSize, 27)
+        // The typed accessors fall back to 1600/27, so also check the values were really parsed.
+        XCTAssertEqual(synthetic["scWidth"], "1600")
+        XCTAssertEqual(synthetic["defaultFontSize"], "27")
+        XCTAssertEqual(synthetic.scHeight, 900)
+        XCTAssertEqual(synthetic["ScreenRatio"], "fix")
+        XCTAssertEqual(synthetic.userFace, "Test Serif, Test Sans")
+        XCTAssertEqual(synthetic.chSpeed, 25)
+        XCTAssertEqual(synthetic["mw"], "960-32")
+        XCTAssertEqual(synthetic.messageWidth, 928)
+        XCTAssertEqual(synthetic.messageHeight, 608)
+        XCTAssertEqual(synthetic.title, "Synthetic Test Game")
+        XCTAssertEqual(synthetic.maxBackLogNum, 120)
+        // Header and `//` comment lines are not settings.
+        XCTAssertNil(synthetic["[Screen]"])
+        XCTAssertFalse(synthetic.values.keys.contains { $0.hasPrefix("//") || $0.hasPrefix("[") })
     }
 
     func testArithmetic() {

@@ -491,7 +491,7 @@ std::vector<MethodDef> textMethods() {
     return {
         METHOD("create", SELF(TextObj);
                if (a.count() == 1 && a.kind(0) == OT_STRING) {
-                   s->print(a.str(0), false); s->typeAll = true; s->typing = false;
+                   s->clear(); s->print(a.str(0), false);
                    return retInt(v, 0);
                }
                if (a.kind(0) == OT_STRING) { s->fontName = a.str(0); s->fontSize = D(v)->resolveFontSize(s->fontName, s->fontSize); }
@@ -499,7 +499,10 @@ std::vector<MethodDef> textMethods() {
                if (a.has(2)) s->fieldW = a.num(2); if (a.has(3)) s->fieldH = a.num(3); s->dirty = true; return retInt(v, 0);),
         METHOD("initialize", SELF(TextObj); s->clear(); if (a.kind(0) == OT_STRING) s->fontName = a.str(0); if (a.has(1)) s->fontSize = a.num(1);
                return retInt(v, 0);),
-        METHOD("print", SELF(TextObj); s->print(a.str(0), a.flag(1, false)); s->typeAll = true; s->typing = false; return 0;),
+        // Like the reference engine, print() appends to the current text (clear() empties it)
+        // and starts typing the new characters at the current speed.
+        METHOD("print", SELF(TextObj); std::string t = a.str(0); if (t.empty()) return retInt(v, -1);
+               s->print(t, !s->markup.empty()); return retInt(v, 0);),
         METHOD("clear", SELF(TextObj); s->clear(); return 0;),
         METHOD("setField", SELF(TextObj); float w = s->fieldW, h = s->fieldH; a.vec2(0, w, h); s->fieldW = w; s->fieldH = h;
                if (a.count() >= 3) s->fieldType = a.integer(2); s->dirty = true; return 0;),
@@ -539,23 +542,30 @@ std::vector<MethodDef> textMethods() {
         METHOD("getCharacterBaseAlpha", SELF(TextObj); return retFloat(v, s->charBaseAlpha);),
         METHOD("setRubyBaseAlpha", SELF(TextObj); s->rubyBaseAlpha = normAlpha(a.num(a.count() >= 2 ? 1 : 0, 1)); return 0;),
         METHOD("getRubyBaseAlpha", SELF(TextObj); return retFloat(v, s->rubyBaseAlpha);),
-        METHOD("beginType", SELF(TextObj);
-               if (a.has(0) && !a.flag(0)) { s->typing = false; return 0; }
-               if (s->dirty) s->layout(); s->typing = true; s->typeAll = false; s->typeElapsed = 0; return 0;),
-        METHOD("resetType", SELF(TextObj); s->typing = false; s->typeAll = false; s->typeElapsed = 0; return 0;),
-        METHOD("pushAll", SELF(TextObj); s->typing = false; s->typeAll = true; return 0;),
+        // beginType only gates the sweep that print() started; it never restarts it.
+        METHOD("beginType", SELF(TextObj); s->typeBegin = a.has(0) ? a.flag(0) : true; return 0;),
+        METHOD("resetType", SELF(TextObj); s->resetType(); return 0;),
+        METHOD("pushAll", SELF(TextObj); s->pushAll(); return 0;),
         METHOD("isTyping", SELF(TextObj); return retBool(v, s->isTyping());),
-        METHOD("getBeginType", SELF(TextObj); return retBool(v, s->typing);),
-        METHOD("setTypingSpeed", SELF(TextObj); s->typingSpeed = std::max(0.0f, a.num(0, 40)); return 0;),
+        METHOD("getBeginType", SELF(TextObj); return retBool(v, s->typeBegin);),
+        // Native units: speed 0..1 (the framework passes text_speed * 0.001, 0 = instant),
+        // typing times and threshold in seconds (the framework passes ms * 0.001).
+        METHOD("setTypingSpeed", SELF(TextObj); s->setTypingSpeed(a.num(0, s->typingSpeed)); return 0;),
         METHOD("getTypingSpeed", SELF(TextObj); return retFloat(v, s->typingSpeed);),
         METHOD("setMinTypingTime", SELF(TextObj); s->minTypingTime = a.num(0); return 0;),
-        METHOD("getMinTypingTime", SELF(TextObj); return retFloat(v, s->minTypingTime);),
+        METHOD("getMinTypingTime", SELF(TextObj); return retFloat(v, 0.016666668f / TextObj::typingRateFor(s->minTypingTime) * 255.0f);),
         METHOD("setMaxTypingTime", SELF(TextObj); s->maxTypingTime = a.num(0); return 0;),
-        METHOD("getMaxTypingTime", SELF(TextObj); return retFloat(v, s->maxTypingTime);),
-        METHOD("setTypingThreshold", SELF(TextObj); s->typingThreshold = a.num(0); return 0;),
-        METHOD("getTotalTime", SELF(TextObj); return retInt(v, static_cast<int>(s->totalTypeTime()));),
-        METHOD("getDurationTime", SELF(TextObj); return retInt(v, static_cast<int>(s->typeElapsed));),
-        METHOD("getRemainTime", SELF(TextObj); return retInt(v, static_cast<int>(std::max(0.0, s->totalTypeTime() - s->typeElapsed)));),
+        METHOD("getMaxTypingTime", SELF(TextObj); return retFloat(v, 0.016666668f / TextObj::typingRateFor(s->maxTypingTime) * 255.0f);),
+        // Stored as an alpha: whole glyphs appear once they reach it (no fade-in).
+        METHOD("setTypingThreshold", SELF(TextObj); s->typingThreshold = static_cast<int>(static_cast<double>(a.num(0)) * 255.0);
+               return 0;),
+        METHOD("getTypingAlphaRange", SELF(TextObj); return retFloat(v, s->typeRange * 0.003921569f);),
+        // Timers in ms. The reference engine answers getDurationTime with the total time.
+        METHOD("getTotalTime", SELF(TextObj); return retFloat(v, s->typeDuration);),
+        METHOD("getDurationTime", SELF(TextObj); return retFloat(v, s->typeDuration);),
+        METHOD("getRemainTime", SELF(TextObj); return retFloat(v, static_cast<float>(s->typeDuration - s->typeElapsed));),
+        METHOD("getTypingTimer", SELF(TextObj); return retFloat(v, static_cast<float>(s->typeElapsed));),
+        METHOD("setTypingTimer", SELF(TextObj); s->setTypingTimer(a.num(0)); return 0;),
         METHOD("getString", SELF(TextObj); return retString(v, s->plainString());),
         METHOD("getLength", SELF(TextObj); if (s->dirty) s->layout(); return retInt(v, s->glyphCount);),
         METHOD("getVisibleLength", SELF(TextObj); if (s->dirty) s->layout(); return retInt(v, s->visibleCount());),
@@ -578,9 +588,9 @@ std::vector<MethodDef> textMethods() {
         METHOD("shakeRuby", SELF(TextObj); charEffect(s->rubyFx, a, 4); return 0;),
         METHOD("randomShakeRuby", SELF(TextObj); charEffect(s->rubyFx, a, 5); return 0;),
         METHOD("resetCharacterAction", SELF(TextObj); s->charFx = CharEffect(); s->rubyFx = CharEffect(); return 0;),
-        METHOD("getCharacterTimer", SELF(TextObj); double total = s->totalTypeTime() + s->charFx.timeMs;
+        METHOD("getCharacterTimer", SELF(TextObj); double total = s->typeDuration + (s->charFx.enabled ? s->charFx.timeMs : 0.0);
                return retInt(v, static_cast<int>(std::max(0.0, total - s->typeElapsed)));),
-        METHOD("setCharacterTimer", SELF(TextObj); s->typeElapsed = a.num(0); return 0;),
+        METHOD("setCharacterTimer", SELF(TextObj); s->setTypingTimer(a.num(0)); return 0;),
     };
 }
 
@@ -936,7 +946,10 @@ std::vector<MethodDef> appMethods() {
         METHOD("showMessageBox", Args a(v); bool suspended = false;
                D(v)->requestMessageBox(v, a.str(0), a.str(1), a.integer(2), suspended);
                if (suspended) return -666; return retInt(v, 1);),
-        METHOD("getPlatformName", return retString(v, "iOS");),
+        // The reference runtime reports its desktop platform. Script frameworks key pointer semantics on it:
+        // under any other name, buttons keep gamepad focus once hovered, so a button the player touched stays
+        // in its hover image after the finger leaves. Touch input here is a pointer, so report the same name.
+        METHOD("getPlatformName", return retString(v, "Windows");),
         METHOD("getProductName", return retString(v, D(v)->settings().windowName);),
         METHOD("getVersion", return retString(v, D(v)->settings().version);),
         METHOD("saveSystemConfig", return retBool(v, D(v)->saveConfig());),

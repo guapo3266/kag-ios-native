@@ -103,6 +103,38 @@ temporary folder (read-write). Paths that try to climb out (`..`, absolute paths
 An unknown method on any of these classes logs a warning once and returns null, so scripts keep
 running.
 
+`SQApp.getPlatformName()` returns `"Windows"`, the desktop name of the reference runtime. Script
+frameworks key pointer semantics on it: under any other name their buttons keep gamepad focus
+once hovered, so a button the player touched would stay in its hover image. Touch input here
+drives the mouse pointer, so the desktop name is the right one.
+
+#### Text typing (`SQText`)
+
+The native units are those the reference runtime uses; frameworks usually convert their own
+settings before calling (a 0..1000 text speed and millisecond times multiplied by 0.001):
+
+* `setTypingSpeed(s)`: 0..1, 0 prints instantly. Mid-sweep, the elapsed time is rescaled so the
+  sweep keeps its progress.
+* `setMinTypingTime(t)` / `setMaxTypingTime(t)`: seconds a character takes to fade in at full
+  and at zero speed (defaults 0.02 and 0.8). Each maps to an alpha rate per 1/60 s frame,
+  `R(t) = 255 / (60 t)`; the getters return the same seconds.
+* The rate at speed `s` is `Rmax + (Rmin - Rmax) * (1 - s)^4`.
+* `print(text)` appends to the current text (`clear()` empties it) and starts a sweep over the new
+  characters: character `k` of the call starts at alpha `-48 k` (line breaks count), so the sweep
+  must raise the alpha by `A = 255 + 48 (n - 1)`. It lasts `D = trunc(16 A / R)` ms and is linear.
+  Characters already shown keep their alpha.
+* `setTypingThreshold(t)`: stored as `trunc(t * 255)`. With a threshold, whole characters appear
+  once their alpha reaches it instead of fading in.
+* `beginType(flag)` only gates the sweep; `isTyping()` is true while it runs. `pushAll()` shows
+  every character at once and the sweep reports its end on the next frame, so one tap completes
+  the line and the next one advances. `resetType()` types the current text again.
+* `getTotalTime()` and `getDurationTime()` both return `D` (the reference runtime answers both
+  with the total), `getRemainTime()` returns `D - elapsed`, and `getTypingTimer()` /
+  `setTypingTimer(ms)` read and restore the elapsed time (saves use them). `getTypingAlphaRange()`
+  returns `A / 255`.
+* Saves from before this model, which have no `typingModel` marker, load with their text fully
+  shown and the default typing times.
+
 ### Serializer (`SerializeRootTable` / `DeserializeRootTable`)
 
 `SerializeRootTable(fileKey, table, filter1, filter2)` writes a binary file into the save folder,
@@ -138,6 +170,13 @@ The tags in `REFT` are:
   Version 1 files used `CLOI` (path only) and still load.
 * `THRD` and `THRI`: threads, including suspended ones with their stack, call frames and traps.
 
+Instances in the ignore list of `CreateReferenceTable(orderCallback, ignore)` are written as
+`INRE` and linked again to the live object at the same path when loading. Transient ones, such as
+the process performing the save, no longer exist at that point: they come back as null, which is
+what the save asked for (frameworks purge those entries afterwards), and the load logs them as
+information rather than as a warning. A missing path for a native closure, closure or thread is
+still a warning.
+
 Values are written as a `u8` kind (null, i32, f32, bool, ref) followed by the payload. On load,
 threads are created first. Native closures are matched by their C function, because Squirrel
 re-registers its base library every time a thread is created. The format version is 2; files of
@@ -164,10 +203,12 @@ Gestures:
   input drives the mouse pointer channel without emitting duplicate touch contacts so scripts
   checking both `isMouseDownL` and `isTouchUp` advance once per tap.
 * A stationary two-finger tap sends a right click after both fingers lift. Vertical motion
-  sends one wheel step per 22 view points (up 6, down 5, idle 4). Once scrolling starts,
-  changing direction keeps scrolling. Neither gesture forwards a left release.
-* A quick downward swipe with both fingers (90 points within 280 ms), or a one-finger
-  downward swipe from the top fifth, opens the native menu.
+  with two fingers sends one wheel step per 22 view points (up 6, down 5, idle 4) from the
+  first frame, in both directions, and never opens the menu. Once scrolling starts, changing
+  direction keeps scrolling; a vertical pinch is not a scroll. Neither gesture forwards a left
+  release.
+* A one-finger downward swipe from the top fifth (90 points) opens the native menu, as does the
+  ☰ button in the letterbox margin.
 
 Text layout measures Latin words across inline colour tags before wrapping. Explicit
 breaks, glyph indices, ruby groups and CJK line rules are preserved. A word wider than

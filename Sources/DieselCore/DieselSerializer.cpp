@@ -879,6 +879,7 @@ struct Loader {
     std::vector<SQObjectPtr> live;   // CLOP: the function currently at the saved path
     std::vector<uint8_t> rebuilt;     // CLOS / CLOP: closure created here, needs its body
     std::set<std::string> missingScripts;
+    std::vector<std::string> excludedGone;  // INRE paths with no live object (restored as null)
     std::string why;                  // detail of the first invalid record
 
     void warn(const std::string &w) {
@@ -1062,7 +1063,15 @@ struct Loader {
             objs[i] = type(live) == OT_TABLE ? live : SQObjectPtr(SQTable::Create(_ss(v), 0));
         } else if (tagIs(e, "ARRY")) {
             objs[i] = SQArray::Create(_ss(v), 0);
-        } else if (tagIs(e, "NTCI") || tagIs(e, "CLOI") || tagIs(e, "THRI") || tagIs(e, "INRE")) {
+        } else if (tagIs(e, "INRE")) {
+            // An instance the script excluded from the save (CreateReferenceTable's ignore list) is
+            // linked again to the live object at the same path. Transient ones, such as the process
+            // that performed the save, do not exist while loading: they come back as null, which is
+            // what the save asked for, and the script framework purges those entries afterwards.
+            Path path = r.path();
+            objs[i] = resolvePath(v, path);
+            if (type(objs[i]) == OT_NULL) excludedGone.push_back(pathText(path));
+        } else if (tagIs(e, "NTCI") || tagIs(e, "CLOI") || tagIs(e, "THRI")) {
             Path path = r.path();
             objs[i] = resolvePath(v, path);
             if (type(objs[i]) == OT_NULL) warn("ruta no encontrada al restaurar una referencia: " + pathText(path));
@@ -1622,6 +1631,13 @@ SQInteger g_DeserializeRootTable(HSQUIRRELVM v) {
         }
     }
     l.runHooks();
+    if (!l.excludedGone.empty()) {
+        std::string list;
+        for (size_t k = 0; k < l.excludedGone.size() && k < 4; ++k) list += (k ? ", " : "") + l.excludedGone[k];
+        if (l.excludedGone.size() > 4) list += ", ...";
+        d->log(LogInfo, "DeserializeRootTable: " + std::to_string(l.excludedGone.size()) +
+                            " instancia(s) excluida(s) del guardado ya no existen y vuelven como null: " + list);
+    }
     size_t rebuiltCount = 0;
     for (uint8_t r : l.rebuilt) rebuiltCount += r;
     d->log(LogInfo, "DeserializeRootTable(" + key + "): " + std::to_string(n) + " objetos, " + std::to_string(rebuiltCount) +

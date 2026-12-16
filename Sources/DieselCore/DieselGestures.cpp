@@ -74,13 +74,10 @@ bool DieselGestures::submit(DieselVM &vm, const std::vector<Contact> &c, float h
         const bool lifting = ended(a) || ended(b);
         const double age = time - began_;
         tap_ = tap_ && moved(a, first_) < 14 && moved(b, second_) < 14;
-        // Only a fast two-finger swipe can claim the menu. Defer downward
-        // wheel steps until that decision is final. A wheel never turns into a menu.
-        const bool swipeWindow = mode_ == Pair && age <= 0.28;
-        menu = swipeWindow && std::min(dy1, dy2) >= 90 &&
-               std::max(std::abs(a.x - first_.x), std::abs(b.x - second_.x)) < 60;
-        if (!menu && (mode_ == Wheel || (std::abs(dy) > std::abs(dx) && dy1 * dy2 > 0 &&
-                                         (dy < 0 || !swipeWindow || lifting)))) {
+        // Two fingers never open the menu (one finger from the top edge does): vertical motion
+        // scrolls at once, in both directions. Fingers moving apart vertically is a pinch, not a scroll.
+        const bool pinch = dy1 * dy2 < 0 && std::min(std::abs(dy1), std::abs(dy2)) >= 8;
+        if (mode_ == Wheel || (std::abs(dy) > std::abs(dx) && !pinch)) {
             constexpr float pointsPerStep = 22;
             int steps = static_cast<int>((wheelY_ - dy) / pointsPerStep);
             if (steps) {

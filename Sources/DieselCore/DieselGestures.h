@@ -19,7 +19,8 @@ struct Contact {
 
 class DieselGestures {
 public:
-    // True when the native menu should open. Time is monotonic, in seconds.
+    // True when the native menu should open (one-finger swipe down from the top edge).
+    // Time is monotonic, in seconds.
     bool submit(DieselVM &vm, const std::vector<Contact> &contacts, float viewHeight, double time);
     void advance(DieselVM &vm, double seconds);  // exactly once before tick()
     void reset(DieselVM &vm);

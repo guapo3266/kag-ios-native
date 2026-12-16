@@ -66,7 +66,7 @@ python tools/pack_assets.py \
 
 ## 3. KAG Parser, Macro & `JSContext` Compatibility Quirks
 
-Reference JS implementation is available in `reference-engine/tyrano/plugins/kag/` and `reference-engine/translate/`. Your Swift implementation (`Sources/KAGCore/`) must handle all of the following real-world KAG dialect behaviors:
+No third-party JavaScript engine sources are shipped in this repository; the behaviors below are specified here and pinned by the Swift tests in `Tests/KAGCoreTests/` (which use synthetic fixtures such as `Fixtures.syntheticConfig`). Your Swift implementation (`Sources/KAGCore/`) must handle all of the following real-world KAG dialect behaviors:
 
 1. **Identifier Characters in Tag & Macro Names**:
    - Tag and macro names contain slashes (`/`) and leading/trailing underscores (`_`), e.g.:
@@ -88,8 +88,8 @@ Reference JS implementation is available in `reference-engine/tyrano/plugins/kag
    - Note: scripts frequently test undefined macro args via `if (mp.x != mp.non)` where `mp.non` is `undefined`. Ensure `mp` is a real JS object on the macro call stack!
    - Expose `TG.stat.default_font.size` and `TG.stat.font.size` (initialized from `Config.tjs` `defaultFontSize = 27`) because macros compute font scaling via `(+TG.stat.default_font.size / 27)` and allow dynamic font resizing.
    - Do **not** expose Node `fs`/`process`/`require`, eliminating any desktop code-execution surface.
-5. **`TyranoTranslate` Runtime AST Hook (`reference-engine/translate/`)**:
-   - Port the `reduce.js` + `translate.js` + `memory.js` pass into Swift (`ScenarioTranslator`):
+5. **`TyranoTranslate` Runtime AST Hook**:
+   - Implement the reduce + translate + memory pass in Swift (`ScenarioTranslator`):
      - Group consecutive text + configured inline macros (`config.translate.macro`, e.g. `name`, `p_`, `lr_`, `button`, `tx_img`, etc.) into units.
      - Replace matching keys across `text`, `chara`, `graphic`, `eval`, `branch`, `script` using `es-419` first, falling back to `en-US`, and re-parse replaced KAG fragments back into the scenario instruction stream.
 
