@@ -184,6 +184,8 @@ public:
     void requestCollection() { collectionPending_ = true; }
     DObject *object(uint32_t id) const;
     SpriteObj *findRenderTarget(const std::string &name) const;
+    /// The render target or screen capture called `name`: what "suf://<name>" stands for.
+    SpriteObj *findSurface(const std::string &name) const;
     SpriteObj *findNamedSprite(const std::string &name) const;
     DObject *findNamedObject(const std::string &name, const char *cls = nullptr) const;
     const std::unordered_map<uint32_t, DObject *> &objects() const { return objects_; }

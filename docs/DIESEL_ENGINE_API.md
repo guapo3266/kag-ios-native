@@ -155,9 +155,21 @@ settings before calling (a 0..1000 text speed and millisecond times multiplied b
 
 ### Serializer (`SerializeRootTable` / `DeserializeRootTable`)
 
-`SerializeRootTable(fileKey, table, filter1, filter2)` writes a binary file into the save folder,
-through a temporary `.tmp` file that is then renamed. `DeserializeRootTable` reads it back into a
-table. `CreateReferenceTable` and `ClearReferenceTable` keep object identity across several files.
+`SerializeRootTable(fileKey, table, filter1, filter2)` writes a binary file into the save folder.
+`DeserializeRootTable` reads it back into a table. `CreateReferenceTable` and `ClearReferenceTable`
+keep object identity across several files.
+
+Every file the engine writes in the save folder (these saves, `SQFile` and the system configuration)
+goes through `writeFileSafely` (`FileUtil.h`): the data goes to a `.tmp` file next to it, which
+replaces the real one only when every byte was written. If the write fails, for example because the
+device is full, the previous file stays as it was; `SQFile` also logs an error. `SQFile` writes on
+`close()`, and only if something was written.
+
+Saving runs on the main thread, and games save on every scene change, so its cost shows as dropped
+frames. The writer walks the object graph once: paths are shared nodes instead of one string per
+object, and records go straight into the output buffer. The bytes depend only on the state: saving
+the same state twice gives the same file.
+
 The binary format has four sections. Each one starts with a 4-byte tag, a NUL and a `u32` length:
 
 | Section | Contents |
@@ -213,12 +225,12 @@ invalid thread record says which call frame failed.
 | `DieselBridge.h/.mm` | Objective-C++ face of DieselCore: archive, engine, display list as C structs, media commands, message boxes, Vorbis decoder |
 | `DieselStageView.swift` | `DieselScene` (fixed canvas, aspect-fit, 60 FPS), `DieselRenderer` (one reused `SKSpriteNode` per drawable), texture cache (ImageIO, trimmed images, LRU of about 128 MB, large images decoded in the background two at a time, save thumbnails re-checked on disk at most twice a second), effects shader, touch input |
 | `DieselText.swift` | fonts from the archive (CoreText), glyph metrics for the engine, glyph textures |
-| `DieselSession.swift` | Owns the engine, the menu actions and the log: every DieselCore message (info, warnings, errors) goes to `Documents/DieselLogs/<game>-<hash>.txt`, visible in the Files app and shared from the native menu ("Compartir registro"), rotated at 2 MB |
+| `DieselSession.swift` | Owns the engine, the menu actions and the log: every DieselCore message (info, warnings, errors) goes to `Documents/DieselLogs/<game>-<hash>.txt`, visible in the Files app and shared from the game's controls, rotated at 2 MB |
 | `DieselAudioManager.swift` | `AVAudioEngine`. Each sound runs player → varispeed (pitch) → [delay (echo) → reverb, attached when first needed] → its own mixer (volume, pan) → main mixer, always in stereo. Ogg is streamed through stb_vorbis with seamless loop points; the RMS level and the lip-sync pulse (RMS on the 16-bit scale, 0..32767) are reported back to the engine. The whole graph is rebuilt when iOS resets its media services. |
 | `Logic/DieselAudioGate.swift` | Pure rules for when audio may play (background, interruptions, waiting for the player) and when to reclaim the audio session; also built as the `DieselAppLogic` package target for tests |
 | `DieselMovieManager.swift` | `AVPlayer` + `AVAssetResourceLoaderDelegate` (scheme `sqpak://`) reading byte ranges straight from the archive, drawn with `SKVideoNode`. Playback goes through the node's own `play()` / `pause()` (a node whose player was started directly keeps showing the same frame), and once per frame the player is brought back to the state the script asked for, in case SpriteKit paused or started it. Seeks wait until the item is ready and land exactly; a looping movie plays again once its seek back to the start completes; a movie that fails is reported finished. Movies hold while the native menu or a dialog is open, during interruptions and when the headphones are unplugged. |
 | `DieselSession.swift` | owns the engine and the managers, pumps one frame per scene update, reports performance |
-| `DieselContainerView.swift` | SwiftUI screen: native menu, script message boxes, performance overlay |
+| `DieselContainerView.swift` | SwiftUI screen: native controls, script message boxes, performance overlay |
 
 ### Blend modes and the effects shader
 
@@ -261,8 +273,12 @@ Gestures:
   first frame, in both directions, and never opens the menu. Once scrolling starts, changing
   direction keeps scrolling; a vertical pinch is not a scroll. Neither gesture forwards a left
   release.
-* A one-finger downward swipe from the top fifth (90 points) opens the native menu, as does the
-  ☰ button in the letterbox margin.
+* A one-finger downward swipe from the top fifth (90 points) opens the native controls, as does the
+  ☰ button in the letterbox margin. The game waits while they are open.
+* The controls are icons in the black bar beside the game, on the side without the notch or the
+  Dynamic Island, or under it when the bar is there (iPad). On a screen without bars they appear over
+  the edge of the game, and a handle at the top centre shows for five seconds when the game starts.
+* The history control sends one wheel step up, as a two-finger drag does.
 
 Text layout measures Latin words across inline colour tags before wrapping. Explicit
 breaks, glyph indices, ruby groups and CJK line rules are preserved. A word wider than
@@ -298,6 +314,14 @@ Children of a render target draw in its local pixel coordinates. The resulting t
 is blended, transformed and filtered once in its parent. Groups can nest and `setCopyTarget` lets
 one render target draw another group's children. A save containing the group, copy target, mask
 and children reconnects all restored object IDs cleanly.
+
+A named render target or screen capture is also a picture: `sprite.create("suf://<name>")` shows
+whatever that surface shows, live and at its size, without taking another capture. The link is saved.
+If the surface is deleted, a screen capture leaves its last picture. An unknown name fails like a
+missing image: `create` returns -1 and the log says so.
+
+"imagen no encontrada" in the log therefore means one of two things: the game names a picture its
+own archive does not have, or a script uses a way of naming pictures the engine does not know yet.
 The shader supports nine-sample Gaussian/shading blur, radial and directional blur (clockwise degrees), centered radial lens distortion, centered radial ripple, rotated raster scroll, YCbCr-tinted monochrome, and red/green displacement in source pixels. Transparent map areas have zero displacement. Cropped maps retain their original position. Four-corner `moveVertex` distortion uses SpriteKit's `SKWarpGeometryGrid`, and multi-argument `setBlur` renders decaying afterimage trails. Periodic garbage collection between ticks reclaims unreachable cyclic script wrappers without leaking native objects.
 
 ### Audio and reset
@@ -325,7 +349,13 @@ The `PAKBootstrapView` library looks for `.pak` files in these places:
 * `Application Support/KAGGame/`;
 * files linked from the Files app.
 
-If it finds a single game, it starts that game at once. If it finds several, it lists them with name, engine, size and date, and offers import and "Continuar". "Cambiar juego" in either engine returns to this list.
+If it finds a single game, it starts that game at once. If it finds several, `LibraryView` shows them
+as covers, the last one played first. Leaving a game returns there. A file copied to `Documents/`
+while the library is open appears by itself once its size stops changing.
+
+The cover of a game is the last scene the player saw. It is taken when they leave the game or the app
+(`GameCovers.swift`, `Application Support/Covers/`), unless the screen is black at that moment. The
+title is the one the game gives itself. A game that has not been played yet shows its file name.
 
 ## Tests
 

@@ -177,6 +177,7 @@ public:
     bool diffuseOnly = false;
     bool capture = false;
     uint32_t copyTarget = 0;
+    uint32_t surfaceSource = 0;  // sprite whose picture this one shows: create("suf://<name>")
     bool delayRendering = false;
     uint32_t screenVersion = 0;
     uint32_t sceneId = 0;
@@ -211,6 +212,7 @@ public:
     void construct(HSQUIRRELVM v, SQInteger firstArg, SQInteger top) override;
 
     bool loadImage(const std::string &path);
+    bool showSurface(const std::string &name);
     void emit(std::vector<DrawItem> &out) const;
 };
 

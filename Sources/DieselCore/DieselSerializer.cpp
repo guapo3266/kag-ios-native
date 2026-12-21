@@ -26,11 +26,13 @@
 #include <deque>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <set>
 #include <unordered_map>
 
 #include "DieselBind.h"
 #include "DieselVM.h"
+#include "FileUtil.h"
 
 #include "sqpcheader.h"
 #include "sqvm.h"
@@ -55,22 +57,28 @@ constexpr size_t kMaxObjects = 4u << 20;
 // ------------------------------------------------------------ bytes
 
 void putU8(Buf &b, uint8_t v) { b.push_back(v); }
+void putBytes(Buf &b, const void *p, size_t n) {
+    const uint8_t *c = static_cast<const uint8_t *>(p);
+    b.insert(b.end(), c, c + n);
+}
 void putU16(Buf &b, uint16_t v) {
-    b.push_back(static_cast<uint8_t>(v));
-    b.push_back(static_cast<uint8_t>(v >> 8));
+    const uint8_t le[2] = {static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8)};
+    putBytes(b, le, 2);
 }
 void putU32(Buf &b, uint32_t v) {
-    for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    const uint8_t le[4] = {static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v >> 16),
+                           static_cast<uint8_t>(v >> 24)};
+    putBytes(b, le, 4);
+}
+/// Overwrites the u32 reserved at `at` (counts and lengths known only after writing the contents).
+void setU32(Buf &b, size_t at, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b[at + static_cast<size_t>(i)] = static_cast<uint8_t>(v >> (8 * i));
 }
 void putI32(Buf &b, int32_t v) { putU32(b, static_cast<uint32_t>(v)); }
 void putF32(Buf &b, float f) {
     uint32_t u;
     std::memcpy(&u, &f, 4);
     putU32(b, u);
-}
-void putBytes(Buf &b, const void *p, size_t n) {
-    const uint8_t *c = static_cast<const uint8_t *>(p);
-    b.insert(b.end(), c, c + n);
 }
 void putStr(Buf &b, const std::string &s) {
     putU32(b, static_cast<uint32_t>(s.size()));
@@ -137,12 +145,103 @@ struct Reader {
     }
 };
 
+// ------------------------------------------------------------ pointer map
+
+/// Open-addressing map keyed by object address (never null). A save looks up every reference of
+/// the object graph; one allocation for the whole map keeps that cheap.
+template <class T>
+class PtrMap {
+public:
+    size_t size() const { return count_; }
+
+    const T *find(const void *key) const {
+        if (count_ == 0 || !key) return nullptr;
+        const size_t mask = slots_.size() - 1;
+        for (size_t i = hash(key) & mask; slots_[i].key; i = (i + 1) & mask) {
+            if (slots_[i].key == key) return &slots_[i].value;
+        }
+        return nullptr;
+    }
+
+    bool contains(const void *key) const { return find(key) != nullptr; }
+
+    /// Adds `key` unless it is already there. Returns whether it was added.
+    bool insert(const void *key, const T &value) {
+        if (!key) return false;
+        if ((count_ + 1) * 4 > slots_.size() * 3) grow();
+        const size_t mask = slots_.size() - 1;
+        size_t i = hash(key) & mask;
+        for (; slots_[i].key; i = (i + 1) & mask) {
+            if (slots_[i].key == key) return false;
+        }
+        slots_[i].key = key;
+        slots_[i].value = value;
+        ++count_;
+        return true;
+    }
+
+private:
+    struct Slot {
+        const void *key = nullptr;
+        T value{};
+    };
+
+    static size_t hash(const void *key) {
+        uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key)) * 0x9E3779B97F4A7C15ull;
+        return static_cast<size_t>(h ^ (h >> 32));
+    }
+
+    void grow() {
+        std::vector<Slot> old(slots_.empty() ? 64 : slots_.size() * 2);
+        old.swap(slots_);
+        const size_t mask = slots_.size() - 1;
+        for (const Slot &s : old) {
+            if (!s.key) continue;
+            size_t i = hash(s.key) & mask;
+            while (slots_[i].key) i = (i + 1) & mask;
+            slots_[i] = s;
+        }
+    }
+
+    std::vector<Slot> slots_;
+    size_t count_ = 0;
+};
+
 // ------------------------------------------------------------ reference table / identity
 
-// Native closures are also identified by their C function: Squirrel 2.2.4 re-registers the base
-// library (print, suspend, ...) into the shared root table every time a thread is created, so a
-// value captured before the last sq_newthread is a different object with the same function.
-typedef std::unordered_map<const void *, Path> NativeMap;
+/// One step of the path from the root table to an object. Paths share their beginnings, so a walk
+/// over thousands of objects stores one small node each instead of a list of strings.
+struct PathNode {
+    const PathNode *parent = nullptr;  // null for the root itself (the empty path)
+    SQObjectPtr key;                   // slot or member name; null for an array element
+    SQInteger index = 0;               // array element
+    int depth = 0;
+};
+
+std::string nodeText(const PathNode &n) {
+    if (type(n.key) == OT_STRING) return _stringval(n.key);
+    return "#" + std::to_string(n.index);
+}
+
+void putNodes(Buf &b, const PathNode *n) {
+    if (!n->parent) return;
+    putNodes(b, n->parent);
+    putStr(b, nodeText(*n));
+}
+
+void putPath(Buf &b, const PathNode *path) {
+    uint32_t count = 0;
+    for (const PathNode *n = path; n->parent; n = n->parent) ++count;
+    putU32(b, count);
+    putNodes(b, path);
+}
+
+Path toPath(const PathNode *path) {
+    Path out;
+    for (const PathNode *n = path; n->parent; n = n->parent) out.push_back(nodeText(*n));
+    std::reverse(out.begin(), out.end());
+    return out;
+}
 
 const void *nativeKey(const SQObjectPtr &o) {
     SQNativeClosure *nc = _nativeclosure(o);
@@ -150,10 +249,31 @@ const void *nativeKey(const SQObjectPtr &o) {
     return reinterpret_cast<const void *>(nc->_function);
 }
 
+/// Paths of the objects a save names instead of copying.
+struct Identity {
+    struct Entry {
+        const void *object;
+        const PathNode *path;
+        SQFunctionProto *proto;  // closures only
+    };
+    std::deque<PathNode> nodes;  // stable addresses
+    std::vector<Entry> entries;  // nearest to the root first
+    PtrMap<const PathNode *> paths;
+    // Native closures are also identified by their C function: Squirrel 2.2.4 re-registers the base
+    // library (print, suspend, ...) into the shared root table every time a thread is created, so a
+    // value captured before the last sq_newthread is a different object with the same function.
+    PtrMap<const PathNode *> natives;
+
+    const PathNode *find(const void *object) const {
+        const PathNode *const *p = paths.find(object);
+        return p ? *p : nullptr;
+    }
+};
+
 struct RefState {
-    bool explicitTable = false;
-    std::unordered_map<const void *, Path> paths;
-    NativeMap natives;
+    /// Snapshot of CreateReferenceTable(root); null while code is identified automatically. A save
+    /// in progress shares it, so a script hook may clear the table meanwhile.
+    std::shared_ptr<const Identity> snapshot;
     std::set<const void *> ignored;
     std::vector<HSQOBJECT> held;
 };
@@ -177,10 +297,8 @@ void clearRefState(DieselVM *d) {
     if (!s) return;
     for (auto &h : s->held) sq_release(d->vm(), &h);
     s->held.clear();
-    s->paths.clear();
-    s->natives.clear();
+    s->snapshot.reset();
     s->ignored.clear();
-    s->explicitTable = false;
 }
 
 bool isRefType(SQObjectType t) {
@@ -188,47 +306,103 @@ bool isRefType(SQObjectType t) {
            t == OT_INSTANCE || t == OT_THREAD || t == OT_WEAKREF;
 }
 
-/// Breadth-first walk from the root table recording the first path of every object worth
-/// identifying. In automatic mode only code is identified: classes, native closures and the
-/// closures stored directly in the root table or in a class (functions and methods); data tables
-/// are walked to find nested classes but serialized structurally.
-void buildIdentity(HSQUIRRELVM v, const SQObjectPtr &start, bool everything, const void *exclude,
-                   std::unordered_map<const void *, Path> &out, std::vector<HSQOBJECT> *hold, NativeMap *natives) {
-    std::deque<std::pair<SQObjectPtr, Path>> queue;
-    std::set<const void *> seen;
-    queue.emplace_back(start, Path());
-    seen.insert(_refcounted(start));
-    out[_refcounted(start)] = Path();
-    size_t visited = 0;
-    auto consider = [&](const SQObjectPtr &val, const Path &path, bool codeParent) {
+/// Data members of each class, in the order Squirrel enumerates them. A class table mixes them with
+/// its methods (hundreds in script frameworks); instances only need the former.
+class ClassFields {
+public:
+    struct Field {
+        SQObjectPtr name;
+        SQInteger index;
+    };
+    const std::vector<Field> &of(SQClass *c) {
+        auto it = cache_.find(c);
+        if (it != cache_.end()) return it->second;
+        std::vector<Field> &fields = cache_[c];
+        SQObjectPtr refpos, k, idxv;
+        SQInteger idx;
+        while ((idx = c->_members->Next(false, refpos, k, idxv)) != -1) {
+            refpos = idx;
+            if (type(k) == OT_STRING && _isfield(idxv)) fields.push_back({k, static_cast<SQInteger>(_member_idx(idxv))});
+        }
+        return fields;
+    }
+
+private:
+    std::unordered_map<SQClass *, std::vector<Field>> cache_;
+};
+
+struct IdentityWalk {
+    /// False identifies only code: classes, native closures and the closures stored directly in the
+    /// root table or in a class (functions and methods). Data tables are walked to find nested
+    /// classes but serialized structurally.
+    bool everything = false;
+    bool natives = false;
+    const void *exclude = nullptr;
+    std::vector<HSQOBJECT> *hold = nullptr;          // keeps the identified objects alive
+    const std::set<const void *> *only = nullptr;    // identify just these and stop once all are found
+};
+
+/// Breadth-first walk from `start` recording the first path of every object worth identifying.
+void buildIdentity(HSQUIRRELVM v, const SQObjectPtr &start, const IdentityWalk &walk, Identity &out) {
+    std::vector<std::pair<SQObjectPtr, const PathNode *>> queue;
+    PtrMap<uint8_t> seen;
+    ClassFields fields;
+    out.nodes.emplace_back();
+    const PathNode *origin = &out.nodes.back();
+    queue.emplace_back(start, origin);
+    seen.insert(_refcounted(start), 1);
+    out.paths.insert(_refcounted(start), origin);
+    out.entries.push_back({_refcounted(start), origin, nullptr});
+    size_t missing = walk.only ? walk.only->size() : 0;
+    if (walk.only && walk.only->count(_refcounted(start))) --missing;
+    if (walk.only && missing == 0) return;
+
+    auto consider = [&](const SQObjectPtr &val, const PathNode *parent, const SQObjectPtr *name, SQInteger index,
+                        bool codeParent) {
         SQObjectType t = type(val);
         if (!isRefType(t) || t == OT_WEAKREF) return;
         const void *key = _refcounted(val);
-        if (key == exclude) return;
-        bool reg = everything || t == OT_CLASS || t == OT_NATIVECLOSURE || (t == OT_CLOSURE && codeParent);
-        if (natives && t == OT_NATIVECLOSURE) {
+        if (key == walk.exclude) return;
+        const PathNode *path = nullptr;
+        auto node = [&]() {
+            if (path) return path;
+            out.nodes.emplace_back();
+            PathNode &n = out.nodes.back();
+            n.parent = parent;
+            if (name) n.key = *name;
+            n.index = index;
+            n.depth = parent->depth + 1;
+            return path = &n;
+        };
+        if (walk.natives && t == OT_NATIVECLOSURE) {
             const void *fn = nativeKey(val);
-            if (fn && !natives->count(fn)) (*natives)[fn] = path;
+            if (fn && !out.natives.contains(fn)) out.natives.insert(fn, node());
         }
-        if (reg && !out.count(key)) {
-            out[key] = path;
-            if (hold) {
+        const bool wanted = walk.only ? walk.only->count(key) != 0
+                                      : walk.everything || t == OT_CLASS || t == OT_NATIVECLOSURE ||
+                                            (t == OT_CLOSURE && codeParent);
+        if (wanted && !out.paths.contains(key)) {
+            SQFunctionProto *proto = nullptr;
+            if (t == OT_CLOSURE && type(_closure(val)->_function) == OT_FUNCPROTO) proto = _funcproto(_closure(val)->_function);
+            out.paths.insert(key, node());
+            out.entries.push_back({key, node(), proto});
+            if (walk.only) --missing;
+            if (walk.hold) {
                 HSQOBJECT h;
                 h._type = val._type;
                 h._unVal = val._unVal;
                 sq_addref(v, &h);
-                hold->push_back(h);
+                walk.hold->push_back(h);
             }
         }
-        if (seen.insert(key).second && path.size() < 12 && (t == OT_TABLE || t == OT_CLASS || (everything && (t == OT_ARRAY || t == OT_INSTANCE)))) {
-            queue.emplace_back(val, path);
-        }
+        const bool container = t == OT_TABLE || t == OT_CLASS || (walk.everything && (t == OT_ARRAY || t == OT_INSTANCE));
+        if (container && seen.insert(key, 1) && parent->depth + 1 < 12) queue.emplace_back(val, node());
     };
-    while (!queue.empty() && visited < 200000) {
-        SQObjectPtr obj = queue.front().first;
-        Path path = queue.front().second;
-        queue.pop_front();
-        ++visited;
+
+    for (size_t head = 0; head < queue.size() && head < 200000; ++head) {
+        if (walk.only && missing == 0) break;
+        SQObjectPtr obj = queue[head].first;
+        const PathNode *path = queue[head].second;
         switch (type(obj)) {
             case OT_TABLE: {
                 bool isRoot = _refcounted(obj) == _refcounted(start);
@@ -236,10 +410,7 @@ void buildIdentity(HSQUIRRELVM v, const SQObjectPtr &start, bool everything, con
                 SQInteger idx;
                 while ((idx = _table(obj)->Next(true, refpos, k, val)) != -1) {
                     refpos = idx;
-                    if (type(k) != OT_STRING) continue;
-                    Path p = path;
-                    p.push_back(_stringval(k));
-                    consider(val, p, isRoot);
+                    if (type(k) == OT_STRING) consider(val, path, &k, 0, isRoot);
                 }
                 break;
             }
@@ -249,35 +420,19 @@ void buildIdentity(HSQUIRRELVM v, const SQObjectPtr &start, bool everything, con
                 SQInteger idx;
                 while ((idx = c->_members->Next(false, refpos, k, idxv)) != -1) {
                     refpos = idx;
-                    if (type(k) != OT_STRING) continue;
                     SQObjectPtr val;
-                    if (!c->Get(k, val)) continue;
-                    Path p = path;
-                    p.push_back(_stringval(k));
-                    consider(val, p, true);
+                    if (type(k) == OT_STRING && c->Get(k, val)) consider(val, path, &k, 0, true);
                 }
                 break;
             }
             case OT_ARRAY: {
                 SQArray *a = _array(obj);
-                for (SQInteger i = 0; i < a->Size(); ++i) {
-                    Path p = path;
-                    p.push_back("#" + std::to_string(i));
-                    consider(a->_values[i], p, false);
-                }
+                for (SQInteger i = 0; i < a->Size(); ++i) consider(a->_values[i], path, nullptr, i, false);
                 break;
             }
             case OT_INSTANCE: {
                 SQInstance *inst = _instance(obj);
-                SQObjectPtr refpos, k, idxv;
-                SQInteger idx;
-                while ((idx = inst->_class->_members->Next(false, refpos, k, idxv)) != -1) {
-                    refpos = idx;
-                    if (type(k) != OT_STRING || !_isfield(idxv)) continue;
-                    Path p = path;
-                    p.push_back(_stringval(k));
-                    consider(inst->_values[_member_idx(idxv)], p, false);
-                }
+                for (const auto &f : fields.of(inst->_class)) consider(inst->_values[f.index], path, &f.name, 0, false);
                 break;
             }
             default: break;
@@ -395,8 +550,20 @@ bool sameCode(SQFunctionProto *a, SQFunctionProto *b, int depth = 0) {
 
 struct Filter {
     int mode = 0;  // 0 none, 1 excluded names, 2 closure(key, value) -> keep?
-    std::set<std::string> names;
+    PtrMap<uint8_t> names;  // by string object: Squirrel keeps one per distinct text
+    std::vector<SQObjectPtr> held;
     SQObjectPtr fn;
+
+    void exclude(HSQUIRRELVM v, const SQChar *name) {
+        mode = 1;
+        SQObjectPtr s(SQString::Create(_ss(v), name, -1));
+        if (names.insert(_string(s), 1)) held.push_back(s);
+    }
+
+    /// Slots that belong to the save in progress, not to the game.
+    void excludeFileSlots(HSQUIRRELVM v) {
+        for (const SQChar *name : {"::SAVEFILE::", "::LOADFILE::", "::FILE_REPLACE::"}) exclude(v, name);
+    }
 
     void load(HSQUIRRELVM v, SQInteger idx) {
         if (idx > sq_gettop(v)) return;
@@ -411,7 +578,7 @@ struct Filter {
                 mode = 1;
                 SQArray *a = _array(o);
                 for (SQInteger i = 0; i < a->Size(); ++i) {
-                    if (type(a->_values[i]) == OT_STRING) names.insert(_stringval(a->_values[i]));
+                    if (type(a->_values[i]) == OT_STRING) exclude(v, _stringval(a->_values[i]));
                 }
                 break;
             }
@@ -421,13 +588,12 @@ struct Filter {
                 SQInteger i;
                 while ((i = _table(o)->Next(false, refpos, k, val)) != -1) {
                     refpos = i;
-                    if (type(k) == OT_STRING) names.insert(_stringval(k));
+                    if (type(k) == OT_STRING) exclude(v, _stringval(k));
                 }
                 break;
             }
             case OT_STRING:
-                mode = 1;
-                names.insert(_stringval(o));
+                exclude(v, _stringval(o));
                 break;
             default: break;
         }
@@ -435,7 +601,7 @@ struct Filter {
 
     bool keep(HSQUIRRELVM v, const SQObjectPtr &key, const SQObjectPtr &val) const {
         if (mode == 0) return true;
-        if (mode == 1) return !(type(key) == OT_STRING && names.count(_stringval(key)));
+        if (mode == 1) return !(type(key) == OT_STRING && names.contains(_string(key)));
         SQInteger top = sq_gettop(v);
         v->Push(fn);
         sq_pushroottable(v);
@@ -465,23 +631,25 @@ SQInteger writeToBuf(SQUserPointer up, SQUserPointer data, SQInteger size) {
 struct Writer {
     HSQUIRRELVM v;
     DieselVM *d;
-    std::unordered_map<const void *, Path> ident;
-    std::unordered_map<const void *, Path> ignoredPaths;
+    std::shared_ptr<const Identity> ident;
+    const void *rootKey = nullptr;  // object 0 is always written out, even when it has a path
     std::set<const void *> ignored;
-    NativeMap natives;
-    std::unordered_map<const void *, std::pair<Path, std::vector<uint32_t>>> protoIdent;
-    Filter f1, f2;
-    struct Obj {
-        SQObjectPtr o;
-        char tag[4];
-        Buf data;
+    Identity ignoredPaths;
+    struct ProtoPath {
+        const PathNode *closure;
+        std::vector<uint32_t> nested;
     };
-    std::vector<Obj> objs;
-    std::unordered_map<const void *, uint32_t> index;
-    std::unordered_map<std::string, uint32_t> strIndex;
+    std::unordered_map<const void *, ProtoPath> protoIdent;
+    Filter f1, f2;
+    ClassFields fields;
+    SQObjectPtr serializeKey;
+    std::vector<SQObjectPtr> objs;  // by index; keeps every written object alive
+    PtrMap<uint32_t> index;
+    Buf reft;                       // records of objs, in order
     std::vector<Path> insc;
-    std::unordered_map<const void *, uint32_t> inscIndex;
-    std::vector<std::pair<uint32_t, Buf>> insr;
+    PtrMap<uint32_t> inscIndex;
+    Buf insr;
+    uint32_t insrCount = 0;
     std::set<std::string> warned;
     bool failed = false;
 
@@ -489,30 +657,16 @@ struct Writer {
         if (warned.insert(w).second) d->log(LogWarning, "SerializeRootTable: " + w);
     }
 
-    uint32_t addObj(const SQObjectPtr &o) {
-        uint32_t i = static_cast<uint32_t>(objs.size());
-        Obj ob;
-        ob.o = o;
-        std::memset(ob.tag, 0, 4);
-        objs.push_back(std::move(ob));
-        if (objs.size() > kMaxObjects) failed = true;
-        return i;
-    }
+    const PathNode *pathOf(const void *object) const { return object == rootKey ? nullptr : ident->find(object); }
 
     uint32_t ref(const SQObjectPtr &o) {
-        if (type(o) == OT_STRING) {
-            std::string s(_stringval(o), static_cast<size_t>(_string(o)->_len));
-            auto it = strIndex.find(s);
-            if (it != strIndex.end()) return it->second;
-            uint32_t i = addObj(o);
-            strIndex[s] = i;
-            return i;
-        }
+        // Strings too: Squirrel keeps a single object per distinct text.
         const void *key = _refcounted(o);
-        auto it = index.find(key);
-        if (it != index.end()) return it->second;
-        uint32_t i = addObj(o);
-        index[key] = i;
+        if (const uint32_t *known = index.find(key)) return *known;
+        uint32_t i = static_cast<uint32_t>(objs.size());
+        objs.push_back(o);
+        index.insert(key, i);
+        if (objs.size() > kMaxObjects) failed = true;
         return i;
     }
 
@@ -541,16 +695,12 @@ struct Writer {
     }
 
     uint32_t classIndex(SQClass *c) {
-        auto it = inscIndex.find(c);
-        if (it != inscIndex.end()) return it->second;
-        auto p = ident.find(c);
-        Path path;
-        if (p != ident.end()) path = p->second;
-        else warn("clase sin ruta en la tabla raíz; sus instancias se restaurarán como null");
+        if (const uint32_t *known = inscIndex.find(c)) return *known;
+        const PathNode *path = pathOf(c);
+        if (!path) warn("clase sin ruta en la tabla raíz; sus instancias se restaurarán como null");
         uint32_t i = static_cast<uint32_t>(insc.size());
-        insc.push_back(path);
-        inscIndex[c] = i;
-        if (p == ident.end()) insc.back() = Path{"\x01missing"};
+        insc.push_back(path ? toPath(path) : Path{"\x01missing"});
+        inscIndex.insert(c, i);
         return i;
     }
 
@@ -569,31 +719,26 @@ struct Writer {
             value(b, val);
             ++count;
         }
-        std::memcpy(&b[countAt], &count, 4);  // little-endian hosts only (arm64, x86-64)
+        setU32(b, countAt, count);
     }
 
     void instanceFields(Buf &b, SQInstance *inst) {
         size_t countAt = b.size();
         putU32(b, 0);
         uint32_t count = 0;
-        SQObjectPtr refpos, k, idxv;
-        SQInteger idx;
-        while ((idx = inst->_class->_members->Next(false, refpos, k, idxv)) != -1) {
-            refpos = idx;
-            if (type(k) != OT_STRING || !_isfield(idxv)) continue;
-            SQObjectPtr &val = inst->_values[_member_idx(idxv)];
-            if (!f2.keep(v, k, val)) continue;
-            value(b, k);
+        for (const auto &f : fields.of(inst->_class)) {
+            SQObjectPtr val = inst->_values[f.index];
+            if (!f2.keep(v, f.name, val)) continue;
+            value(b, f.name);
             value(b, val);
             ++count;
         }
-        std::memcpy(&b[countAt], &count, 4);
+        setU32(b, countAt, count);
     }
 
     void instanceHook(uint32_t selfIndex, const SQObjectPtr &o) {
         SQObjectPtr method;
-        SQObjectPtr key(SQString::Create(_ss(v), "serialize", -1));
-        if (!_instance(o)->Get(key, method)) return;
+        if (!_instance(o)->Get(serializeKey, method)) return;
         if (type(method) != OT_CLOSURE && type(method) != OT_NATIVECLOSURE) return;
         if (type(method) == OT_CLOSURE) {
             SQFunctionProto *fp = _funcproto(_closure(method)->_function);
@@ -605,17 +750,15 @@ struct Writer {
         if (SQ_SUCCEEDED(sq_call(v, 1, SQTrue, SQFalse))) {
             SQObjectPtr result = stack_get(v, -1);
             sq_settop(v, top);
-            Buf b;
-            value(b, result);
-            insr.emplace_back(selfIndex, std::move(b));
+            putU32(insr, selfIndex);
+            value(insr, result);
+            ++insrCount;
         } else {
             sq_reseterror(v);
             sq_settop(v, top);
             warn("el método serialize() de una instancia falló");
         }
     }
-
-    void setTag(uint32_t i, const char *tag) { std::memcpy(objs[i].tag, tag, 4); }
 
     void closureBody(Buf &b, SQClosure *c) {
         value(b, c->_function);
@@ -629,8 +772,10 @@ struct Writer {
     }
 
     void process(uint32_t i) {
-        SQObjectPtr o = objs[i].o;
-        Buf b;
+        SQObjectPtr o = objs[i];
+        Buf &b = reft;
+        const size_t start = b.size();
+        b.resize(start + 8);  // tag and length, known at the end
         const char *tag = "NULL";
         switch (type(o)) {
             case OT_STRING:
@@ -639,13 +784,13 @@ struct Writer {
                 putBytes(b, _stringval(o), static_cast<size_t>(_string(o)->_len));
                 break;
             case OT_TABLE: {
-                auto p = ident.find(_refcounted(o));
-                if (i != 0 && p != ident.end()) {
+                const PathNode *path = i != 0 ? pathOf(_refcounted(o)) : nullptr;
+                if (path) {
                     tag = "TABI";
-                    putPath(b, p->second);
+                    putPath(b, path);
                     // The root table (empty path) is only referenced; other identified tables are
                     // restored in place so live references to them keep working.
-                    bool body = !p->second.empty();
+                    bool body = path->parent != nullptr;
                     putU8(b, body ? 1 : 0);
                     if (body) tableBody(b, _table(o), false);
                 } else {
@@ -663,15 +808,17 @@ struct Writer {
             }
             case OT_NATIVECLOSURE: {
                 tag = "NTCI";
-                auto p = ident.find(_refcounted(o));
-                const Path *path = p != ident.end() ? &p->second : nullptr;
+                const PathNode *path = pathOf(_refcounted(o));
                 if (!path) {
-                    const void *fn = nativeKey(o);
-                    auto q = fn ? natives.find(fn) : natives.end();
-                    if (q != natives.end()) path = &q->second;
+                    const PathNode *const *byFunction = ident->natives.find(nativeKey(o));
+                    if (byFunction) path = *byFunction;
                 }
-                if (!path) warn("función nativa sin ruta: se restaurará como null");
-                putPath(b, path ? *path : Path{"\x01missing"});
+                if (path) {
+                    putPath(b, path);
+                } else {
+                    warn("función nativa sin ruta: se restaurará como null");
+                    putPath(b, Path{"\x01missing"});
+                }
                 break;
             }
             case OT_CLASS:
@@ -681,19 +828,19 @@ struct Writer {
             case OT_INSTANCE: {
                 SQInstance *inst = _instance(o);
                 if (ignored.count(_refcounted(o))) {
-                    auto ip = ignoredPaths.find(_refcounted(o));
-                    if (ip != ignoredPaths.end() && !ip->second.empty()) {
+                    const PathNode *path = ignoredPaths.find(_refcounted(o));
+                    if (path && path->parent) {
                         tag = "INRE";
-                        putPath(b, ip->second);
+                        putPath(b, path);
                     } else {
                         tag = "NULL";
                     }
                     break;
                 }
-                auto p = ident.find(_refcounted(o));
-                if (i != 0 && p != ident.end()) {
+                const PathNode *path = i != 0 ? pathOf(_refcounted(o)) : nullptr;
+                if (path) {
                     tag = "INSI";
-                    putPath(b, p->second);
+                    putPath(b, path);
                 } else {
                     tag = "INST";
                 }
@@ -722,9 +869,9 @@ struct Writer {
                 auto p = protoIdent.find(_refcounted(o));
                 if (p != protoIdent.end()) {
                     tag = "FNCI";
-                    putPath(b, p->second.first);
-                    putU32(b, static_cast<uint32_t>(p->second.second.size()));
-                    for (uint32_t c : p->second.second) putU32(b, c);
+                    putPath(b, p->second.closure);
+                    putU32(b, static_cast<uint32_t>(p->second.nested.size()));
+                    for (uint32_t c : p->second.nested) putU32(b, c);
                 } else {
                     tag = "FUNC";
                     Buf code;
@@ -736,12 +883,12 @@ struct Writer {
             }
             case OT_CLOSURE: {
                 SQClosure *clo = _closure(o);
-                auto p = ident.find(_refcounted(o));
+                const PathNode *path = pathOf(_refcounted(o));
                 const bool stateless = clo->_outervalues.size() == 0 && type(clo->_env) == OT_NULL;
-                if (p != ident.end() && stateless) {
+                if (path && stateless) {
                     // The path alone is not enough: Import redefines root functions per scene.
                     tag = "CLOP";
-                    putPath(b, p->second);
+                    putPath(b, path);
                 } else {
                     tag = "CLOS";
                 }
@@ -749,10 +896,9 @@ struct Writer {
                 break;
             }
             case OT_THREAD: {
-                auto p = ident.find(_refcounted(o));
-                if (p != ident.end()) {
+                if (const PathNode *path = pathOf(_refcounted(o))) {
                     tag = "THRI";
-                    putPath(b, p->second);
+                    putPath(b, path);
                     break;
                 }
                 tag = "THRD";
@@ -761,8 +907,8 @@ struct Writer {
             }
             default: break;
         }
-        objs[i].data = std::move(b);
-        setTag(i, tag);
+        std::memcpy(&b[start], tag, 4);
+        setU32(b, start + 4, static_cast<uint32_t>(b.size() - start - 8));
     }
 
     void writeThread(Buf &b, SQVM *t) {
@@ -833,27 +979,35 @@ struct Writer {
         putU16(b, t->_suspend_varargs.base);
     }
 
+    /// Prototypes reachable from identified closures are referenced instead of copied. Those of
+    /// script files are left out: a save names them by file (FNCS).
     void collectProtos() {
-        // Prototypes reachable from identified closures are referenced instead of copied.
-        std::vector<std::pair<SQFunctionProto *, std::pair<Path, std::vector<uint32_t>>>> stack;
-        for (const auto &kv : identClosures) {
-            SQFunctionProto *root = kv.first;
-            stack.push_back({root, {kv.second, {}}});
-        }
-        while (!stack.empty()) {
-            auto item = stack.back();
-            stack.pop_back();
-            if (protoIdent.count(item.first)) continue;
-            protoIdent[item.first] = item.second;
-            for (SQInteger k = 0; k < item.first->_nfunctions; ++k) {
-                auto child = item.second;
-                child.second.push_back(static_cast<uint32_t>(k));
-                stack.push_back({_funcproto(item.first->_functions[k]), child});
+        ScriptProtos *scripts = scriptProtos(d, false);
+        const bool snapshot = refState(d, false) && refState(d, false)->snapshot;
+        std::vector<std::pair<SQFunctionProto *, ProtoPath>> stack;
+        for (const auto &e : ident->entries) {
+            if (!e.proto || e.object == rootKey || (scripts && scripts->ids.count(e.proto))) continue;
+            // An older snapshot can name a closure the scripts have replaced since.
+            if (snapshot) {
+                SQObjectPtr current = resolvePath(v, toPath(e.path));
+                if (type(current) != OT_CLOSURE || _refcounted(current) != e.object) continue;
+            }
+            stack.push_back({e.proto, {e.path, {}}});
+            while (!stack.empty()) {
+                auto item = std::move(stack.back());
+                stack.pop_back();
+                SQFunctionProto *proto = item.first;
+                if (protoIdent.count(proto)) continue;
+                for (SQInteger k = 0; k < proto->_nfunctions; ++k) {
+                    if (type(proto->_functions[k]) != OT_FUNCPROTO) continue;
+                    ProtoPath child = item.second;
+                    child.nested.push_back(static_cast<uint32_t>(k));
+                    stack.push_back({_funcproto(proto->_functions[k]), std::move(child)});
+                }
+                protoIdent.emplace(proto, std::move(item.second));
             }
         }
     }
-
-    std::vector<std::pair<SQFunctionProto *, Path>> identClosures;
 };
 
 // ------------------------------------------------------------ reader
@@ -1438,7 +1592,7 @@ struct Loader {
                             r->linkParent = r->cameraId = 0;
                         }
                         auto *sp = dynamic_cast<SpriteObj *>(r);
-                        if (r->captureTarget || (sp && (sp->copyTarget || sp->maskSprite))) linked.push_back(r->id);
+                        if (r->captureTarget || (sp && (sp->copyTarget || sp->maskSprite || sp->surfaceSource))) linked.push_back(r->id);
                         if (_table(data)->Get(targetKey, saved) && type(saved) == OT_INTEGER) {
                             uint32_t oldId = static_cast<uint32_t>(_integer(saved));
                             targets[oldId] = r->id;
@@ -1508,28 +1662,35 @@ struct Loader {
                             sp->maskSprite = 0;
                         }
                     }
+                    if (sp->surfaceSource) {
+                        auto found = sprites.find(sp->surfaceSource);
+                        auto *source = found != sprites.end() ? dynamic_cast<SpriteObj *>(d->object(found->second))
+                                       : inreIds.count(sp->surfaceSource)
+                                           ? dynamic_cast<SpriteObj *>(d->object(sp->surfaceSource))
+                                           : nullptr;
+                        sp->surfaceSource = source && source != sp ? source->id : 0;
+                        if (sp->surfaceSource) sp->screenVersion = source->screenVersion;
+                    }
                 }
             }
         }
     }
 };
 
-std::string readFileBytes(const std::string &path, std::vector<uint8_t> &out) {
-    FILE *f = std::fopen(path.c_str(), "rb");
-    if (!f) return "no se pudo abrir " + path;
-    out.clear();
-    uint8_t buf[65536];
-    size_t n;
-    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.insert(out.end(), buf, buf + n);
-    std::fclose(f);
-    return std::string();
-}
-
 void section(Buf &out, const char *tag, const Buf &payload) {
     putBytes(out, tag, 4);
     putU8(out, 0);
     putU32(out, static_cast<uint32_t>(payload.size()));
     putBytes(out, payload.data(), payload.size());
+}
+
+/// Section made of `count` records.
+void section(Buf &out, const char *tag, const Buf &records, uint32_t count) {
+    putBytes(out, tag, 4);
+    putU8(out, 0);
+    putU32(out, static_cast<uint32_t>(records.size() + 4));
+    putU32(out, count);
+    putBytes(out, records.data(), records.size());
 }
 
 FileObj *findOpenFileByName(DieselVM *d, const std::string &name) {
@@ -1569,41 +1730,31 @@ SQInteger g_SerializeRootTable(HSQUIRRELVM v) {
     Writer w;
     w.v = v;
     w.d = d;
+    w.rootKey = _refcounted(root);
+    w.serializeKey = SQString::Create(_ss(v), "serialize", -1);
+    w.objs.reserve(8192);
     RefState *rs = refState(d, false);
-    if (rs && rs->explicitTable) {
-        w.ident = rs->paths;
-        w.natives = rs->natives;
+    if (rs && rs->snapshot) {
+        w.ident = rs->snapshot;
     } else {
-        buildIdentity(v, v->_roottable, false,
-                      _refcounted(root) == _refcounted(v->_roottable) ? nullptr : _refcounted(root), w.ident, nullptr,
-                      &w.natives);
+        auto ident = std::make_shared<Identity>();
+        IdentityWalk walk;
+        walk.natives = true;
+        walk.exclude = w.rootKey == _refcounted(v->_roottable) ? nullptr : w.rootKey;
+        buildIdentity(v, v->_roottable, walk, *ident);
+        w.ident = ident;
     }
     if (rs && !rs->ignored.empty()) {
         w.ignored = rs->ignored;
-        buildIdentity(v, v->_roottable, true, nullptr, w.ignoredPaths, nullptr, nullptr);
+        IdentityWalk walk;
+        walk.everything = true;
+        walk.only = &w.ignored;
+        buildIdentity(v, v->_roottable, walk, w.ignoredPaths);
     }
-    w.ident.erase(_refcounted(root));
-    // Identified closures: their prototypes (and nested ones) are referenced, not copied.
-    {
-        std::vector<std::pair<SQFunctionProto *, Path>> list;
-        for (const auto &kv : w.ident) {
-            SQObjectPtr live = resolvePath(v, kv.second);
-            if (type(live) == OT_CLOSURE && _refcounted(live) == kv.first) {
-                list.push_back({_funcproto(_closure(live)->_function), kv.second});
-            }
-        }
-        w.identClosures = list;
-        w.collectProtos();
-    }
+    w.collectProtos();
     if (streamMode) {
-        w.f1.mode = 1;
-        w.f1.names.insert("::SAVEFILE::");
-        w.f1.names.insert("::LOADFILE::");
-        w.f1.names.insert("::FILE_REPLACE::");
-        w.f2.mode = 1;
-        w.f2.names.insert("::SAVEFILE::");
-        w.f2.names.insert("::LOADFILE::");
-        w.f2.names.insert("::FILE_REPLACE::");
+        w.f1.excludeFileSlots(v);
+        w.f2.excludeFileSlots(v);
     } else {
         w.f1.load(v, 4);
         w.f2.load(v, 5);
@@ -1614,7 +1765,7 @@ SQInteger g_SerializeRootTable(HSQUIRRELVM v) {
         d->log(LogError, "SerializeRootTable: grafo demasiado grande");
         return streamMode ? retInt(v, -1) : retBool(v, false);
     }
-    Buf rootSec, inscSec, reftSec, insrSec, out;
+    Buf rootSec, inscSec, out;
     putU32(rootSec, kMagic);
     putU32(rootSec, kVersion);
     putU32(rootSec, static_cast<uint32_t>(w.objs.size()));
@@ -1622,21 +1773,11 @@ SQInteger g_SerializeRootTable(HSQUIRRELVM v) {
     putU32(rootSec, 0);
     putU32(inscSec, static_cast<uint32_t>(w.insc.size()));
     for (const auto &p : w.insc) putPath(inscSec, p);
-    putU32(reftSec, static_cast<uint32_t>(w.objs.size()));
-    for (const auto &o : w.objs) {
-        putBytes(reftSec, o.tag, 4);
-        putU32(reftSec, static_cast<uint32_t>(o.data.size()));
-        putBytes(reftSec, o.data.data(), o.data.size());
-    }
-    putU32(insrSec, static_cast<uint32_t>(w.insr.size()));
-    for (const auto &item : w.insr) {
-        putU32(insrSec, item.first);
-        putBytes(insrSec, item.second.data(), item.second.size());
-    }
+    out.reserve(w.reft.size() + w.insr.size() + inscSec.size() + 128);
     section(out, "ROOT", rootSec);
     section(out, "INSC", inscSec);
-    section(out, "REFT", reftSec);
-    section(out, "INSR", insrSec);
+    section(out, "REFT", w.reft, static_cast<uint32_t>(w.objs.size()));
+    section(out, "INSR", w.insr, w.insrCount);
     d->log(LogInfo, "SerializeRootTable(" + key + "): " + std::to_string(w.objs.size()) + " objetos, " +
                         std::to_string(out.size() / 1024) + " KB en " + std::to_string(static_cast<int>(d->realMs() - began)) +
                         " ms");
@@ -1652,17 +1793,7 @@ SQInteger g_SerializeRootTable(HSQUIRRELVM v) {
     std::string file = d->sandboxPath(key);
     size_t slash = file.find_last_of('/');
     if (slash != std::string::npos) d->ensureDirectory(file.substr(0, slash));
-    std::string tmp = file + ".tmp";
-    FILE *f = std::fopen(tmp.c_str(), "wb");
-    if (!f) return retBool(v, false);
-    bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
-    std::fclose(f);
-    if (!ok) {
-        std::remove(tmp.c_str());
-        return retBool(v, false);
-    }
-    std::remove(file.c_str());
-    return retBool(v, std::rename(tmp.c_str(), file.c_str()) == 0);
+    return retBool(v, writeFileSafely(file, out.data(), out.size()));
 }
 
 // DeserializeRootTable(fileKey, rootObj, filter1, filter2 [, callback]) — standalone file mode (returns bool)
@@ -1690,19 +1821,12 @@ SQInteger g_DeserializeRootTable(HSQUIRRELVM v) {
         } else {
             l.target = v->_roottable;
         }
-        l.f1.mode = 1;
-        l.f1.names.insert("::SAVEFILE::");
-        l.f1.names.insert("::LOADFILE::");
-        l.f1.names.insert("::FILE_REPLACE::");
-        l.f2.mode = 1;
-        l.f2.names.insert("::SAVEFILE::");
-        l.f2.names.insert("::LOADFILE::");
-        l.f2.names.insert("::FILE_REPLACE::");
+        l.f1.excludeFileSlots(v);
+        l.f2.excludeFileSlots(v);
     } else {
         std::string file = d->sandboxPath(key);
         if (file.empty() || a.count() < 2) return retBool(v, false);
-        std::string err = readFileBytes(file, bytes);
-        if (!err.empty()) return retBool(v, false);
+        if (!readWholeFile(file, bytes)) return retBool(v, false);
         bufPtr = bytes.data();
         bufSize = bytes.size();
         l.target = stack_get(v, 3);
@@ -1796,7 +1920,6 @@ SQInteger g_CreateReferenceTable(HSQUIRRELVM v) {
                 }
             }
         }
-        s->explicitTable = false;
         return retInt(v, 0);
     }
     SQObjectPtr start = v->_roottable;
@@ -1804,19 +1927,42 @@ SQInteger g_CreateReferenceTable(HSQUIRRELVM v) {
         SQObjectPtr &o = stack_get(v, 2);
         if (type(o) == OT_TABLE) start = o;
     }
-    buildIdentity(v, start, true, nullptr, s->paths, &s->held, &s->natives);
+    auto snapshot = std::make_shared<Identity>();
+    IdentityWalk walk;
+    walk.everything = true;
+    walk.natives = true;
+    walk.hold = &s->held;
+    buildIdentity(v, start, walk, *snapshot);
     // Paths are always relative to the real root table.
     if (_refcounted(start) != _refcounted(v->_roottable)) {
-        std::unordered_map<const void *, Path> rel;
-        buildIdentity(v, v->_roottable, false, nullptr, rel, nullptr, nullptr);
-        auto base = rel.find(_refcounted(start));
-        if (base != rel.end()) {
-            for (auto &kv : s->paths) kv.second.insert(kv.second.begin(), base->second.begin(), base->second.end());
-            for (auto &kv : s->natives) kv.second.insert(kv.second.begin(), base->second.begin(), base->second.end());
+        Identity rel;
+        const std::set<const void *> only{_refcounted(start)};
+        IdentityWalk find;
+        find.everything = true;
+        find.only = &only;
+        buildIdentity(v, v->_roottable, find, rel);
+        std::vector<const PathNode *> steps;
+        if (const PathNode *base = rel.find(_refcounted(start))) {
+            for (const PathNode *n = base; n->parent; n = n->parent) steps.insert(steps.begin(), n);
+        }
+        if (!steps.empty()) {
+            // Copy the steps that lead to `start`; the origin of the walk becomes the last one.
+            snapshot->nodes.emplace_back();
+            const PathNode *above = &snapshot->nodes.back();
+            for (size_t k = 0; k + 1 < steps.size(); ++k) {
+                snapshot->nodes.push_back(*steps[k]);
+                snapshot->nodes.back().parent = above;
+                above = &snapshot->nodes.back();
+            }
+            PathNode &origin = snapshot->nodes.front();
+            origin.key = steps.back()->key;
+            origin.index = steps.back()->index;
+            origin.parent = above;
         }
     }
-    s->explicitTable = true;
-    return retInt(v, static_cast<int>(s->paths.size()));
+    const int count = static_cast<int>(snapshot->entries.size());
+    s->snapshot = snapshot;
+    return retInt(v, count);
 }
 
 SQInteger g_ClearReferenceTable(HSQUIRRELVM v) {

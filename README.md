@@ -67,13 +67,14 @@ xcodebuild build -project KAGNativeiOS.xcodeproj -scheme KAGNativeiOS -configura
 Put `assets.pak` in `App/Resources/` to bundle it. Otherwise the app starts with an import screen
 (Files app, copy or link in place) and also picks up `assets.pak` copied into its Documents folder
 through Finder file sharing. When both an imported copy and a Documents copy exist, the most recently
-written or placed one is used; the in-game menu entry "Cambiar juego" returns to the selector.
+written or placed one is used. Leaving a game returns to the library.
 
 ## Diesel diagnostics
 
 Diesel games write every engine message (warnings such as unknown script methods or missing images,
 save and load timings, errors) to `Documents/DieselLogs/<game>-<hash>.txt`. The file is visible in
-the Files app and can be shared from the native menu with "Compartir registro".
+the Files app and can be shared from the game's controls (`…`). Its first line, like the meter in the
+same place, names the build.
 
 ## Measuring performance
 

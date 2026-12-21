@@ -8,6 +8,7 @@
 
 #include "DieselBind.h"
 #include "DieselVM.h"
+#include "FileUtil.h"
 
 namespace diesel {
 
@@ -679,6 +680,7 @@ static bool sniffImageSize(const std::string &realPath, float &outW, float &outH
 SpriteObj::~SpriteObj() { unloadMovie(); }
 
 void SpriteObj::unloadMovie() {
+    surfaceSource = 0;
     if (kind != Movie) return;
     if (vm && !vm->closing()) {
         MediaCommand c;
@@ -695,9 +697,28 @@ void SpriteObj::unloadMovie() {
     kind = Empty;
 }
 
+bool SpriteObj::showSurface(const std::string &name) {
+    SpriteObj *source = vm->findSurface(name);
+    if (!source || source == this) return false;
+    // The picture is shared, not copied: it keeps following the surface.
+    surfaceSource = source->id;
+    kind = source->kind;
+    screenVersion = source->screenVersion;
+    capture = false;
+    texture.clear();
+    srcX = srcY = 0;
+    srcW = width = source->srcW > 0 ? source->srcW : source->width;
+    srcH = height = source->srcH > 0 ? source->srcH : source->height;
+    return true;
+}
+
 bool SpriteObj::loadImage(const std::string &path) {
     if (!vm) return false;
     unloadMovie();
+    static const std::string kSurface = "suf://";
+    if (kind != Mask && path.compare(0, kSurface.size(), kSurface) == 0 && showSurface(path.substr(kSurface.size()))) {
+        return true;
+    }
     const SQPakEntry *e = vm->archive().find(path);
     if (!e) {
         // Scripts often omit the extension or use a different one than the packed file.
@@ -791,6 +812,11 @@ void SpriteObj::reflect(Reflector &r) {
     int copyId = static_cast<int>(copyTarget);
     r.integer("copyTarget", copyId);
     copyTarget = static_cast<uint32_t>(copyId);
+    if (surfaceSource || r.reading()) {
+        int sourceId = static_cast<int>(surfaceSource);
+        r.integer("surfaceSource", sourceId);
+        surfaceSource = static_cast<uint32_t>(sourceId);
+    }
     r.flag("delayRendering", delayRendering);
     r.str("rule", rule);
     r.num("ruleVague", ruleVague);
@@ -895,8 +921,12 @@ void SpriteObj::emit(std::vector<DrawItem> &out) const {
         case Screen:
             item.kind = DrawItem::Screen;
             item.mediaId = screenVersion;
-            item.liveCapture = capture;
-            if (vm) item.captureIndex = vm->captureIndex(*this);
+            // Only the surface itself takes captures; sprites showing it reuse the last one.
+            item.liveCapture = capture && !surfaceSource;
+            if (vm) {
+                auto *source = dynamic_cast<SpriteObj *>(vm->object(surfaceSource));
+                item.captureIndex = vm->captureIndex(source ? *source : *this);
+            }
             break;
         case Movie:
             item.kind = DrawItem::Movie;
@@ -904,7 +934,7 @@ void SpriteObj::emit(std::vector<DrawItem> &out) const {
             break;
         case RenderTarget:
             item.kind = DrawItem::Group;
-            item.mediaId = copyTarget;
+            item.mediaId = surfaceSource ? surfaceSource : copyTarget;
             break;
         default:
             item.kind = DrawItem::Image;
@@ -1974,20 +2004,8 @@ bool FileObj::open(const std::string &path, const std::string &mode) {
     data.clear();
     pos = 0;
     if (!real.empty()) {
-        FILE *f = std::fopen(real.c_str(), "rb");
-        if (f) {
-            std::fseek(f, 0, SEEK_END);
-            long n = std::ftell(f);
-            std::fseek(f, 0, SEEK_SET);
-            if (n > 0) {
-                data.resize(static_cast<size_t>(n));
-                if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
-            }
-            std::fclose(f);
-            if (mode.find('w') != std::string::npos) {
-                data.clear();
-                dirty = true;
-            }
+        // "w" starts empty: the old contents are not read, only replaced on close().
+        if (mode.find('w') == std::string::npos && readWholeFile(real, data)) {
             if (mode.find('a') != std::string::npos) pos = data.size();
             opened = true;
             writable = write;
@@ -1995,6 +2013,8 @@ bool FileObj::open(const std::string &path, const std::string &mode) {
             return true;
         }
         if (write) {
+            // An existing file that cannot be read must not be replaced by an empty one.
+            if (mode.find('w') == std::string::npos && fileExists(real)) return false;
             size_t slash = real.find_last_of('/');
             if (slash != std::string::npos) vm->ensureDirectory(real.substr(0, slash));
             opened = true;
@@ -2016,17 +2036,9 @@ bool FileObj::open(const std::string &path, const std::string &mode) {
 }
 
 void FileObj::close() {
-    if (opened && writable && !realPath.empty() && (dirty || !data.empty())) {
-        std::string tmp = realPath + ".tmp";
-        FILE *f = std::fopen(tmp.c_str(), "wb");
-        if (f) {
-            bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
-            std::fclose(f);
-            if (ok) {
-                std::remove(realPath.c_str());
-                std::rename(tmp.c_str(), realPath.c_str());
-            }
-        }
+    if (opened && writable && dirty && !realPath.empty() && !writeFileSafely(realPath, data.data(), data.size()) && vm) {
+        vm->log(LogError, "no se pudo escribir " + realPath.substr(realPath.find_last_of('/') + 1) +
+                              " (" + std::to_string(data.size()) + " bytes); se conserva la versión anterior");
     }
     opened = false;
     writable = false;

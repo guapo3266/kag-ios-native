@@ -21,11 +21,8 @@ enum PakEngine: String {
 
 /// One game found on the device.
 struct PakItem: Identifiable, Equatable {
-    enum Origin: String {
-        case bundled = "Incluido en la app"
-        case documents = "Carpeta de la app"
-        case imported = "Importado"
-        case linked = "Vinculado"
+    enum Origin {
+        case bundled, documents, imported, linked
     }
 
     let url: URL
@@ -48,7 +45,8 @@ final class PAKLibrary: ObservableObject {
     enum Phase: Equatable {
         case searching
         case library(message: String?)
-        case importing(String)
+        case copying(name: String)
+        case opening(id: String)
         case ready
     }
 
@@ -56,6 +54,8 @@ final class PAKLibrary: ObservableObject {
     @Published private(set) var items: [PakItem] = []
     @Published private(set) var session: GameSession?
     @Published private(set) var dieselSession: DieselSession?
+    @Published private(set) var covers: [String: UIImage] = [:]
+    @Published private(set) var titles: [String: String] = [:]
     @Published private(set) var lastPlayed: PakItem?
 
     static let bookmarksKey = "KAGLinkedPakBookmarks"
@@ -64,7 +64,14 @@ final class PAKLibrary: ObservableObject {
 
     private var scopedURLs: [URL] = []
     private var isOpening = false
-    private var activeName: String?
+
+    /// The game to go on with comes first.
+    var shelf: [PakItem] {
+        guard let last = lastPlayed else { return items }
+        return [last] + items.filter { $0.id != last.id }
+    }
+
+    func title(of item: PakItem) -> String { titles[item.id] ?? item.name }
 
     static var importFolder: URL? {
         guard let base = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -169,15 +176,51 @@ final class PAKLibrary: ObservableObject {
         return unique.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    private func refresh() {
+        items = scan()
+        let lastId = UserDefaults.standard.string(forKey: PAKLibrary.lastPlayedKey)
+        lastPlayed = items.first { $0.id == lastId }
+        for item in items {
+            if covers[item.id] == nil { covers[item.id] = GameCovers.image(for: item.id) }
+            titles[item.id] = GameCovers.title(for: item.id)
+        }
+    }
+
+    /// Names and sizes of the files that can arrive from outside the app (Finder, Files).
+    private static func folderContents() -> [String: Int] {
+        var sizes: [String: Int] = [:]
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        for url in pakFiles(in: documents) {
+            // A new URL each time: resource values are cached in the URL.
+            sizes[url.lastPathComponent] = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        }
+        return sizes
+    }
+
+    /// Keeps the library up to date while it is on screen. A file that is still being copied keeps
+    /// growing: it shows up once two looks in a row agree.
+    func watchFolder() async {
+        var shown = PAKLibrary.folderContents()
+        var previous = shown
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, case .library = phase else { continue }
+            let now = PAKLibrary.folderContents()
+            if now == previous && now != shown {
+                shown = now
+                refresh()
+            }
+            previous = now
+        }
+    }
+
     /// Rescans the device. `autoStart`: a single game starts immediately.
     func locate(autoStart: Bool = true, message: String? = nil) {
         guard !isOpening else { return }
         phase = .searching
         let begin = CACurrentMediaTime()
-        items = scan()
+        refresh()
         PerformanceMonitor.shared.addStartup("buscar .pak", seconds: CACurrentMediaTime() - begin)
-        let lastId = UserDefaults.standard.string(forKey: PAKLibrary.lastPlayedKey)
-        lastPlayed = items.first { $0.id == lastId }
         if autoStart, items.count == 1, let only = items.first {
             open(only)
         } else {
@@ -223,25 +266,28 @@ final class PAKLibrary: ObservableObject {
     func open(_ item: PakItem) {
         guard !isOpening else { return }
         isOpening = true
-        phase = .importing("Abriendo \(item.name)…")
+        phase = .opening(id: item.id)
         Task { @MainActor in
             let opened = await PAKLibrary.openArchive(item.url, engine: item.engine)
             self.isOpening = false
             if let message = opened.error {
-                self.phase = .library(message: "No se pudo abrir \(item.url.lastPathComponent): \(message)")
+                self.phase = .library(message: "\(item.url.lastPathComponent): \(message)")
                 return
             }
             UserDefaults.standard.set(item.id, forKey: PAKLibrary.lastPlayedKey)
             self.lastPlayed = item
-            self.activeName = item.url.lastPathComponent
             let begin = CACurrentMediaTime()
             if let archive = opened.kag {
                 let session = GameSession(assets: archive)
-                session.onExit = { [weak self] in self?.unmount() }
+                session.onExit = { [weak self] in
+                    self?.rememberScene()
+                    self?.unmount()
+                }
                 self.session = session
             } else if let archive = opened.diesel {
                 let session = DieselSession(archive: archive)
                 session.onExit = { [weak self] in self?.unmount() }
+                session.onLeavingScene = { [weak self] in self?.remember(scene: $0) }
                 self.dieselSession = session
             }
             PerformanceMonitor.shared.addStartup("crear sesión", seconds: CACurrentMediaTime() - begin)
@@ -249,21 +295,36 @@ final class PAKLibrary: ObservableObject {
         }
     }
 
-    /// Closes the running game and returns to the library ("Cambiar juego" in both engines).
+    /// Closes the running game and returns to the library.
     func unmount() {
         session = nil
         dieselSession = nil
-        let message = activeName.map { "Se cerró \($0). Elige otro juego o importa uno nuevo." }
-        activeName = nil
-        locate(autoStart: false, message: message)
+        locate(autoStart: false)
+    }
+
+    /// The running game's cover becomes `scene`, and its name the one the game gives itself.
+    private func remember(scene: CGImage) {
+        guard let item = lastPlayed, let title = session?.title ?? dieselSession?.title else { return }
+        GameCovers.store(title: title, for: item.id)
+        titles[item.id] = GameCovers.title(for: item.id)
+        Task { @MainActor in
+            if let cover = await GameCovers.store(scene: scene, for: item.id) { self.covers[item.id] = cover }
+        }
+    }
+
+    /// KAG sessions do not report their scene: it is read from the stage. (Diesel ones do, before
+    /// they empty it.)
+    func rememberScene() {
+        guard let png = session?.scene.snapshotPNG(maxWidth: 1280), let image = UIImage(data: png)?.cgImage else { return }
+        remember(scene: image)
     }
 
     /// Copies the picked file into Application Support/KAGGame/ (works after the source disappears).
     func importCopy(from url: URL) {
         guard let folder = PAKLibrary.importFolder, !isOpening else { return }
-        phase = .importing("Copiando \(url.lastPathComponent)…")
         let scoped = url.startAccessingSecurityScopedResource()
         let name = url.pathExtension.lowercased() == "pak" ? url.lastPathComponent : url.lastPathComponent + ".pak"
+        phase = .copying(name: (name as NSString).deletingPathExtension)
         let destination = folder.appendingPathComponent(name)
         Task.detached(priority: .userInitiated) {
             var failure: String?
@@ -281,7 +342,7 @@ final class PAKLibrary: ObservableObject {
                 case nil:
                     try? fm.removeItem(at: temporary)
                     throw NSError(domain: "PAKLibrary", code: 1,
-                                  userInfo: [NSLocalizedDescriptionKey: "no es un .pak de KAG (KAGPAK01) ni de Diesel (SQPAK01)"])
+                                  userInfo: [NSLocalizedDescriptionKey: "no es un juego de KAG ni de Diesel."])
                 }
                 if fm.fileExists(atPath: destination.path) {
                     try fm.removeItem(at: destination)
@@ -298,10 +359,10 @@ final class PAKLibrary: ObservableObject {
             let failed = failure
             await MainActor.run {
                 if let failed = failed {
-                    self.phase = .library(message: "La importación falló: \(failed)")
+                    self.phase = .library(message: "\(name): \(failed)")
                     return
                 }
-                self.items = self.scan()
+                self.refresh()
                 if let item = self.items.first(where: { $0.origin == .imported && $0.url.lastPathComponent == name }) {
                     self.open(item)
                 } else {
@@ -317,7 +378,7 @@ final class PAKLibrary: ObservableObject {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard PakEngine.detect(url) != nil else {
-            phase = .library(message: "\(url.lastPathComponent) no es un .pak de KAG ni de Diesel.")
+            phase = .library(message: "\(url.lastPathComponent): no es un juego de KAG ni de Diesel.")
             return
         }
         do {
@@ -326,10 +387,10 @@ final class PAKLibrary: ObservableObject {
             list.append(bookmark)
             UserDefaults.standard.set(list, forKey: PAKLibrary.bookmarksKey)
         } catch {
-            phase = .library(message: "No se pudo vincular el archivo: \(error.localizedDescription)")
+            phase = .library(message: "\(url.lastPathComponent): \(error.localizedDescription)")
             return
         }
-        items = scan()
+        refresh()
         if let item = items.first(where: { $0.origin == .linked && $0.url.lastPathComponent == url.lastPathComponent }) {
             open(item)
         } else {
@@ -354,7 +415,6 @@ struct PAKBootstrapView: View {
     @StateObject private var library = PAKLibrary()
     @State private var showImporter = false
     @State private var linkMode = false
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var allowedTypes: [UTType] {
         var types: [UTType] = []
@@ -374,13 +434,19 @@ struct PAKBootstrapView: View {
                 DieselContainerView(session: session)
                     .id(ObjectIdentifier(session))
             } else {
-                libraryScreen
+                LibraryView(library: library) { link in
+                    linkMode = link
+                    showImporter = true
+                }
             }
         }
         .onAppear {
             if library.phase == .searching {
                 library.locate()
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            library.rememberScene()
         }
         .onOpenURL { url in
             library.importCopy(from: url)
@@ -397,223 +463,5 @@ struct PAKBootstrapView: View {
                 library.phase = .library(message: error.localizedDescription)
             }
         }
-    }
-
-    private var libraryScreen: some View {
-        ZStack {
-            LinearGradient(colors: [GameTheme.panel, GameTheme.background],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
-                .ignoresSafeArea()
-            GeometryReader { proxy in
-                let wide = proxy.size.width >= 600 && typeSize < .xxLarge
-                let layout = wide
-                    ? AnyLayout(HStackLayout(alignment: .top, spacing: 32))
-                    : AnyLayout(VStackLayout(spacing: 20))
-                ScrollView {
-                    layout {
-                        introduction
-                        VStack(spacing: 12) {
-                            status
-                            if case .library = library.phase {
-                                gameList
-                                actions
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .frame(maxWidth: wide ? 900 : 520)
-                    .frame(maxWidth: .infinity, minHeight: max(0, proxy.size.height - 32))
-                    .padding(16)
-                }
-            }
-        }
-        .preferredColorScheme(.dark)
-    }
-
-    private var introduction: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Image(systemName: "books.vertical.fill")
-                .font(.system(size: 36, weight: .medium))
-                .foregroundStyle(GameTheme.accent)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("KAG Native")
-                    .font(.largeTitle.bold())
-                    .foregroundStyle(.white)
-                    .accessibilityAddTraits(.isHeader)
-                Text("Compilación \(BuildInfo.label) · motores KAG y Diesel")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.68))
-            }
-            if case .library = library.phase, library.items.isEmpty {
-                Text("Elige el archivo **.pak** de tu juego en la app Archivos.")
-                    .font(.body)
-                    .foregroundStyle(.white)
-                Text("También puedes copiarlo a la carpeta de la app desde Finder o iTunes y volver a buscarlo.")
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.72))
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    @ViewBuilder
-    private var status: some View {
-        switch library.phase {
-        case .searching:
-            ProgressView("Buscando juegos…")
-                .tint(GameTheme.accent)
-                .foregroundStyle(.white)
-        case .importing(let message):
-            ProgressView(message)
-                .tint(GameTheme.accent)
-                .foregroundStyle(.white)
-        case .library(let message):
-            if let message = message {
-                Text(message)
-                    .font(.callout)
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        case .ready:
-            ProgressView()
-        }
-    }
-
-    @ViewBuilder
-    private var gameList: some View {
-        if let last = library.lastPlayed, library.items.count > 1 {
-            Button {
-                HapticsManager.shared.buttonPress()
-                library.open(last)
-            } label: {
-                Label("Continuar: \(last.name)", systemImage: "play.fill")
-                    .font(.headline)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, minHeight: 52)
-                    .foregroundStyle(GameTheme.ink)
-                    .background(GameTheme.accent, in: RoundedRectangle(cornerRadius: 14))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(GameButtonStyle())
-            .accessibilityHint("Abre el último juego usado.")
-        }
-        ForEach(library.items) { item in
-            Button {
-                HapticsManager.shared.buttonPress()
-                library.open(item)
-            } label: {
-                PakRow(item: item, isLast: item.id == library.lastPlayed?.id)
-            }
-            .buttonStyle(GameButtonStyle())
-            .contextMenu {
-                if item.origin == .linked {
-                    Button(role: .destructive) {
-                        library.unlink(item)
-                    } label: {
-                        Label("Quitar vínculo", systemImage: "xmark.circle")
-                    }
-                }
-            }
-        }
-    }
-
-    private var actions: some View {
-        VStack(spacing: 10) {
-            importButton("Importar .pak", icon: "square.and.arrow.down", link: false)
-            importButton("Vincular sin copiar", icon: "link", link: true)
-            Button {
-                HapticsManager.shared.buttonPress()
-                library.locate(autoStart: false)
-            } label: {
-                Label("Buscar de nuevo", systemImage: "arrow.clockwise")
-                    .font(.body.weight(.medium))
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .foregroundStyle(GameTheme.accent)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(GameButtonStyle())
-        }
-        .padding(.top, 4)
-    }
-
-    private func importButton(_ title: String, icon: String, link: Bool) -> some View {
-        Button {
-            HapticsManager.shared.buttonPress()
-            linkMode = link
-            showImporter = true
-        } label: {
-            Label(title, systemImage: icon)
-                .font(.headline)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, minHeight: 52)
-                .foregroundStyle(link || !library.items.isEmpty ? Color.white : GameTheme.ink)
-                .background(link || !library.items.isEmpty ? GameTheme.control : GameTheme.accent,
-                            in: RoundedRectangle(cornerRadius: 14))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(GameButtonStyle())
-        .accessibilityHint(link ? "Conserva el archivo en su ubicación original." : "Guarda una copia dentro de la app.")
-    }
-}
-
-/// Library row: name, engine, size, date and where the file lives.
-private struct PakRow: View {
-    let item: PakItem
-    let isLast: Bool
-
-    private static let sizeFormatter: ByteCountFormatter = {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        return formatter
-    }()
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: item.engine == .kag ? "text.book.closed.fill" : "gamecontroller.fill")
-                .font(.system(size: 22, weight: .medium))
-                .foregroundStyle(GameTheme.accent)
-                .frame(width: 30)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text(item.name)
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    Text(item.engine.rawValue)
-                        .font(.caption.bold())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .foregroundStyle(GameTheme.ink)
-                        .background(GameTheme.accent, in: Capsule())
-                    if isLast {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.caption)
-                            .foregroundStyle(GameTheme.accent)
-                            .accessibilityLabel("Último usado")
-                    }
-                }
-                Text("\(PakRow.sizeFormatter.string(fromByteCount: item.size)) · \(item.date.formatted(date: .abbreviated, time: .shortened)) · \(item.origin.rawValue)")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.7))
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.5))
-                .accessibilityHidden(true)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
-        .background(GameTheme.control, in: RoundedRectangle(cornerRadius: 14))
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
     }
 }

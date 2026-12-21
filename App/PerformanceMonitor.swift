@@ -2,9 +2,9 @@ import KAGCore
 import QuartzCore
 import SwiftUI
 
-/// Identifies the installed build in the menu, the start screen and the performance overlay.
+/// Identifies the installed build in the KAG menu, the performance overlay and the Diesel log.
 enum BuildInfo {
-    static let label = "multi-motor-20"
+    static let label = "multi-motor-21"
 }
 
 /// Main-thread timing for the diagnostics overlay: per-category buckets (image decoding, text

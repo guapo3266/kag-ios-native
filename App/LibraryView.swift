@@ -1,0 +1,146 @@
+import SwiftUI
+
+/// Neutral surfaces for the app's own screens: the colour comes from the games.
+enum Shell {
+    static let surface = Color(white: 0.11)
+    static let raised = Color(white: 0.2)
+    static let corner: CGFloat = 10
+}
+
+/// A shelf of covers, the last game played first, and a place at the end for one more.
+struct LibraryView: View {
+    @ObservedObject var library: PAKLibrary
+    /// Asks for a file. `true` plays it where it is, without a copy in the app.
+    let addGame: (Bool) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var openingId: String? {
+        if case .opening(let id) = library.phase { return id }
+        return nil
+    }
+
+    private var busy: Bool {
+        if case .library = library.phase { return false }
+        return true
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let height = min(proxy.size.height * 0.64, 340)
+            let cover = CGSize(width: height * 16 / 9, height: height)
+            ScrollViewReader { scroll in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 20) {
+                        if case .copying(let name) = library.phase {
+                            tile(title: name, size: cover) {
+                                ProgressView().tint(.white)
+                            }
+                            .id("copying")
+                        }
+                        ForEach(library.shelf) { item in
+                            game(item, size: cover)
+                        }
+                        if library.phase != .searching {
+                            add(size: library.items.isEmpty ? cover : CGSize(width: height * 0.56, height: height))
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .frame(minWidth: proxy.size.width, minHeight: proxy.size.height)
+                }
+                .onChange(of: library.phase) { phase in
+                    if case .copying = phase { scroll.scrollTo("copying") }
+                }
+            }
+            if case .library(let message?) = library.phase {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.8))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .frame(maxWidth: 560)
+                    .padding(.bottom, 8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: library.phase)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: library.items)
+        .task { await library.watchFolder() }
+    }
+
+    private func game(_ item: PakItem, size: CGSize) -> some View {
+        let title = library.title(of: item)
+        let image = library.covers[item.id]
+        return Button {
+            HapticsManager.shared.buttonPress()
+            library.open(item)
+        } label: {
+            // Without a cover yet, the title takes its place instead of repeating below.
+            tile(title: image == nil ? nil : title, size: size) {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Text(title)
+                        .font(.title2.weight(.semibold))
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(4)
+                        .minimumScaleFactor(0.7)
+                        .padding(20)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                }
+                if openingId == item.id {
+                    Color.black.opacity(0.4)
+                    ProgressView().tint(.white)
+                }
+            }
+        }
+        .buttonStyle(GameButtonStyle())
+        .allowsHitTesting(!busy)
+        .opacity(openingId == nil || openingId == item.id ? 1 : 0.25)
+        .accessibilityLabel(title)
+        .contextMenu {
+            if item.origin == .linked {
+                Button(role: .destructive) {
+                    library.unlink(item)
+                } label: {
+                    Label("Quitar", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    private func add(size: CGSize) -> some View {
+        Menu {
+            Button { addGame(false) } label: { Label("Copiar a la app", systemImage: "square.and.arrow.down") }
+            Button { addGame(true) } label: { Label("Usar sin copiar", systemImage: "link") }
+        } label: {
+            tile(title: library.items.isEmpty ? ".pak" : nil, size: size) {
+                Image(systemName: "plus")
+                    .font(.system(size: 28, weight: .light))
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+        }
+        .disabled(busy)
+        .opacity(openingId == nil ? 1 : 0.25)
+        .accessibilityLabel("Añadir juego")
+    }
+
+    private func tile<Content: View>(title: String?, size: CGSize, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ZStack { content() }
+                .frame(width: size.width, height: size.height)
+                .background(Shell.surface)
+                .clipShape(RoundedRectangle(cornerRadius: Shell.corner, style: .continuous))
+            // The line stays reserved, so covers with and without a title keep the same height.
+            Text(title ?? " ")
+                .font(.headline)
+                .lineLimit(1)
+                .frame(width: size.width, alignment: .leading)
+                .accessibilityHidden(title == nil)
+        }
+        .foregroundStyle(.white)
+        .contentShape(Rectangle())
+    }
+}

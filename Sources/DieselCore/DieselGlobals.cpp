@@ -8,6 +8,7 @@
 
 #include "DieselBind.h"
 #include "DieselVM.h"
+#include "FileUtil.h"
 
 namespace diesel {
 
@@ -150,17 +151,7 @@ SQInteger g_SetSavePathRoot(HSQUIRRELVM v) {
 
 bool readAny(DieselVM *d, const std::string &path, std::vector<uint8_t> &out) {
     std::string real = d->sandboxPath(path);
-    if (!real.empty()) {
-        FILE *f = std::fopen(real.c_str(), "rb");
-        if (f) {
-            out.clear();
-            uint8_t buf[65536];
-            size_t n;
-            while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.insert(out.end(), buf, buf + n);
-            std::fclose(f);
-            return true;
-        }
-    }
+    if (!real.empty() && readWholeFile(real, out)) return true;
     return d->archive().readPath(path, out);
 }
 
@@ -169,17 +160,7 @@ bool writeSandbox(DieselVM *d, const std::string &path, const std::vector<uint8_
     if (real.empty()) return false;
     size_t slash = real.find_last_of('/');
     if (slash != std::string::npos) d->ensureDirectory(real.substr(0, slash));
-    std::string tmp = real + ".tmp";
-    FILE *f = std::fopen(tmp.c_str(), "wb");
-    if (!f) return false;
-    bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
-    std::fclose(f);
-    if (!ok) {
-        std::remove(tmp.c_str());
-        return false;
-    }
-    std::remove(real.c_str());
-    return std::rename(tmp.c_str(), real.c_str()) == 0;
+    return writeFileSafely(real, data.data(), data.size());
 }
 
 SQInteger g_FileCopy(HSQUIRRELVM v) {
@@ -217,8 +198,7 @@ SQInteger g_FileMove(HSQUIRRELVM v) {
     if (src == dst) return retBool(v, true);
     size_t slash = dst.find_last_of('/');
     if (slash != std::string::npos) d->ensureDirectory(dst.substr(0, slash));
-    std::remove(dst.c_str());
-    return retBool(v, std::rename(src.c_str(), dst.c_str()) == 0);
+    return retBool(v, replaceFile(src, dst));
 }
 
 bool deepEqual(HSQUIRRELVM v, SQInteger ia, SQInteger ib, std::set<std::pair<const void *, const void *>> &seen,

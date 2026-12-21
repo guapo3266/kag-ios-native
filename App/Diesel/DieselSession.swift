@@ -113,8 +113,8 @@ final class DieselSession: ObservableObject {
         didSet {
             audio.muted = muted
             movies.setMuted(muted)
-            // Turning "Silencio" off is the player asking for sound: also recover a session that
-            // iOS left interrupted, as "Reanudar audio" does.
+            // Unmuting is the player asking for sound: also recover a session that iOS left
+            // interrupted.
             if oldValue && !muted { resumeAudio() }
         }
     }
@@ -124,6 +124,8 @@ final class DieselSession: ObservableObject {
     @Published private(set) var title: String
 
     var onExit: (() -> Void)?
+    /// The scene on screen when the player leaves the game or the app.
+    var onLeavingScene: ((CGImage) -> Void)?
     /// Documents/DieselLogs/<game>.txt (nil if Documents is unavailable).
     var logURL: URL? { logFile?.url }
 
@@ -287,11 +289,6 @@ final class DieselSession: ObservableObject {
         }
         scene.resetClock()
         pollEngine()
-        // New key: the gestures changed, so players who saw the previous hint get this one once.
-        if !UserDefaults.standard.bool(forKey: "DieselGestureHintShown2") {
-            UserDefaults.standard.set(true, forKey: "DieselGestureHintShown2")
-            showToast("Arrastra con dos dedos para el historial. Para abrir el menú, desliza un dedo hacia abajo desde el borde superior.")
-        }
     }
 
     /// Called by the scene once per frame.
@@ -409,6 +406,19 @@ final class DieselSession: ObservableObject {
 
     // MARK: menu actions
 
+    /// One wheel notch up, which is how Diesel games open their history (a two-finger drag sends
+    /// the same).
+    func openHistory() {
+        showMenu = false
+        engine?.setMouse(x: Float(scene.size.width / 2), y: Float(scene.size.height / 2), left: false, right: false, wheel: 1)
+    }
+
+    private func reportScene() {
+        guard startupError == nil, engine != nil, let onLeavingScene, let view,
+              let image = view.texture(from: scene, crop: CGRect(origin: .zero, size: scene.size))?.cgImage() else { return }
+        onLeavingScene(image)
+    }
+
     func resumeAudio() {
         needsAudioResume = false
         audio.resumeFromUser()
@@ -456,6 +466,7 @@ final class DieselSession: ObservableObject {
     /// Leaves the game. The script's close callback runs only when the player leaves from the
     /// menu: a script that asked to exit has already done its own closing.
     func exitGame(scriptRequested: Bool = false) {
+        reportScene()
         if !scriptRequested, let engine = engine {
             _ = engine.invokeCloseCallback()
         }
@@ -483,6 +494,7 @@ final class DieselSession: ObservableObject {
     /// Control Center, Notification Center, a call banner or the app switcher covers the game:
     /// touches in flight are dropped and the game clock stops (sound goes on, as iOS decides).
     func resignActive() {
+        if !inactive { reportScene() }
         inactive = true
         clearInput()
         PerformanceMonitor.shared.pauseFrameClock()

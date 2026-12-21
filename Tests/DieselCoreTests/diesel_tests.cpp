@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -2160,6 +2161,79 @@ TEST(named_surface_setSurface_attaches_and_detaches_without_clobbering_texture) 
     CHECK_EQ(env.host.errors(), 0);
 }
 
+TEST(sprite_created_from_a_surface_shares_its_picture) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    w.add("media/image/hero.png", bytes("\x89PNG"), "image", "png", 64, 64);
+    Env env(w, "surface_scheme");
+    CHECK(env.run(R"(
+        shot <- SQSprite("shot"); shot.createScreen(); shot.setPriority(5);
+        blur <- SQSprite("blur"); r1 <- blur.create("suf://shot", -1, -1, -1, -1); blur.setPriority(5);
+        group <- SQSpriteRenderTarget("group"); group.create(128, 96, 0); group.setPriority(2);
+        actor <- SQSprite("actor"); actor.create("media/image/hero.png"); actor.setSurface("group");
+        twin <- SQSprite("twin"); r2 <- twin.create("suf://group"); twin.setPriority(3);
+        size <- twin.getWidth() + "x" + twin.getHeight();
+    )"));
+    CHECK_EQ(env.eval("r1"), std::string("0"));
+    CHECK_EQ(env.eval("r2"), std::string("0"));
+    CHECK_EQ(env.eval("size"), std::string("128x96"));
+    CHECK(!env.host.contains("imagen no encontrada"));
+
+    auto look = [&](uint32_t &shots, uint32_t &live, std::set<uint32_t> &versions, uint32_t &groups, uint32_t &twinSource) {
+        env.vm->tick(1.0 / 60);
+        env.vm->tick(1.0 / 60);
+        shots = live = groups = twinSource = 0;
+        versions.clear();
+        std::set<uint32_t> order;
+        for (const auto &item : env.vm->drawItems()) {
+            if (item.kind == DrawItem::Screen) {
+                ++shots;
+                live += item.liveCapture;
+                versions.insert(item.mediaId);
+                order.insert(item.captureIndex);
+            } else if (item.kind == DrawItem::Group) {
+                ++groups;
+                if (item.mediaId) twinSource = item.mediaId;
+            }
+        }
+        CHECK(order.size() <= 1);  // whichever is drawn first, the capture is the surface's own
+    };
+    uint32_t shots, live, groups, twinSource;
+    std::set<uint32_t> versions;
+    look(shots, live, versions, groups, twinSource);
+    CHECK_EQ(shots, 2u);
+    CHECK_EQ(live, 1u);  // one capture per frame, shared by both
+    CHECK_EQ(versions.size(), size_t(1));
+    CHECK_EQ(groups, 2u);
+    CHECK_EQ(env.eval("group.getObjectId()"), std::to_string(twinSource));
+
+    // The link survives a save, whatever ids the restored objects get.
+    CHECK(env.run(R"(
+        saved <- { a = blur, b = shot, c = twin, d = group };
+        restored <- {};
+        ok <- SerializeRootTable("surface.dat", saved, null, null)
+              && DeserializeRootTable("surface.dat", restored, null, null);
+        saved = null; shot = null; blur = null; twin = null; group = null; actor = null;
+    )"));
+    CHECK_EQ(env.eval("ok"), std::string("true"));
+    look(shots, live, versions, groups, twinSource);
+    CHECK_EQ(shots, 2u);
+    CHECK_EQ(live, 1u);
+    CHECK_EQ(versions.size(), size_t(1));
+    CHECK_EQ(env.eval("restored.d.getObjectId()"), std::to_string(twinSource));
+
+    // Losing the surface leaves its last picture; loading an image drops the link.
+    CHECK(env.run("delete restored.b;"));
+    look(shots, live, versions, groups, twinSource);
+    CHECK_EQ(shots, 1u);
+    CHECK_EQ(live, 0u);
+    CHECK(env.run("restored.a.create(\"media/image/hero.png\"); missing <- SQSprite(\"m\").create(\"suf://nobody\");"));
+    look(shots, live, versions, groups, twinSource);
+    CHECK_EQ(shots, 0u);
+    CHECK_EQ(env.eval("missing"), std::string("-1"));
+    CHECK(env.host.contains("imagen no encontrada: suf://nobody"));
+}
+
 TEST(named_mask_displacement_and_copy_target_resolve_and_serialize) {
     SQPakWriter w;
     w.addText("setting.ini", kSetting, "config", "ini");
@@ -3022,6 +3096,101 @@ TEST(load_hands_restored_transition_timer_to_last_action_info) {
 
 // A draw item that skips the transform fill (a particle the 3D camera cannot project) must not
 // fall back to "disable", which the iOS layer draws as a plain replace of the destination.
+TEST(sqfile_failed_write_keeps_previous_contents) {
+    // A folder in the place of the temporary file makes the write fail on every system.
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "safe_write");
+    const fs::path saved = env.dir / "save" / "data" / "slot.bin";
+    CHECK(env.run(R"(
+        function put(text) { local f = SQFile(); local ok = f.open("data/slot.bin", "w"); f.writeString(text, true); f.close(); return ok; }
+        First <- put("first version");
+    )"));
+    CHECK_EQ(env.eval("First"), std::string("0"));
+    const std::string before = readFile(saved);
+    CHECK(before.find("first version") == 0);
+    CHECK(!fs::exists(saved.string() + ".tmp"));
+
+    fs::create_directories(saved.string() + ".tmp");
+    CHECK(env.run("put(\"second\");"));
+    CHECK_EQ(readFile(saved), before);
+    CHECK_EQ(env.host.errors(), 1);
+    CHECK(env.host.contains("slot.bin"));
+    CHECK(env.run("Table <- { a = 1 };\nSaved <- SerializeRootTable(\"data/slot.bin\", Table, null, null);"));
+    CHECK_EQ(env.eval("Saved"), std::string("false"));
+    CHECK_EQ(readFile(saved), before);
+
+    // Opening for update and closing without writing leaves the file alone.
+    const int errors = env.host.errors();
+    CHECK(env.run("local f = SQFile(); Update <- f.open(\"data/slot.bin\", \"r+\"); Head <- f.readString(false); f.close();"));
+    CHECK_EQ(env.eval("Update"), std::string("0"));
+    CHECK_EQ(env.eval("Head"), std::string("first version"));
+    CHECK_EQ(env.host.errors(), errors);
+
+    fs::remove(saved.string() + ".tmp");
+    CHECK(env.run("put(\"2\");"));
+    CHECK_EQ(readFile(saved).size(), size_t(2));  // replaced, not written over the old one
+    CHECK(!fs::exists(saved.string() + ".tmp"));
+}
+
+TEST(sqfile_does_not_open_folders) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "open_folder");
+    fs::create_directories(env.dir / "save" / "data" / "folder");
+    CHECK(env.run("local f = SQFile();\nRead <- f.open(\"data/folder\", \"r\");\nUpdate <- f.open(\"data/folder\", \"r+\");\nf.close();"));
+    CHECK_EQ(env.eval("Read"), std::string("-1"));
+    CHECK_EQ(env.eval("Update"), std::string("-1"));
+    CHECK(fs::is_directory(env.dir / "save" / "data" / "folder"));
+}
+
+TEST(serializer_reference_table_of_a_subtable_uses_root_paths) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "serializer_subroot");
+    CHECK(env.run(R"(
+        gWorld <- { zone = { heroes = [{ hp = 1 }, { hp = 2 }] } };
+        CreateReferenceTable(gWorld.zone);
+        pack <- { hero = gWorld.zone.heroes[1], zone = gWorld.zone };
+        ok <- SerializeRootTable("sub.dat", pack, null, null);
+        ClearReferenceTable();
+        back <- {};
+        ok = ok && DeserializeRootTable("sub.dat", back, null, null);
+    )"));
+    CHECK_EQ(env.eval("ok"), std::string("true"));
+    CHECK_EQ(env.eval("back.zone == gWorld.zone"), std::string("true"));
+    CHECK_EQ(env.eval("back.hero == gWorld.zone.heroes[1]"), std::string("true"));
+    CHECK_EQ(env.host.errors() + env.host.warnings(), 0);
+}
+
+TEST(serializer_same_state_gives_same_bytes) {
+    SQPakWriter w;
+    w.addText("setting.ini", kSetting, "config", "ini");
+    Env env(w, "serializer_stable");
+    CHECK(env.run(R"(
+        class Node { name = null; next = null; constructor(n) { name = n; } function hello() { return name; } }
+        function counter(n) { return function():(n) { return n; }; }
+        local a = Node("a"), b = Node("b");
+        a.next = b; b.next = a;
+        many <- {};
+        for (local i = 0; i < 300; i++) many["k" + i] <- { id = i, node = i % 2 ? a : b, text = "k" + (i % 7), f = 0.5 * i };
+        pack <- { nodes = [a, b, a.weakref()], many = many, call = counter(5) };
+        one <- SerializeRootTable("one.dat", pack, null, null);
+        two <- SerializeRootTable("two.dat", pack, null, null);
+        back <- {};
+        read <- DeserializeRootTable("one.dat", back, null, null);
+    )"));
+    CHECK_EQ(env.eval("one && two && read"), std::string("true"));
+    const std::string first = readFile(env.dir / "save" / "one.dat");
+    CHECK(first.size() > 1000);
+    CHECK(first == readFile(env.dir / "save" / "two.dat"));
+    CHECK_EQ(env.eval("back.nodes[0].next.next == back.nodes[0] && back.nodes[2] == back.nodes[0]"), std::string("true"));
+    CHECK_EQ(env.eval("back.many.len() + \",\" + back.many.k299.id + \",\" + back.many.k299.text + \",\" + (back.many.k299.node == back.nodes[0])"),
+             std::string("300,299,k5,true"));
+    CHECK_EQ(env.eval("back.call()"), std::string("5"));
+    CHECK_EQ(env.host.errors() + env.host.warnings(), 0);
+}
+
 TEST(draw_items_default_to_normal_blend) {
     DrawItem item;
     CHECK(item.blend == 1);

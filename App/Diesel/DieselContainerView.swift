@@ -1,10 +1,12 @@
 import SwiftUI
 import UIKit
 
-/// Full-screen Diesel game: stage, native menu (swipe down), script message boxes, diagnostics.
+/// Full-screen Diesel game: stage, controls beside it, script message boxes, diagnostics.
 struct DieselContainerView: View {
     @ObservedObject var session: DieselSession
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var asking: Bool { session.messageBox != nil || session.startupError != nil }
 
     var body: some View {
         ZStack {
@@ -12,16 +14,11 @@ struct DieselContainerView: View {
             DieselStageView(session: session)
                 .ignoresSafeArea()
 
-            menuButton
-
-            if session.needsAudioResume {
-                Button { session.resumeAudio() } label: {
-                    Label("Reanudar audio", systemImage: "speaker.wave.2")
-                }
-                .buttonStyle(.borderedProminent)
-                .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-            }
+            DieselControls(session: session)
+                .ignoresSafeArea()
+                .opacity(asking ? 0 : 1)
+                .allowsHitTesting(!asking)
+                .accessibilityHidden(asking)
 
             if session.showPerformance {
                 TimelineView(.periodic(from: .now, by: 0.5)) { _ in
@@ -42,11 +39,6 @@ struct DieselContainerView: View {
                     .transition(.opacity)
             }
 
-            if session.showMenu {
-                DieselMenuView(session: session)
-                    .transition(.opacity)
-            }
-
             if let error = session.startupError {
                 startupErrorView(error)
             }
@@ -60,7 +52,7 @@ struct DieselContainerView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
                         .multilineTextAlignment(.center)
-                        .background(GameTheme.panel.opacity(0.95), in: RoundedRectangle(cornerRadius: 14))
+                        .background(Shell.raised.opacity(0.95), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .foregroundColor(.white)
                         .padding(.horizontal, 24)
                         .padding(.bottom, 12)
@@ -88,58 +80,198 @@ struct DieselContainerView: View {
         }
     }
 
-    /// Menu button only where the letterbox leaves room for it (never over the game).
-    private var menuButton: some View {
-        GeometryReader { proxy in
-            let canvas = session.scene.size
-            let margin = (proxy.size.width - proxy.size.height * canvas.width / max(1, canvas.height)) / 2
-            if margin >= 52 && !session.showMenu && session.messageBox == nil {
-                Button {
-                    session.openMenu()
-                } label: {
-                    Image(systemName: "line.3.horizontal")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(GameTheme.accent)
-                        .frame(width: 44, height: 44)
-                        .background(GameTheme.panel.opacity(0.92), in: Circle())
-                        .overlay(Circle().strokeBorder(.white.opacity(0.22)))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(GameButtonStyle())
-                .accessibilityLabel("Abrir menú")
-                .padding(.trailing, (margin - 44) / 2)
-                .padding(.bottom, 8)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-            }
-        }
-    }
-
     private func startupErrorView(_ message: String) -> some View {
-        VStack(spacing: 14) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 32))
-                .foregroundStyle(GameTheme.accent)
+        VStack(alignment: .leading, spacing: 20) {
             Text(message)
                 .font(.body)
-                .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             Button {
                 HapticsManager.shared.buttonPress()
                 session.exitGame()
             } label: {
-                Label("Volver a la biblioteca", systemImage: "books.vertical")
+                Text("Volver")
                     .font(.headline)
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                    .foregroundStyle(GameTheme.ink)
-                    .background(GameTheme.accent, in: RoundedRectangle(cornerRadius: 14))
+                    .frame(minWidth: 120, minHeight: 44)
+                    .foregroundStyle(.black)
+                    .background(.white, in: RoundedRectangle(cornerRadius: Shell.corner, style: .continuous))
             }
             .buttonStyle(GameButtonStyle())
         }
         .foregroundStyle(.white)
-        .padding(20)
-        .frame(maxWidth: 420)
-        .background(GameTheme.panel, in: RoundedRectangle(cornerRadius: 22))
+        .frame(maxWidth: 480, alignment: .leading)
         .padding(24)
+    }
+}
+
+/// The app's controls sit in the black bar beside the game (or under it on an iPad), so they never
+/// cover it. A 16:9 screen has no bar: there they come out over the edge of the game, and a handle
+/// at the top shows for a moment where to pull from.
+private struct DieselControls: View {
+    @ObservedObject var session: DieselSession
+    @State private var leading = false
+    @State private var showHandle = true
+    @State private var confirmation: Confirmation?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private enum Confirmation {
+        case exit, restart
+        var verb: String { self == .exit ? "Salir" : "Reiniciar" }
+    }
+
+    private enum Place: Equatable {
+        case side(CGFloat), bottom(CGFloat), over
+
+        init(view: CGSize, canvas: CGSize) {
+            let scale = min(view.width / max(1, canvas.width), view.height / max(1, canvas.height))
+            let side = (view.width - canvas.width * scale) / 2
+            let bottom = (view.height - canvas.height * scale) / 2
+            if side >= 52 {
+                self = .side(side)
+            } else if bottom >= 52 {
+                self = .bottom(bottom)
+            } else {
+                self = .over
+            }
+        }
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack {
+                if session.showMenu {
+                    // The game is on hold.
+                    Color.black.opacity(0.5)
+                        .onTapGesture { session.showMenu = false }
+                        .accessibilityHidden(true)
+                }
+                dock(Place(view: proxy.size, canvas: session.scene.size))
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: session.showMenu)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.4), value: showHandle)
+        .accessibilityAction(.escape) { session.showMenu = false }
+        .onAppear { leading = DieselControls.sensorsOnTheRight }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            Task { @MainActor in
+                // The interface turns a moment after the device.
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                leading = DieselControls.sensorsOnTheRight
+            }
+        }
+        .confirmationDialog("Se perderá lo que no hayas guardado.",
+                            isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
+                            titleVisibility: .visible, presenting: confirmation) { choice in
+            Button(choice.verb, role: .destructive) {
+                if choice == .exit { session.exitGame() } else { session.restart() }
+            }
+            Button("Cancelar", role: .cancel) {}
+        }
+    }
+
+    /// The controls keep away from the notch or the Dynamic Island.
+    private static var sensorsOnTheRight: Bool {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        return scene?.interfaceOrientation == .landscapeLeft
+    }
+
+    @ViewBuilder
+    private func dock(_ place: Place) -> some View {
+        let open = session.showMenu
+        let edge: HorizontalAlignment = leading ? .leading : .trailing
+        let corner = Alignment(horizontal: edge, vertical: .bottom)
+        let middle = Alignment(horizontal: edge, vertical: .center)
+        switch place {
+        case .side(let width):
+            VStack(spacing: 6) { controls(open: open) }
+                .frame(width: width)
+                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: corner)
+        case .bottom(let height):
+            HStack(spacing: 10) { controls(open: open) }
+                .frame(height: height)
+                .padding(.horizontal, 20)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: corner)
+        case .over:
+            if open || session.needsAudioResume {
+                VStack(spacing: 6) { controls(open: open) }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 6)
+                    .background(Color.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+                    .padding(10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: middle)
+            } else if showHandle {
+                handle
+            }
+        }
+    }
+
+    private var handle: some View {
+        Capsule()
+            .fill(Color.white.opacity(0.6))
+            .shadow(color: .black.opacity(0.6), radius: 3)
+            .frame(width: 44, height: 5)
+            .padding(.top, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                showHandle = false
+            }
+    }
+
+    @ViewBuilder
+    private func controls(open: Bool) -> some View {
+        if open {
+            control("rectangle.portrait.and.arrow.right", "Salir del juego") { confirmation = .exit }
+            control("arrow.counterclockwise", "Reiniciar") { confirmation = .restart }
+            // Apart from the two that end the run.
+            Color.clear.frame(width: 8, height: 8)
+            Menu {
+                Toggle(isOn: Binding(get: { session.showPerformance }, set: { session.showPerformance = $0; session.showMenu = false })) {
+                    Label("Medidor", systemImage: "speedometer")
+                }
+                if let url = session.logURL {
+                    ShareLink(item: url) { Label("Compartir registro", systemImage: "doc.text") }
+                }
+            } label: {
+                icon("ellipsis", "Diagnóstico")
+            }
+            .onAppear { session.flushLog() }
+            control("text.bubble", "Historial") { session.openHistory() }
+        }
+        // iOS cut the sound and only the player can bring it back: the crossed speaker stays in
+        // sight, menu or not.
+        if open || session.needsAudioResume {
+            let silent = session.muted || session.needsAudioResume
+            control(silent ? "speaker.slash.fill" : "speaker.wave.2.fill", silent ? "Activar sonido" : "Silenciar") {
+                if session.needsAudioResume { session.resumeAudio() } else { session.muted.toggle() }
+            }
+        }
+        control(open ? "xmark" : "line.3.horizontal", open ? "Cerrar menú" : "Menú", dim: !open) {
+            if open { session.showMenu = false } else { session.openMenu() }
+        }
+        .keyboardShortcut(.cancelAction)
+    }
+
+    private func control(_ symbol: String, _ name: String, dim: Bool = false, action: @escaping () -> Void) -> some View {
+        Button {
+            HapticsManager.shared.buttonPress()
+            action()
+        } label: {
+            icon(symbol, name, dim: dim)
+        }
+        .buttonStyle(GameButtonStyle())
+    }
+
+    private func icon(_ symbol: String, _ name: String, dim: Bool = false) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 19, weight: .regular))
+            .foregroundStyle(.white.opacity(dim ? 0.5 : 0.95))
+            .frame(width: 46, height: 46)
+            .contentShape(Rectangle())
+            .accessibilityLabel(name)
+            .accessibilityShowsLargeContentViewer { Label(name, systemImage: symbol) }
     }
 }
 
@@ -167,8 +299,8 @@ struct DieselMessageBoxView: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.55).ignoresSafeArea()
-            VStack(alignment: .leading, spacing: 14) {
+            Color.black.opacity(0.5).ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 16) {
                 if !box.title.isEmpty {
                     Text(box.title)
                         .font(.headline)
@@ -189,10 +321,10 @@ struct DieselMessageBoxView: View {
                         } label: {
                             Text(button.title)
                                 .font(.headline)
-                                .frame(maxWidth: .infinity, minHeight: 48)
-                                .foregroundStyle(button.primary ? GameTheme.ink : Color.white)
-                                .background(button.primary ? GameTheme.accent : GameTheme.control,
-                                            in: RoundedRectangle(cornerRadius: 13))
+                                .frame(maxWidth: .infinity, minHeight: 46)
+                                .foregroundStyle(button.primary ? Color.black : Color.white)
+                                .background(button.primary ? Color.white : Shell.raised,
+                                            in: RoundedRectangle(cornerRadius: Shell.corner, style: .continuous))
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(GameButtonStyle())
@@ -200,141 +332,11 @@ struct DieselMessageBoxView: View {
                 }
             }
             .foregroundStyle(.white)
-            .padding(18)
-            .frame(maxWidth: 460)
-            .background(GameTheme.panel, in: RoundedRectangle(cornerRadius: 20))
-            .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.12)))
+            .padding(20)
+            .frame(maxWidth: 440)
+            .background(Shell.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .padding(20)
         }
         .accessibilityAddTraits(.isModal)
-    }
-}
-
-/// Native Diesel menu (independent of the game's own menus).
-struct DieselMenuView: View {
-    @ObservedObject var session: DieselSession
-    @State private var confirmExit = false
-    @State private var confirmRestart = false
-
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.64)
-                .ignoresSafeArea()
-                .onTapGesture { session.showMenu = false }
-                .accessibilityHidden(true)
-            VStack(spacing: 12) {
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        // Long game titles wrap to a second line (shrinking a little first) and only
-                        // then end in "…", instead of being cut on one line.
-                        Text(session.title)
-                            .font(.title3.bold())
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
-                            .truncationMode(.tail)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityAddTraits(.isHeader)
-                        Text("Diesel · compilación \(BuildInfo.label)")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.68))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .layoutPriority(1)
-                    Button {
-                        HapticsManager.shared.buttonPress()
-                        session.showMenu = false
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 16, weight: .semibold))
-                            .frame(width: 44, height: 44)
-                            .background(GameTheme.control, in: Circle())
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(GameButtonStyle())
-                    .accessibilityLabel("Cerrar menú")
-                    .keyboardShortcut(.cancelAction)
-                }
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                    item("Reiniciar", "arrow.counterclockwise") { confirmRestart = true }
-                    item("Cambiar juego", "books.vertical") { confirmExit = true }
-                    item(session.muted ? "Activar audio" : "Silencio", session.muted ? "speaker.wave.2" : "speaker.slash",
-                         active: session.muted) {
-                        session.muted.toggle()
-                        session.showMenu = false
-                    }
-                    item(session.showPerformance ? "Ocultar medidor" : "Medidor de rendimiento", "speedometer",
-                         active: session.showPerformance) {
-                        session.showPerformance.toggle()
-                        session.showMenu = false
-                    }
-                    if let url = session.logURL {
-                        ShareLink(item: url) {
-                            itemLabel("Compartir registro", "doc.text.magnifyingglass")
-                        }
-                        .buttonStyle(GameButtonStyle())
-                        .accessibilityHint("Envía el registro de diagnóstico del motor")
-                    }
-                }
-                .onAppear { session.flushLog() }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Un dedo: tocar = clic / avanzar texto · deslizar hacia abajo desde el borde superior = este menú (también el botón ☰ del margen)")
-                    Text("Dos dedos: arrastrar arriba o abajo = rueda (historial) · tocar = clic derecho")
-                }
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.7))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .combine)
-            }
-            .padding(16)
-            .frame(maxWidth: 560)
-            .background(GameTheme.panel, in: RoundedRectangle(cornerRadius: 22))
-            .overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(.white.opacity(0.12)))
-            .padding(16)
-        }
-        .foregroundStyle(.white)
-        .accessibilityAddTraits(.isModal)
-        .confirmationDialog("¿Reiniciar el juego? Se perderá el progreso no guardado.", isPresented: $confirmRestart,
-                            titleVisibility: .visible) {
-            Button("Reiniciar", role: .destructive) { session.restart() }
-            Button("Cancelar", role: .cancel) {}
-        }
-        .confirmationDialog("¿Cerrar el juego y volver a la biblioteca? Se perderá el progreso no guardado.",
-                            isPresented: $confirmExit, titleVisibility: .visible) {
-            Button("Cambiar juego", role: .destructive) { session.exitGame() }
-            Button("Cancelar", role: .cancel) {}
-        }
-    }
-
-    private func item(_ title: String, _ icon: String, active: Bool = false, action: @escaping () -> Void) -> some View {
-        Button {
-            HapticsManager.shared.buttonPress()
-            action()
-        } label: {
-            itemLabel(title, icon, active: active)
-        }
-        .buttonStyle(GameButtonStyle())
-    }
-
-    private func itemLabel(_ title: String, _ icon: String, active: Bool = false) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 18, weight: .medium))
-                .frame(width: 22)
-                .foregroundStyle(active ? GameTheme.ink : GameTheme.accent)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(active ? GameTheme.ink : Color.white)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-        .background(active ? GameTheme.accent : GameTheme.control, in: RoundedRectangle(cornerRadius: 13))
-        .contentShape(Rectangle())
     }
 }

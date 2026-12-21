@@ -403,7 +403,7 @@ std::vector<MethodDef> rendererMethods() {
                    if (auto *sp = dynamic_cast<SpriteObj *>(s)) {
                        sp->texture = o->texture; sp->kind = o->kind; sp->srcX = o->srcX; sp->srcY = o->srcY;
                        sp->srcW = o->srcW; sp->srcH = o->srcH; sp->width = o->width; sp->height = o->height;
-                       sp->screenVersion = o->screenVersion;
+                       sp->screenVersion = o->screenVersion; sp->surfaceSource = o->surfaceSource;
                    }
                    return retBool(v, true);
                }

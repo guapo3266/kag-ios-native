@@ -20,6 +20,7 @@
 
 #include "DieselBind.h"
 #include "DieselObjects.h"
+#include "FileUtil.h"
 
 namespace diesel {
 
@@ -1166,6 +1167,7 @@ void DieselVM::unregisterObject(DObject *o) {
         if (auto *s = dynamic_cast<SpriteObj *>(kv.second)) {
             if (s->maskSprite == deadId) s->maskSprite = 0;
             if (s->copyTarget == deadId) s->copyTarget = 0;
+            if (s->surfaceSource == deadId) s->surfaceSource = 0;
         }
     }
 }
@@ -1195,7 +1197,18 @@ SpriteObj *DieselVM::findRenderTarget(const std::string &name) const {
     SpriteObj *best = nullptr;
     for (const auto &kv : objects_) {
         auto *s = dynamic_cast<SpriteObj *>(kv.second);
-        if (!s || s->kind != SpriteObj::RenderTarget || s->name != name) continue;
+        if (!s || s->kind != SpriteObj::RenderTarget || s->surfaceSource || s->name != name) continue;
+        if (!best || (best->disused && !s->disused) || (best->disused == s->disused && s->id > best->id)) best = s;
+    }
+    return best;
+}
+
+SpriteObj *DieselVM::findSurface(const std::string &name) const {
+    if (SpriteObj *target = findRenderTarget(name)) return target;
+    SpriteObj *best = nullptr;
+    for (const auto &kv : objects_) {
+        auto *s = dynamic_cast<SpriteObj *>(kv.second);
+        if (!s || s->kind != SpriteObj::Screen || s->surfaceSource || name.empty() || s->name != name) continue;
         if (!best || (best->disused && !s->disused) || (best->disused == s->disused && s->id > best->id)) best = s;
     }
     return best;
@@ -1404,14 +1417,7 @@ bool DieselVM::saveConfig() const {
     for (const auto &kv : typeVolumes) types.set(std::to_string(kv.first), Json::makeNumber(kv.second));
     j.set("__typeVolumes", types);
     std::string text = j.dump();
-    std::string path = saveRoot_ + "system_config.json";
-    FILE *f = std::fopen((path + ".tmp").c_str(), "wb");
-    if (!f) return false;
-    bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-    std::fclose(f);
-    if (!ok) return false;
-    std::remove(path.c_str());
-    return std::rename((path + ".tmp").c_str(), path.c_str()) == 0;
+    return writeFileSafely(saveRoot_ + "system_config.json", text.data(), text.size());
 }
 
 bool DieselVM::loadConfig() {
