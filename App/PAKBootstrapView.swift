@@ -57,6 +57,8 @@ final class PAKLibrary: ObservableObject {
     @Published private(set) var covers: [String: UIImage] = [:]
     @Published private(set) var titles: [String: String] = [:]
     @Published private(set) var lastPlayed: PakItem?
+    /// Games whose file has already been asked for a name and a picture.
+    @Published private(set) var introduced: Set<String> = []
 
     static let bookmarksKey = "KAGLinkedPakBookmarks"
     static let legacyBookmarkKey = "KAGLinkedPakBookmark"
@@ -186,6 +188,21 @@ final class PAKLibrary: ObservableObject {
         }
     }
 
+    /// Gives the games not played yet the name and the title screen they carry inside.
+    func introduceGames() async {
+        guard case .library = phase else { return }
+        for item in items where covers[item.id] == nil && !introduced.contains(item.id) {
+            let found = await GameCovers.introduce(item.url, engine: item.engine, id: item.id)
+            if titles[item.id] == nil, let title = found.title {
+                GameCovers.store(title: title, for: item.id)
+                titles[item.id] = GameCovers.title(for: item.id)
+            }
+            if covers[item.id] == nil { covers[item.id] = found.cover }
+            introduced.insert(item.id)
+            if Task.isCancelled { return }
+        }
+    }
+
     /// Names and sizes of the files that can arrive from outside the app (Finder, Files).
     private static func folderContents() -> [String: Int] {
         var sizes: [String: Int] = [:]
@@ -209,6 +226,7 @@ final class PAKLibrary: ObservableObject {
             if now == previous && now != shown {
                 shown = now
                 refresh()
+                await introduceGames()
             }
             previous = now
         }

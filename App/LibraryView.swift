@@ -65,7 +65,9 @@ struct LibraryView: View {
         .background(Color.black.ignoresSafeArea())
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: library.phase)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: library.items)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: library.covers)
         .task { await library.watchFolder() }
+        .task(id: library.phase) { await library.introduceGames() }
     }
 
     private func game(_ item: PakItem, size: CGSize) -> some View {
@@ -81,7 +83,8 @@ struct LibraryView: View {
                     Image(uiImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
-                } else {
+                        .transition(.opacity)
+                } else if library.introduced.contains(item.id) {
                     Text(title)
                         .font(.title2.weight(.semibold))
                         .multilineTextAlignment(.leading)
@@ -128,19 +131,36 @@ struct LibraryView: View {
     }
 
     private func tile<Content: View>(title: String?, size: CGSize, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ZStack { content() }
-                .frame(width: size.width, height: size.height)
-                .background(Shell.surface)
-                .clipShape(RoundedRectangle(cornerRadius: Shell.corner, style: .continuous))
-            // The line stays reserved, so covers with and without a title keep the same height.
-            Text(title ?? " ")
-                .font(.headline)
-                .lineLimit(1)
-                .frame(width: size.width, alignment: .leading)
-                .accessibilityHidden(title == nil)
+        ZStack { content() }
+            .frame(width: size.width, height: size.height)
+            .background(Shell.surface)
+            .clipShape(RoundedRectangle(cornerRadius: Shell.corner, style: .continuous))
+            // The title hangs below without taking part in the layout: the covers stay in the
+            // middle of the screen.
+            .overlay(alignment: .bottomLeading) {
+                if let title {
+                    ViewThatFits(in: .horizontal) {
+                        Text(title).lineLimit(1)
+                        Text(LibraryView.short(title)).lineLimit(1)
+                    }
+                    .font(.headline)
+                    .frame(width: size.width, alignment: .leading)
+                    .alignmentGuide(.bottom) { $0[.top] - 10 }
+                }
+            }
+            .foregroundStyle(.white)
+            .contentShape(Rectangle())
+    }
+
+    /// The name alone, for a title that does not fit: without the version or the credits that
+    /// follow it in a window title.
+    private static func short(_ title: String) -> String {
+        var name = title
+        for mark in [" (", " [", " - ", " – ", " | "] {
+            if let cut = name.range(of: mark), cut.lowerBound > name.startIndex {
+                name = String(name[..<cut.lowerBound])
+            }
         }
-        .foregroundStyle(.white)
-        .contentShape(Rectangle())
+        return name
     }
 }

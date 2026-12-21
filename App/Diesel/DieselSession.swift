@@ -31,6 +31,15 @@ private final class DieselHostAdapter: NSObject, DSLEngineHost {
     }
 }
 
+extension DSLArchive {
+    /// The name the game gives its window.
+    var gameTitle: String? {
+        if !windowName.isEmpty { return windowName }
+        guard let name = gameInfo["name"] as? String, !name.isEmpty else { return nil }
+        return name
+    }
+}
+
 /// Every DieselCore message (info, warnings, errors) in Documents/DieselLogs, visible in the Files app.
 /// Warnings (unknown script methods, missing images, save timings) never reach the screen, so this
 /// file is what explains a game that waits forever. Written on its own queue, rotated at 2 MB.
@@ -181,8 +190,7 @@ final class DieselSession: ObservableObject {
         glyphs = glyphCache
         audio = DieselAudioManager(archive: archive)
         movies = movieManager
-        let name = archive.windowName.isEmpty ? (archive.gameInfo["name"] as? String ?? "") : archive.windowName
-        let shownTitle = name.isEmpty ? (archive.path as NSString).lastPathComponent : name
+        let shownTitle = archive.gameTitle ?? (archive.path as NSString).lastPathComponent
         title = shownTitle
         let log = DieselLogFile(gameHash: archive.gameHash, title: shownTitle)
         logFile = log

@@ -355,7 +355,12 @@ while the library is open appears by itself once its size stops changing.
 
 The cover of a game is the last scene the player saw. It is taken when they leave the game or the app
 (`GameCovers.swift`, `Application Support/Covers/`), unless the screen is black at that moment. The
-title is the one the game gives itself. A game that has not been played yet shows its file name.
+title is the one the game gives itself.
+
+A game that has not been played yet is asked for both once the library is on screen. The title comes
+from `WINDOW_NAME` (Diesel) or `System.title` (KAG). The cover is the full-screen image named `title`,
+or else the first one inside a folder with that name. Later ones are never used, because some games
+change their title screen as the story goes on. Without such an image, the title fills the cover.
 
 ## Tests
 
