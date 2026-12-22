@@ -30,11 +30,13 @@ struct PakItem: Identifiable, Equatable {
     let size: Int64
     let date: Date
     let origin: Origin
-    /// Survives reinstalls (container paths change): origin + file name, or the bookmark index.
+    /// Survives reinstalls (container paths change): origin + file name.
     let stableId: String
 
     var id: String { stableId }
     var name: String { url.deletingPathExtension().lastPathComponent }
+    /// The name under which `PakLinks` keeps it, if it is a linked game.
+    var linkName: String? { origin == .linked ? String(stableId.dropFirst("linked:".count)) : nil }
 }
 
 /// Finds every `.pak` (KAGPAK01 or SQPAK01) in the bundle, Documents (File Sharing),
@@ -57,15 +59,22 @@ final class PAKLibrary: ObservableObject {
     @Published private(set) var covers: [String: UIImage] = [:]
     @Published private(set) var titles: [String: String] = [:]
     @Published private(set) var lastPlayed: PakItem?
+    /// Linked games whose file cannot be read now, by file name.
+    @Published private(set) var missing: [String] = []
     /// Games whose file has already been asked for a name and a picture.
     @Published private(set) var introduced: Set<String> = []
 
+    static let linksKey = "KAGLinkedPaks"
+    /// Where the versions before `linksKey` kept their bookmarks.
     static let bookmarksKey = "KAGLinkedPakBookmarks"
     static let legacyBookmarkKey = "KAGLinkedPakBookmark"
     static let lastPlayedKey = "PAKLastPlayed"
 
     private var scopedURLs: [URL] = []
     private var isOpening = false
+    private lazy var links = PAKLibrary.storedLinks() {
+        didSet { UserDefaults.standard.set(links.stored, forKey: PAKLibrary.linksKey) }
+    }
 
     /// The game to go on with comes first.
     var shelf: [PakItem] {
@@ -74,6 +83,22 @@ final class PAKLibrary: ObservableObject {
     }
 
     func title(of item: PakItem) -> String { titles[item.id] ?? item.name }
+
+    /// The cover and the title of a linked game are kept while its file is away.
+    static func linkId(_ name: String) -> String { "linked:\(name)" }
+
+    func title(ofMissing name: String) -> String {
+        titles[PAKLibrary.linkId(name)] ?? (name as NSString).deletingPathExtension
+    }
+
+    /// The app's own folder in Files: a game moved there shows up without taking the space twice.
+    static var folderInFiles: URL? {
+        guard let documents = try? FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
+                                                           appropriateFor: nil, create: true) else { return nil }
+        var parts = URLComponents(url: documents, resolvingAgainstBaseURL: false)
+        parts?.scheme = "shareddocuments"
+        return parts?.url
+    }
 
     static var importFolder: URL? {
         guard let base = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -113,17 +138,21 @@ final class PAKLibrary: ObservableObject {
         return "\(item.size)-\(digest)"
     }
 
-    private func bookmarks() -> [Data] {
-        var list = UserDefaults.standard.array(forKey: PAKLibrary.bookmarksKey) as? [Data] ?? []
-        if let legacy = UserDefaults.standard.data(forKey: PAKLibrary.legacyBookmarkKey) {
-            list.append(legacy)
-            UserDefaults.standard.removeObject(forKey: PAKLibrary.legacyBookmarkKey)
-            UserDefaults.standard.set(list, forKey: PAKLibrary.bookmarksKey)
+    private static func storedLinks() -> PakLinks {
+        let defaults = UserDefaults.standard
+        let stored = defaults.array(forKey: linksKey) as? [[String: Any]] ?? []
+        var bookmarks = defaults.array(forKey: bookmarksKey) as? [Data] ?? []
+        if let legacy = defaults.data(forKey: legacyBookmarkKey) { bookmarks.append(legacy) }
+        let links = PakLinks(stored: stored, bookmarks: bookmarks)
+        if !bookmarks.isEmpty {
+            defaults.set(links.stored, forKey: linksKey)
+            defaults.removeObject(forKey: bookmarksKey)
+            defaults.removeObject(forKey: legacyBookmarkKey)
         }
-        return list
+        return links
     }
 
-    private func scan() -> [PakItem] {
+    private func scan() -> (items: [PakItem], missing: [String]) {
         for url in scopedURLs { url.stopAccessingSecurityScopedResource() }
         scopedURLs.removeAll()
         var found: [PakItem] = []
@@ -137,23 +166,13 @@ final class PAKLibrary: ObservableObject {
         for url in PAKLibrary.pakFiles(in: PAKLibrary.importFolder) {
             if let item = PAKLibrary.makeItem(url, origin: .imported, stableId: "imported:\(url.lastPathComponent)") { found.append(item) }
         }
-        var kept: [Data] = []
-        for data in bookmarks() {
-            var stale = false
-            guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
-                continue
+        let linked = links.resolve { PakEngine.detect($0) != nil }
+        for link in linked.found {
+            if link.scoped { scopedURLs.append(link.url) }
+            if let item = PAKLibrary.makeItem(link.url, origin: .linked, stableId: PAKLibrary.linkId(link.name)) {
+                found.append(item)
             }
-            let scoped = url.startAccessingSecurityScopedResource()
-            guard let item = PAKLibrary.makeItem(url, origin: .linked, stableId: "linked:\(url.lastPathComponent)") else {
-                if scoped { url.stopAccessingSecurityScopedResource() }
-                continue
-            }
-            if scoped { scopedURLs.append(url) }
-            let refreshed = stale ? (try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)) : nil
-            kept.append(refreshed ?? data)
-            found.append(item)
         }
-        UserDefaults.standard.set(kept, forKey: PAKLibrary.bookmarksKey)
         // Duplicates keep the most recently placed copy (an updated assets.pak wins).
         var byPrint: [String: PakItem] = [:]
         var order: [String] = []
@@ -175,17 +194,36 @@ final class PAKLibrary: ObservableObject {
             byName[key] = item
         }
         unique = unique.filter { byName[$0.url.lastPathComponent.lowercased()]?.id == $0.id }
-        return unique.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return (unique.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending },
+                // A game that is also here by another way is not missing.
+                linked.missing.filter { byName[$0.lowercased()] == nil })
     }
 
     private func refresh() {
-        items = scan()
+        (items, missing) = scan()
         let lastId = UserDefaults.standard.string(forKey: PAKLibrary.lastPlayedKey)
         lastPlayed = items.first { $0.id == lastId }
-        for item in items {
-            if covers[item.id] == nil { covers[item.id] = GameCovers.image(for: item.id) }
-            titles[item.id] = GameCovers.title(for: item.id)
+        for id in items.map(\.id) + missing.map(PAKLibrary.linkId) {
+            if covers[id] == nil { covers[id] = GameCovers.image(for: id) }
+            titles[id] = GameCovers.title(for: id)
         }
+    }
+
+    /// A drive that was connected or a file that was put back while the app was away.
+    func lookForMissing() {
+        guard case .library = phase, !missing.isEmpty else { return }
+        refresh()
+    }
+
+    /// Opens a missing game if its file is back. Returns false if the file has to be chosen again.
+    func openMissing(_ name: String) -> Bool {
+        guard case .library = phase else { return true }
+        refresh()
+        guard let item = items.first(where: {
+            $0.id == PAKLibrary.linkId(name) || $0.url.lastPathComponent.lowercased() == name.lowercased()
+        }) else { return false }
+        open(item)
+        return true
     }
 
     /// Gives the games not played yet the name and the title screen they carry inside.
@@ -239,7 +277,7 @@ final class PAKLibrary: ObservableObject {
         let begin = CACurrentMediaTime()
         refresh()
         PerformanceMonitor.shared.addStartup("buscar .pak", seconds: CACurrentMediaTime() - begin)
-        if autoStart, items.count == 1, let only = items.first {
+        if autoStart, items.count == 1, missing.isEmpty, let only = items.first {
             open(only)
         } else {
             phase = .library(message: message)
@@ -289,6 +327,7 @@ final class PAKLibrary: ObservableObject {
             let opened = await PAKLibrary.openArchive(item.url, engine: item.engine)
             self.isOpening = false
             if let message = opened.error {
+                self.refresh()
                 self.phase = .library(message: "\(item.url.lastPathComponent): \(message)")
                 return
             }
@@ -400,16 +439,13 @@ final class PAKLibrary: ObservableObject {
             return
         }
         do {
-            let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-            var list = bookmarks()
-            list.append(bookmark)
-            UserDefaults.standard.set(list, forKey: PAKLibrary.bookmarksKey)
+            links.add(PakLinks.Link(name: url.lastPathComponent, bookmark: try PakLinks.bookmark(for: url)))
         } catch {
             phase = .library(message: "\(url.lastPathComponent): \(error.localizedDescription)")
             return
         }
         refresh()
-        if let item = items.first(where: { $0.origin == .linked && $0.url.lastPathComponent == url.lastPathComponent }) {
+        if let item = items.first(where: { $0.id == PAKLibrary.linkId(url.lastPathComponent) }) {
             open(item)
         } else {
             phase = .library(message: nil)
@@ -417,14 +453,8 @@ final class PAKLibrary: ObservableObject {
     }
 
     /// Forgets a linked file (the file itself is not touched).
-    func unlink(_ item: PakItem) {
-        guard item.origin == .linked else { return }
-        let list = bookmarks().filter { data in
-            var stale = false
-            let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
-            return url?.lastPathComponent != item.url.lastPathComponent
-        }
-        UserDefaults.standard.set(list, forKey: PAKLibrary.bookmarksKey)
+    func unlink(_ name: String) {
+        links.remove(name)
         locate(autoStart: false)
     }
 }
@@ -457,6 +487,9 @@ struct PAKBootstrapView: View {
                     showImporter = true
                 }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            library.lookForMissing()
         }
         .onAppear {
             if library.phase == .searching {

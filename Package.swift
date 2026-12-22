@@ -33,5 +33,14 @@ let package = Package(
             dependencies: ["DieselAppLogic"],
             path: "Tests/DieselAppLogicTests"
         ),
+        .target(
+            name: "LibraryLogic",
+            path: "App/LibraryLogic"
+        ),
+        .testTarget(
+            name: "LibraryLogicTests",
+            dependencies: ["LibraryLogic"],
+            path: "Tests/LibraryLogicTests"
+        ),
     ]
 )

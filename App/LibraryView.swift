@@ -19,6 +19,8 @@ struct LibraryView: View {
         return nil
     }
 
+    private var empty: Bool { library.items.isEmpty && library.missing.isEmpty }
+
     private var busy: Bool {
         if case .library = library.phase { return false }
         return true
@@ -40,8 +42,11 @@ struct LibraryView: View {
                         ForEach(library.shelf) { item in
                             game(item, size: cover)
                         }
+                        ForEach(library.missing, id: \.self) { name in
+                            missing(name, size: cover)
+                        }
                         if library.phase != .searching {
-                            add(size: library.items.isEmpty ? cover : CGSize(width: height * 0.56, height: height))
+                            add(size: empty ? cover : CGSize(width: height * 0.56, height: height))
                         }
                     }
                     .padding(.horizontal, 24)
@@ -65,6 +70,7 @@ struct LibraryView: View {
         .background(Color.black.ignoresSafeArea())
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: library.phase)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: library.items)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: library.missing)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: library.covers)
         .task { await library.watchFolder() }
         .task(id: library.phase) { await library.introduceGames() }
@@ -104,13 +110,42 @@ struct LibraryView: View {
         .opacity(openingId == nil || openingId == item.id ? 1 : 0.25)
         .accessibilityLabel(title)
         .contextMenu {
-            if item.origin == .linked {
-                Button(role: .destructive) {
-                    library.unlink(item)
-                } label: {
-                    Label("Quitar", systemImage: "trash")
+            if let name = item.linkName { unlinkButton(name) }
+        }
+    }
+
+    /// A linked game whose file is not there now: it keeps its place, and a tap looks for the file
+    /// again or asks for it.
+    private func missing(_ name: String, size: CGSize) -> some View {
+        let title = library.title(ofMissing: name)
+        return Button {
+            HapticsManager.shared.buttonPress()
+            if !library.openMissing(name) { addGame(true) }
+        } label: {
+            tile(title: title, size: size) {
+                if let image = library.covers[PAKLibrary.linkId(name)] {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .saturation(0)
+                        .opacity(0.35)
                 }
+                Image(systemName: "questionmark.folder")
+                    .font(.system(size: 34, weight: .light))
             }
+        }
+        .buttonStyle(GameButtonStyle())
+        .allowsHitTesting(!busy)
+        .opacity(openingId == nil ? 1 : 0.25)
+        .accessibilityLabel("\(title), archivo no encontrado")
+        .contextMenu { unlinkButton(name) }
+    }
+
+    private func unlinkButton(_ name: String) -> some View {
+        Button(role: .destructive) {
+            library.unlink(name)
+        } label: {
+            Label("Quitar", systemImage: "trash")
         }
     }
 
@@ -118,8 +153,11 @@ struct LibraryView: View {
         Menu {
             Button { addGame(false) } label: { Label("Copiar a la app", systemImage: "square.and.arrow.down") }
             Button { addGame(true) } label: { Label("Usar sin copiar", systemImage: "link") }
+            if let folder = PAKLibrary.folderInFiles {
+                Button { UIApplication.shared.open(folder) } label: { Label("Abrir carpeta", systemImage: "folder") }
+            }
         } label: {
-            tile(title: library.items.isEmpty ? ".pak" : nil, size: size) {
+            tile(title: empty ? ".pak" : nil, size: size) {
                 Image(systemName: "plus")
                     .font(.system(size: 28, weight: .light))
                     .foregroundStyle(.white.opacity(0.7))

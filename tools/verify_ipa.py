@@ -14,6 +14,7 @@ from xml.parsers.expat import ExpatError
 
 APP = "Payload/KAGNativeiOS.app/"
 CORE = APP + "Frameworks/KAGCore.framework/KAGCore"
+CONTAINER_SETTINGS = {"LCOrientationLock": 1, "MultitaskSpecified": 1, "fixFilePickerNew": True}
 LANDSCAPE = {"UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"}
 MACH_HEADER = struct.Struct("<8I")
 MH_EXECUTE, MH_DYLIB = 2, 6
@@ -88,13 +89,15 @@ def verify(path):
             bad = archive.testzip()
             if bad is not None:
                 raise ValueError(f"CRC incorrecto en {bad}")
-            for member in (APP + "Info.plist", APP + "KAGNativeiOS", CORE):
+            for member in (APP + "Info.plist", APP + "KAGNativeiOS", CORE, APP + "LCAppInfo.plist"):
                 if member not in names:
                     raise ValueError(f"Falta {member}")
             try:
                 check_info(plistlib.loads(archive.read(APP + "Info.plist")))
+                if plistlib.loads(archive.read(APP + "LCAppInfo.plist")) != CONTAINER_SETTINGS:
+                    raise ValueError("LCAppInfo.plist distinto del configurado")
             except (plistlib.InvalidFileException, ExpatError) as exc:
-                raise ValueError("Info.plist ilegible") from exc
+                raise ValueError("Info.plist o LCAppInfo.plist ilegible") from exc
             check_binary(archive, APP + "KAGNativeiOS", MH_EXECUTE)
             check_binary(archive, CORE, MH_DYLIB)
 

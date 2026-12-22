@@ -351,7 +351,13 @@ The `PAKBootstrapView` library looks for `.pak` files in these places:
 
 If it finds a single game, it starts that game at once. If it finds several, `LibraryView` shows them
 as covers, the last one played first. Leaving a game returns there. A file copied to `Documents/`
-while the library is open appears by itself once its size stops changing.
+while the library is open appears by itself once its size stops changing. "Abrir carpeta", in the `+`
+menu, shows `Documents/` in the Files app: a game moved there from the same device does not take the
+space twice.
+
+A linked file is only forgotten when the player removes it (`App/LibraryLogic/PakLinks.swift`). While
+it cannot be read, its place in the library shows a folder icon. A tap looks for the file again and,
+if it is still away, asks for it.
 
 The cover of a game is the last scene the player saw. It is taken when they leave the game or the app
 (`GameCovers.swift`, `Application Support/Covers/`), unless the screen is black at that moment. The

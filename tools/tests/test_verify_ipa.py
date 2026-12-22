@@ -36,7 +36,7 @@ class VerifyIPATests(unittest.TestCase):
             ],
         }
 
-    def write(self, app=binary(), core=binary(kind=6), info=None):
+    def write(self, app=binary(), core=binary(kind=6), info=None, settings=ipa.CONTAINER_SETTINGS):
         if info is None:
             info = plistlib.dumps(self.info, fmt=plistlib.FMT_BINARY)
         with zipfile.ZipFile(self.path, "w") as archive:
@@ -44,6 +44,8 @@ class VerifyIPATests(unittest.TestCase):
             archive.writestr(ipa.APP + "KAGNativeiOS", app)
             if core is not None:
                 archive.writestr(ipa.CORE, core)
+            if settings is not None:
+                archive.writestr(ipa.APP + "LCAppInfo.plist", plistlib.dumps(settings))
             archive.writestr(ipa.APP + "sample", b"check-me")
 
     def test_valid_binary_and_xml_info_print_sha256_without_extraction(self):
@@ -68,6 +70,13 @@ class VerifyIPATests(unittest.TestCase):
         ):
             with self.subTest(key=key, value=value):
                 self.write(info=plistlib.dumps({**self.info, key: value}))
+                with self.assertRaises(ValueError):
+                    ipa.verify(self.path)
+
+    def test_reject_missing_or_changed_container_settings(self):
+        for settings in (None, {}, {**ipa.CONTAINER_SETTINGS, "LCOrientationLock": 2}):
+            with self.subTest(settings=settings):
+                self.write(settings=settings)
                 with self.assertRaises(ValueError):
                     ipa.verify(self.path)
 

@@ -69,6 +69,12 @@ Put `assets.pak` in `App/Resources/` to bundle it. Otherwise the app starts with
 through Finder file sharing. When both an imported copy and a Documents copy exist, the most recently
 written or placed one is used. Leaving a game returns to the library.
 
+### Inside LiveContainer
+
+`App/LCAppInfo.plist` holds the settings LiveContainer gives the app the first time it is installed
+there: landscape lock, no multitasking window and the fix for the file picker. iOS does not read it.
+Keep it as a private app. The folder of a shared app cannot be seen in Files.
+
 ## Diesel diagnostics
 
 Diesel games write every engine message (warnings such as unknown script methods or missing images,
