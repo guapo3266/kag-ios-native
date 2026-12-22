@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Identifies the installed build in the KAG menu, the performance overlay and the Diesel log.
 enum BuildInfo {
-    static let label = "multi-motor-22"
+    static let label = "multi-motor-23"
 }
 
 /// Main-thread timing for the diagnostics overlay: per-category buckets (image decoding, text

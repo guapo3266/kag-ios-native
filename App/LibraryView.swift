@@ -136,8 +136,9 @@ struct LibraryView: View {
             .background(Shell.surface)
             .clipShape(RoundedRectangle(cornerRadius: Shell.corner, style: .continuous))
             // The title hangs below without taking part in the layout: the covers stay in the
-            // middle of the screen.
-            .overlay(alignment: .bottomLeading) {
+            // middle of the screen. It is moved by the height of the cover: on a device, an
+            // alignment guide had no effect here.
+            .overlay(alignment: .topLeading) {
                 if let title {
                     ViewThatFits(in: .horizontal) {
                         Text(title).lineLimit(1)
@@ -145,7 +146,7 @@ struct LibraryView: View {
                     }
                     .font(.headline)
                     .frame(width: size.width, alignment: .leading)
-                    .alignmentGuide(.bottom) { $0[.top] - 10 }
+                    .offset(y: size.height + 10)
                 }
             }
             .foregroundStyle(.white)
